@@ -468,7 +468,7 @@ mod tests {
         ).unwrap(), 2);
         drop(catalog);
 
-        let catalog = Catalog::open(&path, "boot", "retry").unwrap();
+        let mut catalog = Catalog::open(&path, "boot", "retry").unwrap();
         catalog
             .db
             .execute(
@@ -494,6 +494,7 @@ mod tests {
         assert_heads(&catalog, 2);
         assert_binding(&catalog, ("old-instance", 7, 2, 1));
         assert!(guard_mutation(&catalog, "data-volume").is_err());
+        catalog.complete_recovery("retry").unwrap();
         let request = incoming(&catalog, "return-commit", &bundle);
         install_target(
             &catalog,
@@ -504,8 +505,34 @@ mod tests {
             &devices,
         )
         .unwrap();
+        let op = catalog.begin(&request, "catalog").unwrap();
+        for (index, device) in devices.iter().enumerate() {
+            let spec = crate::blocks::BlockSpec {
+                resource_id: format!("returned-head-{index}"),
+                capacity_bytes: device.capacity_bytes,
+                volume_id: Some(device.volume_id.clone()),
+                backing_id: Some("base".into()),
+                content_sha256: None,
+                sealed: false,
+            };
+            assert_eq!(
+                catalog.begin_block("unrelated", &spec).unwrap_err().code,
+                "E_IDEMPOTENCY_CONFLICT"
+            );
+            let create = request.derived("CreateVolumeHead", json!(spec));
+            crate::blocks::create(&mut catalog, &objects, &create, None, false).unwrap();
+        }
+        catalog.finish(&request, false, op.revision).unwrap();
         catalog.db.execute("UPDATE machine_migrations SET state='active',decision_json='{}' WHERE migration_id='return-commit'", []).unwrap();
-        finish_target(&catalog, "return-commit").unwrap();
+        for _ in 0..2 {
+            finish_target(&catalog, &objects, "return-commit").unwrap();
+        }
+        for head in ["root-head", "data-head"] {
+            let old = catalog.block_closure(head).unwrap().remove(0);
+            assert!(old.spec.sealed);
+            crate::blocks::open_object(&objects, &old, false).unwrap();
+        }
+        assert_heads(&catalog, 2);
         assert!(guard_mutation(&catalog, "data-volume").is_err());
         catalog
             .db
@@ -821,18 +848,57 @@ fn release_return_pins(tx: &Transaction<'_>, migration: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn finish_target(catalog: &Catalog, migration: &str) -> Result<()> {
+pub(crate) fn finish_target(catalog: &Catalog, objects: &File, migration: &str) -> Result<()> {
     let tx = catalog.db.unchecked_transaction()?;
-    let committed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE migration_id=? AND side='target'
-                       AND state='active' AND decision_json IS NOT NULL)",
-        [migration],
-        |row| row.get(0),
-    )?;
-    if !committed {
-        return Err(invalid(
-            "only a committed, active target can finalize returning disks",
-        ));
+    let op: String = tx.query_row(
+        "SELECT native_operation_id FROM machine_migrations WHERE migration_id=? AND side='target'
+           AND state='active' AND decision_json IS NOT NULL",
+        [migration], |row| row.get(0),
+    ).optional()?.ok_or_else(|| invalid("only a committed, active target can finalize returning disks"))?;
+    let priors = {
+        let mut statement = tx.prepare(
+            "SELECT volume_id,prior_head,prior_identity FROM migration_volume_returns
+             WHERE migration_id=? AND prior_head IS NOT NULL ORDER BY volume_id",
+        )?;
+        let rows = statement
+            .query_map([migration], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut locks = Vec::new();
+    for (volume, head, identity) in priors {
+        let replaced: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM volume_heads h JOIN managed_blocks b ON b.resource_id=h.head_resource_id
+                           WHERE h.volume_id=?1 AND h.head_resource_id<>?2 AND b.operation_id=?3)
+                 AND NOT EXISTS(SELECT 1 FROM writer_reservations WHERE head_resource_id=?2)",
+            params![volume, head, op], |row| row.get(0),
+        )?;
+        let mut object = catalog.block_closure(&head)?.remove(0);
+        if !replaced
+            || !object.spec.mutable()
+            || object.backing_identity != identity
+            || object.spec.volume_id.as_deref() != Some(&volume)
+        {
+            return Err(invalid(
+                "committed return did not replace the exact historical disk head",
+            ));
+        }
+        // Once ownership commits, the old local head can never be reopened as a writer.
+        let (directory, file) = crate::blocks::fence_head_for_seal(objects, &object, true)?;
+        crate::blocks::seal_fenced_head(&directory, &file, &mut object)?;
+        crate::blocks::publish_seal_record(&tx, &op, &object)?;
+        tx.execute(
+            "UPDATE root_refs SET state='dropped',revision=revision+1
+             WHERE owner_kind='operation' AND owner_id=? AND resource_id=? AND state='active'",
+            params![op, head],
+        )?;
+        locks.push(file);
     }
     tx.execute(
         "UPDATE migration_volume_returns SET prior_head=NULL,prior_identity=NULL,prior_product=NULL WHERE migration_id=?",
@@ -840,6 +906,7 @@ pub(crate) fn finish_target(catalog: &Catalog, migration: &str) -> Result<()> {
     )?;
     release_return_pins(&tx, migration)?;
     tx.commit()?;
+    drop(locks);
     Ok(())
 }
 

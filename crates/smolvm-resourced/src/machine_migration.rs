@@ -2737,7 +2737,7 @@ impl crate::worker::Worker {
                     self.statepoints.directory(),
                     &input,
                 )?;
-                products::finish_target(&self.catalog, &input.ticket().id)?;
+                products::finish_target(&self.catalog, &self.objects, &input.ticket().id)?;
                 remember(&mut self.catalog, &input, "complete", json!({}))
             }
             _ => Err(conflict(

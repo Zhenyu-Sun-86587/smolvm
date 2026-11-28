@@ -915,16 +915,18 @@ impl Catalog {
     pub(crate) fn begin_block(&self, op: &str, spec: &BlockSpec) -> Result<()> {
         let inserted = self.db.execute(
             "INSERT OR IGNORE INTO managed_blocks SELECT ?,?,?,NULL
-            WHERE NOT EXISTS(SELECT 1 FROM resources WHERE resource_id=?)
-            AND NOT EXISTS(SELECT 1 FROM volume_heads WHERE volume_id=?)
-            AND NOT EXISTS(SELECT 1 FROM managed_blocks WHERE json_extract(spec_json,'$.volume_id')=?
-                AND coalesce(json_extract(spec_json,'$.sealed'),0)=0)",
+            WHERE NOT EXISTS(SELECT 1 FROM resources WHERE resource_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM volume_heads WHERE volume_id=?4)
+            AND NOT EXISTS(SELECT 1 FROM managed_blocks old WHERE json_extract(old.spec_json,'$.volume_id')=?4
+                AND coalesce(json_extract(old.spec_json,'$.sealed'),0)=0
+                AND NOT EXISTS(SELECT 1 FROM migration_volume_returns r
+                    JOIN machine_migrations m USING(migration_id)
+                    WHERE r.volume_id=?4 AND r.prior_head=old.resource_id AND r.prior_identity=old.backing_identity
+                      AND m.native_operation_id=?2 AND m.side='target' AND m.state IN ('imported','prepared')))",
             params![
                 spec.resource_id,
                 op,
                 json!(spec).to_string(),
-                spec.resource_id,
-                spec.volume_id,
                 spec.volume_id,
             ],
         )?;
