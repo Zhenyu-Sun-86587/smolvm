@@ -1434,6 +1434,7 @@ fn prepare_target(
     let native = input.native(expected, json!({}));
     products::install_target(
         catalog,
+        objects,
         &native,
         &input.ticket().id,
         &details.product_volumes,
@@ -2713,6 +2714,7 @@ impl crate::worker::Worker {
                     self.statepoints.directory(),
                     &input,
                 )?;
+                products::finish_target(&self.catalog, &input.ticket().id)?;
                 remember(&mut self.catalog, &input, "complete", json!({}))
             }
             _ => Err(conflict(
