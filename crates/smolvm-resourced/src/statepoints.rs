@@ -418,11 +418,19 @@ impl StatePoints {
             request.bundle_digest.as_deref(),
             &input.manifest_digest,
         )?;
-        self.restores.remove(&input.capture_id);
-        if self.prepared.as_ref().is_some_and(|(id, _)| id == &input.capture_id) {
+        self.discard_restore_preparation(&input.capture_id);
+        Ok(json!({"capture_id": input.capture_id, "manifest_digest": input.manifest_digest, "phase": "released"}))
+    }
+
+    pub(crate) fn discard_restore_preparation(&mut self, capture_id: &str) -> bool {
+        if self.restores.get(capture_id).is_some_and(|job| !job.is_finished()) {
+            return false;
+        }
+        self.restores.remove(capture_id);
+        if self.prepared.as_ref().is_some_and(|(id, _)| id == capture_id) {
             self.prepared = None;
         }
-        Ok(json!({"capture_id": input.capture_id, "manifest_digest": input.manifest_digest, "phase": "released"}))
+        true
     }
 
     fn valid_restore(
@@ -704,5 +712,38 @@ impl StatePoints {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn cancelled_restore_releases_only_its_finished_preparation() {
+        let mut points = StatePoints::new(PathBuf::new());
+        let (allow_finish, running) = mpsc::channel();
+        points.restores.insert(
+            "cancelled".into(),
+            thread::spawn(move || {
+                running.recv().unwrap();
+                Err(io::Error::other("discarded test materializer"))
+            }),
+        );
+        points.prepared = Some((
+            "unrelated".into(),
+            ("digest".into(), tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap()),
+        ));
+        assert!(!points.discard_restore_preparation("cancelled"));
+        allow_finish.send(()).unwrap();
+        while !points.restores["cancelled"].is_finished() {
+            thread::yield_now();
+        }
+        assert!(points.discard_restore_preparation("cancelled"));
+        assert!(points.restores.is_empty());
+        assert_eq!(points.prepared.as_ref().unwrap().0, "unrelated");
+        assert!(points.discard_restore_preparation("unrelated"));
+        assert!(points.prepared.is_none());
     }
 }

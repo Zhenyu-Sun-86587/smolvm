@@ -2612,6 +2612,17 @@ impl crate::worker::Worker {
                 } else {
                     None
                 };
+                let cancelled_capture: Option<String> = self.catalog.db.query_row(
+                    "SELECT r.capture_id FROM managed_state_restores r JOIN operations o USING(operation_id)
+                     WHERE r.operation_id=? AND o.phase='ABORTED'",
+                    [&input.op()],
+                    |row| row.get(0),
+                ).optional()?;
+                if cancelled_capture.as_deref().is_some_and(|capture| {
+                    !self.statepoints.discard_restore_preparation(capture)
+                }) {
+                    return Err(pending("waiting for cancelled target StatePoint preparation to exit"));
+                }
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
                 release_import(
                     &mut self.catalog,
