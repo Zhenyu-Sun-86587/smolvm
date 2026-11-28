@@ -1282,7 +1282,7 @@ fn reserve_target_tap(
         "preferred_private_ipv4":transfer.private_ipv4, "transfer_id":input.ticket().id,
         "dns_name":dns_name,
     })).map_err(|_|Fault::invalid("invalid transfer reservation"))?;
-    catalog.reserve_network_with_overlay(native, &data, network.overlay())?;
+    catalog.reserve_migration_network(native, &data, network.overlay(), transfer)?;
     let lease = match catalog.tap_lease(&transfer.target_attachment_id) {
         Ok(lease) if lease.operation_id == input.op() && lease.gate == "closed" => {
             let expected = &input.ticket().target.execution;

@@ -1,6 +1,7 @@
 //! Worker authority for durable private IPv4 reservations.
 use crate::catalog::Catalog;
 use crate::ipc::{valid_id, Fault, Request, Result};
+use crate::network_transfer::{self, Transfer};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -394,6 +395,33 @@ impl Catalog {
         data: &ReserveNetwork,
         overlay: &crate::network::overlay::Overlay,
     ) -> Result<NetworkReservation> {
+        self.reserve_network_inner(request, data, overlay, None)
+    }
+
+    pub(crate) fn reserve_migration_network(
+        &mut self,
+        request: &Request,
+        data: &ReserveNetwork,
+        overlay: &crate::network::overlay::Overlay,
+        transfer: &Transfer,
+    ) -> Result<NetworkReservation> {
+        if data.transfer_id.as_ref() != Some(&transfer.migration_id)
+            || data.attachment_id != transfer.target_attachment_id
+            || data.preferred_private_ipv4 != Some(transfer.private_ipv4)
+            || data.mode.as_str() != transfer.network_mode
+        {
+            return Err(Fault::invalid("reservation differs from the migration transfer"));
+        }
+        self.reserve_network_inner(request, data, overlay, Some(transfer))
+    }
+
+    fn reserve_network_inner(
+        &mut self,
+        request: &Request,
+        data: &ReserveNetwork,
+        overlay: &crate::network::overlay::Overlay,
+        transfer: Option<&Transfer>,
+    ) -> Result<NetworkReservation> {
         let allocation = overlay.allocation().filter(|pool| pool.network_id == data.network_id);
         let operation = self.matching_operation(request)?;
         verify_epoch(request, &operation)?;
@@ -510,7 +538,18 @@ impl Catalog {
                 "SELECT EXISTS(SELECT 1 FROM network_attachments WHERE network_id=? AND private_ipv4=? AND state<>'released')",
                 params![data.network_id, address], |row| row.get(0),
             )?;
-            if !(first..=last).contains(&address) || taken {
+            let available = (first..=last).contains(&address)
+                && (!taken || match transfer {
+                    Some(transfer) => network_transfer::reclaim_departed_address(
+                        &tx,
+                        &operation.operation_id,
+                        &data.network_id,
+                        data.dns_name.as_deref(),
+                        transfer,
+                    )?,
+                    None => false,
+                });
+            if !available {
                 return Err(Fault::new("E_NETWORK_ATTACHMENT_CONFLICT", "requested private address is outside the target pool or already reserved"));
             }
             address
@@ -799,6 +838,178 @@ mod tests {
             rebind_revision: None,
             dns_name: None,
         }
+    }
+
+    #[test]
+    fn returning_migration_reuses_only_a_finalized_source_address() {
+        use crate::catalog::NewExecution;
+        use crate::network_lease_catalog::AttachmentDescriptor;
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut c = Catalog::open(&temp.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        let bundle = format!("sha256:{}", "a".repeat(64));
+        c.register_bundle(&bundle, &"c".repeat(64)).unwrap();
+        c.register_private_network(&RegisterNetwork {
+            network_id: "home".into(),
+            route_domain_id: "router-home".into(),
+            cidr: "10.20.0.0/30".into(),
+        })
+        .unwrap();
+        let launch = operation(&mut c, "launch", "old", "launch");
+        let op = c.operation("launch").unwrap();
+        let dns = "machine.private";
+        let mut original = reserve("old-tap", "home");
+        original.dns_name = Some(dns.into());
+        let addr = c.reserve_network(&launch, &original).unwrap();
+        let descriptor = AttachmentDescriptor {
+            schema: "NetworkAttachment/1".into(),
+            attachment_id: addr.attachment_id,
+            route_domain_id: addr.route_domain_id,
+            private_ipv4: addr.private_ipv4,
+            guest_ipv4: addr.guest_ipv4,
+            guest_prefix: 32,
+            gateway_ipv4: addr.gateway_ipv4,
+            device_id: addr.device_id,
+            mac: [2, 0x53, 10, 20, 0, 2],
+            mode: addr.mode,
+        };
+        c.record_quarantined_tap(&op, "old-lease", &descriptor)
+            .unwrap();
+        let expected = Expected {
+            instance_id: "old".into(),
+            incarnation_id: Some("old-vmm".into()),
+            execution_epoch: 1,
+        };
+        let execution = c
+            .register_execution(
+                &op,
+                NewExecution {
+                    route: "deep",
+                    bundle: &bundle,
+                    expected: &expected,
+                    boot: "boot",
+                    pid: 123,
+                    start: 456,
+                    uid: 1000,
+                    permit_digest: &"d".repeat(64),
+                    kernel_import: None,
+                },
+            )
+            .unwrap();
+        let offered = c.offer_tap(&execution, "old-tap").unwrap();
+        let attached = c
+            .acknowledge_tap(&execution, "old-tap", "old-lease", offered.revision)
+            .unwrap();
+        c.db.execute(
+            "INSERT INTO network_kernel_receipts VALUES('old-lease',?,4,101,'{}',NULL)",
+            [attached.revision],
+        )
+        .unwrap();
+        c.retire_fenced_tap(&attached).unwrap();
+        c.db.execute(
+            "UPDATE executions SET phase='exited' WHERE incarnation_id='old-vmm'",
+            [],
+        )
+        .unwrap();
+
+        let outgoing = Transfer {
+            machine_id: "machine".into(),
+            source_worker_id: "home-worker".into(),
+            target_worker_id: "peer".into(),
+            expected_owner_epoch: 1,
+            target_execution_epoch: 1,
+            attachment_id: "old-tap".into(),
+            attachment_revision: attached.revision,
+            target_attachment_id: "peer-tap".into(),
+            target_attachment_revision: 3,
+            policy_revision: 1,
+            migration_id: "depart".into(),
+            network_mode: "native".into(),
+            private_ipv4: descriptor.private_ipv4,
+            guest_ipv4: descriptor.guest_ipv4,
+            guest_gateway_ipv4: descriptor.gateway_ipv4,
+            guest_prefix: descriptor.guest_prefix,
+            guest_mac: descriptor.mac,
+            route_domain_id: descriptor.route_domain_id,
+        };
+        let fence = json!({"ticket_digest":"old-ticket","proof":"fence-proof",
+                          "details":{"overlay_fence":network_transfer::source_receipt(&execution,&outgoing)}});
+        let final_receipt = json!({"ticket_digest":"old-ticket","execution":{"instance_id":"old"}});
+        let departure = json!({"machine_id":"machine","source":{"worker_id":"home-worker","bundle_digest":bundle},"target":{"owner_epoch":2}});
+        let decision = json!({"migration_id":"depart","ticket_digest":"old-ticket","source_fence_proof":"fence-proof"});
+        let incoming = json!({"machine_id":"machine","source":{"owner_epoch":2},"target":{"worker_id":"home-worker"}});
+        c.db.execute("INSERT INTO machine_migrations(migration_id,ticket_digest,ticket_json,side,instance_id,native_operation_id,state,decision_json)
+                      VALUES('depart','old-ticket',?,'source','old','depart-copy','fenced',?),
+                            ('return','new-ticket',?,'target','new','new-restore','imported',NULL)",
+                     params![departure.to_string(),decision.to_string(),incoming.to_string()]).unwrap();
+        c.db.execute("INSERT INTO machine_migration_receipts VALUES('depart','fence_source',?),('depart','finalize_source',?)",
+                     params![fence.to_string(),final_receipt.to_string()]).unwrap();
+
+        let returning = Transfer {
+            source_worker_id: "peer".into(),
+            target_worker_id: "home-worker".into(),
+            expected_owner_epoch: 2,
+            migration_id: "return".into(),
+            attachment_id: "peer-tap".into(),
+            target_attachment_id: "new-tap".into(),
+            ..outgoing
+        };
+        let target = operation(&mut c, "new-restore", "new", "restore_target");
+        let mut wanted = reserve("new-tap", "home");
+        wanted.preferred_private_ipv4 = Some(returning.private_ipv4);
+        wanted.dns_name = Some(dns.into());
+        wanted.transfer_id = Some("return".into());
+        let overlay = Default::default();
+        let attempt = |c: &mut Catalog, transfer| {
+            c.reserve_migration_network(&target, &wanted, &overlay, transfer)
+        };
+        assert_eq!(
+            attempt(&mut c, &returning).err().unwrap().code,
+            "E_NETWORK_ATTACHMENT_CONFLICT"
+        );
+        c.db.execute(
+            "UPDATE machine_migrations SET state='complete' WHERE migration_id='depart'",
+            [],
+        )
+        .unwrap();
+        let unrelated_return = Transfer {
+            machine_id: "other-machine".into(),
+            ..returning.clone()
+        };
+        assert_eq!(
+            attempt(&mut c, &unrelated_return).err().unwrap().code,
+            "E_NETWORK_ATTACHMENT_CONFLICT"
+        );
+        assert_eq!(
+            lookup(&c.db, "old-tap")
+                .unwrap()
+                .unwrap()
+                .dns_name
+                .as_deref(),
+            Some(dns)
+        );
+        let new = attempt(&mut c, &returning).unwrap();
+        assert_eq!(new.private_ipv4, returning.private_ipv4);
+        assert_eq!(new.dns_name.as_deref(), Some(dns));
+        assert_eq!(attempt(&mut c, &returning).unwrap().revision, new.revision);
+        assert_eq!(lookup(&c.db, "old-tap").unwrap().unwrap().state, "released");
+        c.release_network_reservation(
+            &target,
+            &ReleaseNetwork {
+                attachment_id: new.attachment_id,
+                expected_revision: new.revision,
+            },
+        )
+        .unwrap();
+        let unrelated = operation(&mut c, "elsewhere", "other", "network_reservation");
+        assert_eq!(
+            c.reserve_network(&unrelated, &reserve("other-tap", "home"))
+                .err()
+                .unwrap()
+                .code,
+            "E_RESOURCE_EXHAUSTED"
+        );
     }
 
     #[test]

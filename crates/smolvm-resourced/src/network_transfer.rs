@@ -7,7 +7,7 @@ use crate::ipc::{valid_id, Expected, Fault, Request, Result};
 use crate::network_lease_catalog::{AttachmentDescriptor, TapLease};
 use crate::network_memberships::{self, Membership};
 use crate::network_runtime::NetworkRuntime;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::Ipv4Addr;
@@ -130,7 +130,7 @@ pub(crate) fn fence_source(
     // The retired TAP and its prior kernel publication receipt are durable.
     // Retrying after source exit or Worker restart returns the same fence.
     if source_retired(catalog, execution, &transfer)? {
-        save_source_hold(catalog, execution, &transfer)?;
+        save_source_hold(&catalog.db, &execution.incarnation_id, &transfer)?;
         return Ok(receipt);
     }
     if !network.overlay().permits_source_fence(&transfer, execution) {
@@ -149,7 +149,7 @@ pub(crate) fn fence_source(
         return Err(fenced());
     }
 
-    save_source_hold(catalog, execution, &transfer)?;
+    save_source_hold(&catalog.db, &execution.incarnation_id, &transfer)?;
     network.retire_port(catalog, &lease)?;
     if !source_retired(catalog, execution, &transfer)? {
         return Err(fenced());
@@ -174,12 +174,12 @@ pub(crate) fn source_receipt(execution: &Execution, transfer: &Transfer) -> Sour
     }
 }
 
-fn save_source_hold(catalog: &Catalog, execution: &Execution, transfer: &Transfer) -> Result<()> {
+fn save_source_hold(db: &Connection, incarnation: &str, transfer: &Transfer) -> Result<()> {
     // The source slice must retain the stable address across retries, Worker
     // restarts, and withdrawal snapshots. M13 retires the address when the
     // logical machine no longer owns it.
     let encoded = encoded(transfer)?;
-    catalog.db.execute(
+    db.execute(
         "INSERT OR IGNORE INTO network_overlay_source_fences
          (migration_id,route_domain_id,private_ipv4,source_incarnation_id,transfer_json)
          VALUES(?1,?2,?3,?4,?5)",
@@ -187,20 +187,112 @@ fn save_source_hold(catalog: &Catalog, execution: &Execution, transfer: &Transfe
             transfer.migration_id,
             transfer.route_domain_id,
             u32::from(transfer.private_ipv4),
-            execution.incarnation_id,
+            incarnation,
             encoded
         ],
     )?;
-    let matches = catalog.db.query_row(
+    let matches = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM network_overlay_source_fences
          WHERE migration_id=?1 AND source_incarnation_id=?2 AND transfer_json=?3)",
-        params![transfer.migration_id, execution.incarnation_id, encoded],
+        params![transfer.migration_id, incarnation, encoded],
         |row| row.get::<_, bool>(0),
     )?;
     if !matches {
         return Err(conflict());
     }
     Ok(())
+}
+
+pub(crate) fn reclaim_departed_address(
+    tx: &Transaction<'_>,
+    operation: &str,
+    network: &str,
+    dns: Option<&str>,
+    returning: &Transfer,
+) -> Result<bool> {
+    if returning.network_mode != "native" {
+        return Ok(false);
+    }
+    let mut statement = tx.prepare(
+        "SELECT a.attachment_id,json_extract(fence.result,'$.details.overlay_fence'),tap.descriptor_json
+         FROM network_attachments a
+         JOIN machine_migrations old ON old.instance_id=a.instance_id AND old.side='source' AND old.state='complete'
+         JOIN machine_migrations incoming ON incoming.migration_id=:migration AND incoming.native_operation_id=:op
+         JOIN machine_migration_receipts fence ON fence.migration_id=old.migration_id AND fence.step='fence_source'
+         JOIN machine_migration_receipts finished ON finished.migration_id=old.migration_id AND finished.step='finalize_source'
+         JOIN network_tap_leases tap ON tap.attachment_id=a.attachment_id AND tap.operation_id=a.operation_id
+         JOIN network_kernel_receipts published USING(lease_id)
+         LEFT JOIN network_dns_names name ON name.attachment_id=a.attachment_id
+         WHERE a.network_id=:network AND a.private_ipv4=:address AND a.state='reserved'
+           AND a.route_id='deep' AND a.mode='native' AND (name.name IS NULL OR name.name IS :dns)
+           AND incoming.side='target' AND incoming.state='imported' AND incoming.decision_json IS NULL
+           AND json_extract(old.ticket_json,'$.machine_id')=:machine
+           AND json_extract(incoming.ticket_json,'$.machine_id')=:machine
+           AND json_extract(old.ticket_json,'$.source.worker_id')=:worker
+           AND json_extract(incoming.ticket_json,'$.target.worker_id')=:worker
+           AND json_extract(old.ticket_json,'$.target.owner_epoch')<=:owner_epoch
+           AND json_extract(incoming.ticket_json,'$.source.owner_epoch')=:owner_epoch
+           AND json_extract(old.decision_json,'$.migration_id')=old.migration_id
+           AND json_extract(old.decision_json,'$.ticket_digest')=old.ticket_digest
+           AND json_extract(old.decision_json,'$.source_fence_proof')=json_extract(fence.result,'$.proof')
+           AND json_extract(fence.result,'$.ticket_digest')=old.ticket_digest
+           AND json_extract(finished.result,'$.ticket_digest')=old.ticket_digest
+           AND json_extract(finished.result,'$.execution.instance_id')=old.instance_id
+           AND tap.state='retired' AND tap.instance_id=old.instance_id
+           AND tap.route_id=a.route_id AND tap.bundle_digest=json_extract(old.ticket_json,'$.source.bundle_digest')
+           AND json_extract(fence.result,'$.details.overlay_fence.migration_id')=old.migration_id
+           AND json_extract(fence.result,'$.details.overlay_fence.source_instance_id')=old.instance_id
+           AND json_extract(fence.result,'$.details.overlay_fence.source_attachment_id')=a.attachment_id
+           AND json_extract(fence.result,'$.details.overlay_fence.source_execution_epoch')=tap.execution_epoch
+           AND json_extract(fence.result,'$.details.overlay_fence.source_incarnation_id')=tap.incarnation_id
+           AND tap.revision>json_extract(fence.result,'$.details.overlay_fence.source_attachment_revision')
+           AND published.published_revision<=json_extract(fence.result,'$.details.overlay_fence.source_attachment_revision')
+           AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.instance_id=a.instance_id AND e.phase<>'exited')
+           AND NOT EXISTS(SELECT 1 FROM network_tap_leases live
+                          WHERE live.attachment_id=a.attachment_id AND live.state<>'retired')
+         LIMIT 2",
+    )?;
+    let mut rows = statement.query(named_params! {
+        ":migration": returning.migration_id,
+        ":op": operation,
+        ":network": network,
+        ":address": u32::from(returning.private_ipv4),
+        ":dns": dns,
+        ":machine": returning.machine_id,
+        ":worker": returning.target_worker_id,
+        ":owner_epoch": returning.expected_owner_epoch,
+    })?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let attachment: String = row.get(0)?;
+    let fence: SourceFence =
+        serde_json::from_str(&row.get::<_, String>(1)?).map_err(|_| fenced())?;
+    let descriptor: AttachmentDescriptor =
+        serde_json::from_str(&row.get::<_, String>(2)?).map_err(|_| fenced())?;
+    if rows.next()?.is_some()
+        || !fence.matches(&fence.transfer)
+        || !source_descriptor(&descriptor, &fence.transfer)
+        || fence.machine_id != returning.machine_id
+        || fence.source_worker_id != returning.target_worker_id
+        || fence.route_domain_id != returning.route_domain_id
+        || fence.private_ipv4 != returning.private_ipv4
+        || fence.transfer.guest_ipv4 != returning.guest_ipv4
+        || fence.transfer.guest_gateway_ipv4 != returning.guest_gateway_ipv4
+        || fence.transfer.guest_prefix != returning.guest_prefix
+        || fence.transfer.guest_mac != returning.guest_mac
+    {
+        return Ok(false);
+    }
+    // Keep ordinary allocation fenced even if this incoming migration is cancelled
+    // while the address's remote route is withdrawn. The slot and DNS change in the
+    // same transaction as the exact new reservation.
+    save_source_hold(tx, &fence.source_incarnation_id, &fence.transfer)?;
+    Ok(tx.execute(
+        "UPDATE network_attachments SET state='released',revision=revision+1
+         WHERE attachment_id=? AND state='reserved'",
+        [&attachment],
+    )? == 1)
 }
 
 pub(crate) fn source_descriptor(attachment: &AttachmentDescriptor, transfer: &Transfer) -> bool {
