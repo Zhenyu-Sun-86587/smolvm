@@ -511,8 +511,19 @@ fn make_receipt(input: &Input, mut result: Value) -> Result<Value> {
 }
 
 fn remember(catalog: &mut Catalog, input: &Input, phase: &str, result: Value) -> Result<Value> {
+    remember_with(catalog, input, phase, result, |_| Ok(()))
+}
+
+fn remember_with(
+    catalog: &mut Catalog,
+    input: &Input,
+    phase: &str,
+    result: Value,
+    update: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+) -> Result<Value> {
     let result = make_receipt(input, result)?;
     let tx = catalog.db.transaction()?;
+    update(&tx)?;
     tx.execute(
         "UPDATE machine_migrations SET state=? WHERE migration_id=?",
         params![phase, input.ticket().id],
@@ -2602,19 +2613,20 @@ impl crate::worker::Worker {
                     None
                 };
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
-                products::remove_aborted_target(&self.catalog, &input.ticket().id)?;
                 release_import(
                     &mut self.catalog,
                     &self.objects,
                     self.statepoints.directory(),
                     &input,
                 )?;
-                remember(
+                // A retry must never mistake restored historical heads for provisional target heads.
+                remember_with(
                     &mut self.catalog,
                     &input,
                     "aborted",
                     json!({"details":{
                     "writer_closed":true,"tap_closed":true,"relay_closed":true,"network_aborted":aborted}}),
+                    |tx| products::remove_aborted_target(tx, &input.ticket().id),
                 )
             }
             ("resume_source", "reserved" | "held" | "fenced" | "resuming")

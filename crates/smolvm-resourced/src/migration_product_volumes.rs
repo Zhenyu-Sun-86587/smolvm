@@ -476,19 +476,24 @@ mod tests {
                 [],
             )
             .unwrap();
-        for _ in 0..2 {
-            remove_aborted_target(&catalog, "return-abort").unwrap();
+        {
+            let tx = catalog.db.unchecked_transaction().unwrap();
+            remove_aborted_target(&tx, "return-abort").unwrap();
+            // An interrupted receipt write must roll back the recovered heads as well.
         }
+        assert_heads(&catalog, 0);
+        assert_binding(&catalog, ("new-instance", 0, 4, 3));
+        let tx = catalog.db.unchecked_transaction().unwrap();
+        remove_aborted_target(&tx, "return-abort").unwrap();
+        tx.execute(
+            "UPDATE machine_migrations SET state='aborted' WHERE migration_id='return-abort'",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
         assert_heads(&catalog, 2);
         assert_binding(&catalog, ("old-instance", 7, 2, 1));
         assert!(guard_mutation(&catalog, "data-volume").is_err());
-        catalog
-            .db
-            .execute(
-                "UPDATE machine_migrations SET state='aborted' WHERE migration_id='return-abort'",
-                [],
-            )
-            .unwrap();
         let request = incoming(&catalog, "return-commit", &bundle);
         install_target(
             &catalog,
@@ -891,8 +896,7 @@ fn restore_returns(tx: &Transaction<'_>, migration: &str) -> Result<BTreeSet<Str
     Ok(restored)
 }
 
-pub(crate) fn remove_aborted_target(catalog: &Catalog, migration: &str) -> Result<()> {
-    let tx = catalog.db.unchecked_transaction()?;
+pub(crate) fn remove_aborted_target(tx: &Transaction<'_>, migration: &str) -> Result<()> {
     let aborting: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE migration_id=? AND side='target'
                        AND state='aborting' AND decision_json IS NULL)",
@@ -904,7 +908,7 @@ pub(crate) fn remove_aborted_target(catalog: &Catalog, migration: &str) -> Resul
             "only an undecided target can restore retired disk heads",
         ));
     }
-    let volumes = read(&tx, migration)?;
+    let volumes = read(tx, migration)?;
     for volume in &volumes {
         let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM writer_reservations r JOIN writer_grants g USING(operation_id)
@@ -918,7 +922,7 @@ pub(crate) fn remove_aborted_target(catalog: &Catalog, migration: &str) -> Resul
             ));
         }
     }
-    let restored = restore_returns(&tx, migration)?;
+    let restored = restore_returns(tx, migration)?;
     for volume in volumes {
         if restored.contains(&volume.volume_id) {
             continue;
@@ -936,7 +940,6 @@ pub(crate) fn remove_aborted_target(catalog: &Catalog, migration: &str) -> Resul
         "DELETE FROM migration_product_volumes WHERE migration_id=?",
         [migration],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
