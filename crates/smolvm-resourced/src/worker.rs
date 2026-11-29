@@ -636,6 +636,18 @@ impl Worker {
             ));
         }
         let result = match request.method.as_str() {
+            "OpenMigrationTemplateRoot" => {
+                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
+                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
+                }
+                let (id, bytes, file) = self.open_migration_root(request)?;
+                return Ok(Reply {
+                    result: json!({"generation_id":id,"bytes":bytes}),
+                    table: vec![ipc::FdEntry { index: 0, resource_id: id, role: "migration_template_root".into() }],
+                    descriptors: vec![file.into()],
+                    delivered: None,
+                });
+            }
             "MachineMigrationStep" => {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
                     return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
@@ -3173,7 +3185,7 @@ fn serve_packet(
             request.method.as_str(),
             "PrepareBackupClosure" | "ImportImmutableClosure"
         )
-        || request.method == "MachineMigrationStep" && step == Some("prepare_target");
+        || request.method == "MachineMigrationStep" && matches!(step, Some("prepare_target" | "prewarm_target"));
     if bulk && descriptors.len() <= 1 {
         let capacity = MAX_DEFERRED_BULK + if release { RESERVED_BULK_RELEASES } else { 0 };
         if deferred.len() >= capacity {

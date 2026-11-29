@@ -1,13 +1,13 @@
 //! One Worker-wide ledger for managed execution and whole-batch reservations.
 use crate::ipc::{Fault, Result};
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-#[derive(Copy, Clone, Debug, Serialize)]
+#[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Capacity {
     pub vcpus: u64,
     pub memory_mib: u64,
@@ -89,7 +89,11 @@ pub(crate) fn limits(db: &Connection) -> Result<Capacity> {
 fn used(db: &Connection) -> Result<Capacity> {
     // The durable capture journal is itself its reservation. Publication or
     // abort ends the reservation as part of the operation's terminal commit.
-    Ok(db.query_row("SELECT COALESCE(SUM(vcpus),0),COALESCE(SUM(memory_mib),0) + (
+    Ok(db.query_row("WITH prewarm(cpu,ram,bytes) AS (
+            SELECT COALESCE(SUM(vcpus),0),COALESCE(SUM(memory_mib),0),COALESCE(SUM(storage_bytes),0)
+            FROM machine_migration_prewarms WHERE reserved_until>unixepoch()
+        ) SELECT COALESCE(SUM(vcpus),0) + (SELECT cpu FROM prewarm),
+                 COALESCE(SUM(memory_mib),0) + (SELECT ram FROM prewarm) + (
             SELECT COALESCE(SUM(ram + (ram + ?3 - 1) / ?3 + ?4),0) FROM (
               SELECT CAST(json_extract(b.template,'$.memory_mib') AS INTEGER) * ?5 AS ram
               FROM managed_fork_batches b JOIN operations o USING(operation_id)
@@ -99,7 +103,7 @@ fn used(db: &Connection) -> Result<Capacity> {
                AND a.failure IS NULL AND (r.state IN ('available','deleting')
                  OR (o.phase='NEW' AND r.state IS NULL))
             )),
-        COALESCE(SUM(storage_bytes),0) + (SELECT COALESCE(SUM(
+        COALESCE(SUM(storage_bytes),0) + (SELECT bytes FROM prewarm) + (SELECT COALESCE(SUM(
             CAST(json_extract(b.template,'$.memory_mib') AS INTEGER) * ?1 *
             CASE WHEN b.selected_memory_fork_backend='kernel_cow' THEN ?5 ELSE 1 END + ?2),0)
             FROM managed_fork_batches b JOIN operations o USING(operation_id)
@@ -141,7 +145,7 @@ pub(crate) fn require_kernel_anchor_room(db: &rusqlite::Transaction<'_>, memory_
     check_room(db, Capacity { vcpus: 0, memory_mib: estimated, storage_bytes: 0 })
 }
 
-fn check_room(db: &rusqlite::Transaction<'_>, request: Capacity) -> Result<()> {
+pub(crate) fn check_room(db: &rusqlite::Transaction<'_>, request: Capacity) -> Result<()> {
     crate::lifecycle_controller::check_admission(db,request.memory_mib)?;
     let limit = limits(db)?;
     let allocated = used(db)?;

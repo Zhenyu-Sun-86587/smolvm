@@ -328,7 +328,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=40 => {
+            1..=41 => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -465,10 +465,11 @@ impl Catalog {
         tx.execute_batch(include_str!("schema_migration_product_volumes.sql"))?;
         tx.execute_batch(include_str!("schema_migration_network.sql"))?;
         tx.execute_batch(include_str!("schema_migration_volume_returns.sql"))?;
+        tx.execute_batch(include_str!("schema_migration_prewarm.sql"))?;
         if version < 37 {
             tx.execute_batch(include_str!("schema_boot_environment.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 40)?;
+        tx.pragma_update(None, "user_version", 41)?;
         tx.commit()?;
         Ok(Self { db, capture_wakeup: true })
     }

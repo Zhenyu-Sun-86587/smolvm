@@ -21,6 +21,9 @@ use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
+#[path = "machine_migration_prewarm.rs"]
+mod prewarm;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Endpoint {
@@ -212,6 +215,7 @@ impl Input {
         matches!(
             self.request.step.as_str(),
             "preflight_target"
+                | "prewarm_target"
                 | "prepare_target"
                 | "activate_target"
                 | "abort_target"
@@ -1082,13 +1086,18 @@ fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
         .filter(|device| !device.disk.read_only)
         .try_fold(0u64, |sum, device| sum.checked_add(device.capacity_bytes))
         .ok_or_else(|| Fault::invalid("source disk capacity overflow"))?;
+    let root = if input.ticket().mode == "live" {
+        prewarm::inspect(catalog, &plan)
+    } else {
+        None
+    };
     make_receipt(
         input,
         json!({"details":{"profile":profile,
         "vcpus":plan.machine.cpus,"memory_mib":plan.machine.memory_mib,"storage_bytes":storage,
         "product_volumes":product_volumes,"reversible_network":attachment.is_some(),
         "source_attachment":attachment, "historical_network":history,
-        "network_topology":plan.machine.network}}),
+        "network_topology":plan.machine.network,"prewarm_template_root":root}}),
     )
 }
 
@@ -1156,18 +1165,18 @@ fn preflight(
     }
     make_receipt(
         input,
-        json!({"details":{"boot_environment_migration":true}}),
+        json!({"details":{"boot_environment_migration":true,"prewarm_template_root_v1":true}}),
     )
 }
 
-fn import_spec(input: &Input) -> Result<Value> {
+fn import_spec(input: &Input, id: &str) -> Result<Value> {
     let mut spec = input.import.clone().ok_or_else(|| {
         Fault::new(
             "E_MIGRATION_TRANSFER_REQUIRED",
             "verified transfer has not arrived",
         )
     })?;
-    if spec["import_id"] != input.ticket().id
+    if spec["import_id"] != id
         || spec["state_reader_id"] != input.endpoint().reader_id
         || !spec["worker_manifest_digest"]
             .as_str()
@@ -1376,7 +1385,8 @@ fn prepare_target(
     )?;
     if import_state == "imported" {
         if !descriptors.is_empty()
-            && saved_import.as_deref() != Some(encode(import_spec(input)?)?.as_str())
+            && saved_import.as_deref()
+                != Some(encode(import_spec(input, &input.ticket().id)?)?.as_str())
         {
             return Err(fenced(
                 "target import receipt differs from the original transferred closure",
@@ -1388,7 +1398,7 @@ fn prepare_target(
                 "waiting for already admitted target closure verification",
             ));
         }
-        let spec = import_spec(input)?;
+        let spec = import_spec(input, &input.ticket().id)?;
         if spec["generation_ids"] != json!(details.generation_ids) || descriptors.len() != 1 {
             return Err(fenced(
                 "target import differs from the exact selected generations",
@@ -2345,7 +2355,7 @@ impl crate::worker::Worker {
         let input: Input = request.payload()?;
         input.validate(&self.catalog, request)?;
         let step = input.request.step.as_str();
-        if step != "prepare_target" && !descriptors.is_empty() {
+        if !matches!(step, "prepare_target" | "prewarm_target") && !descriptors.is_empty() {
             return Err(Fault::invalid("unexpected migration transfer descriptor"));
         }
         if state(&self.catalog, &input)?.is_none() {
@@ -2353,6 +2363,7 @@ impl crate::worker::Worker {
                 step,
                 "inspect_source"
                     | "preflight_target"
+                    | "prewarm_target"
                     | "hold_source"
                     | "prepare_target"
                     | "abort_target"
@@ -2382,6 +2393,7 @@ impl crate::worker::Worker {
                 return Err(fenced("migration step no longer has the claimed authority"));
             }
             match step {
+                "prewarm_target" => prewarm::replay(&input, &result)?,
                 "activate_target" | "finalize_source" | "finalize_target" => {
                     if decision.as_deref() != Some(input.decision()?.as_str()) {
                         return Err(fenced("owner decision changed on replay"));
@@ -2449,6 +2461,16 @@ impl crate::worker::Worker {
             ("preflight_target", "new") => {
                 preflight(&mut self.catalog, &input, &self.boot, &self.network)
             }
+            ("prewarm_target", "new" | "reserved") => prewarm::target(
+                &mut self.catalog,
+                &self.objects,
+                &self.boot,
+                &self.network,
+                &mut self.closure_imports,
+                &input,
+                request,
+                descriptors,
+            ),
             ("hold_source", "new" | "reserved") => hold_source(
                 &mut self.catalog,
                 &self.objects,
@@ -2653,6 +2675,7 @@ impl crate::worker::Worker {
                     self.statepoints.directory(),
                     &input,
                 )?;
+                prewarm::release(&mut self.catalog, &mut self.closure_imports, &input)?;
                 // A retry must never mistake restored historical heads for provisional target heads.
                 remember_with(
                     &mut self.catalog,
@@ -2761,6 +2784,7 @@ impl crate::worker::Worker {
                     self.statepoints.directory(),
                     &input,
                 )?;
+                prewarm::release(&mut self.catalog, &mut self.closure_imports, &input)?;
                 products::finish_target(&self.catalog, &self.objects, &input.ticket().id)?;
                 remember(&mut self.catalog, &input, "complete", json!({}))
             }
@@ -2769,6 +2793,14 @@ impl crate::worker::Worker {
             )),
         }
     }
+}
+
+pub(crate) fn consume_prewarm_budget(
+    tx: &rusqlite::Transaction<'_>,
+    operation: &str,
+    needed: crate::admission::Capacity,
+) -> Result<()> {
+    prewarm::consume_budget(tx, operation, needed)
 }
 
 pub(crate) fn source_operation(catalog: &Catalog, op: &str) -> Result<bool> {
@@ -3049,6 +3081,46 @@ mod tests {
             bundle_manifest: Value::Null,
             import: None,
         }
+    }
+
+    #[test]
+    fn prewarm_capacity_is_scoped_and_consumed_transactionally() {
+        use crate::admission::{Capacity, status};
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog =
+            Catalog::open(&directory.path().join("catalog.sqlite"), "boot", "serve").unwrap();
+        let mut input = input("prewarm_target");
+        input.request.ticket.mode = "live".into();
+        reserve(&catalog, &input).unwrap();
+        catalog.db.execute(
+            "INSERT INTO machine_migration_prewarms
+             VALUES(?, ?, 1, 256, 4096, unixepoch()+60, NULL)",
+            params![input.ticket().id, digest(b"inspect")],
+        ).unwrap();
+        let capacity = Capacity { vcpus: 1, memory_mib: 256, storage_bytes: 4096 };
+        let allocated = |db: &rusqlite::Connection| {
+            status(db).unwrap()["allocated"]["memory_mib"].as_u64().unwrap()
+        };
+        assert_eq!(allocated(&catalog.db), 256);
+        {
+            let tx = catalog.db.transaction().unwrap();
+            consume_prewarm_budget(&tx, "different-operation", capacity).unwrap();
+            let wrong = Capacity { memory_mib: 128, ..capacity };
+            assert!(consume_prewarm_budget(&tx, &input.op(), wrong).is_err());
+            assert_eq!(allocated(&tx), 256);
+            consume_prewarm_budget(&tx, &input.op(), capacity).unwrap();
+            assert_eq!(allocated(&tx), 0);
+        }
+        assert_eq!(allocated(&catalog.db), 256);
+        let tx = catalog.db.transaction().unwrap();
+        consume_prewarm_budget(&tx, &input.op(), capacity).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(allocated(&catalog.db), 0);
+        catalog.db.execute(
+            "UPDATE machine_migration_prewarms SET reserved_until=unixepoch()-1",
+            [],
+        ).unwrap();
+        assert_eq!(allocated(&catalog.db), 0);
     }
 
     #[test]

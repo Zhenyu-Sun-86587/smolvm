@@ -415,6 +415,9 @@ fn queue(
     let devices_json = serde_json::to_string(&devices).map_err(invalid)?;
     let volume_map_json = serde_json::to_string(&volume_map).map_err(invalid)?;
     catalog.begin_with_handoff(request, "restore_target", predecessor, |tx| {
+        if migration {
+            crate::machine_migration::consume_prewarm_budget(tx, id, capacity)?;
+        }
         crate::admission::reserve(tx, id, &expected.instance_id, capacity)?;
         if migration {
             for device in &devices {
