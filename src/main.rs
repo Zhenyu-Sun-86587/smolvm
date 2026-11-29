@@ -5,6 +5,15 @@ use tracing_subscriber::EnvFilter;
 
 use smolvm::cli;
 
+const CLI_LONG_HELP: &str = if cfg!(all(target_os = "linux", feature = "deep-runtime")) {
+    concat!(
+        "This Linux deep-runtime build requires a verified per-VM systemd scope and UID isolation to start a VM.\n\n",
+        include_str!("../AGENTS.md")
+    )
+} else {
+    include_str!("../AGENTS.md")
+};
+
 /// smolvm - build and run portable, self-contained virtual machines
 #[derive(Parser, Debug)]
 #[command(name = "smolvm", bin_name = "smolvm")]
@@ -12,9 +21,7 @@ use smolvm::cli;
     about = "Build and run portable, self-contained virtual machines",
     after_help = "Agents: run `smolvm --help` for full documentation including CLI reference and Smolfile schema"
 )]
-#[command(
-    long_about = include_str!("../AGENTS.md")
-)]
+#[command(long_about = CLI_LONG_HELP)]
 #[command(version)]
 struct Cli {
     /// How a failure is reported on stderr: `text`, or `json` for
@@ -41,7 +48,6 @@ enum ErrorFormat {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Manage machines (create, start, stop, exec)
-    /// (boxed: the machine arg structs dwarf every other variant)
     #[command(subcommand, visible_alias = "vm")]
     Machine(Box<cli::machine::MachineCmd>),
 
