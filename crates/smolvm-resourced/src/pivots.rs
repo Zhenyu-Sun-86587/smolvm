@@ -133,14 +133,26 @@ fn verify_plan(plan: &mut Plan) -> Result<()> {
     Ok(())
 }
 
-fn old_closures(catalog: &Catalog, plan: &Plan) -> Result<Vec<Vec<BlockObject>>> {
+impl Plan {
+    fn source_heads(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.heads
+            .iter()
+            .map(|head| (head.volume_id.as_str(), head.head_resource_id.as_str()))
+    }
+}
+
+fn old_closures<'a>(
+    catalog: &Catalog,
+    heads: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<Vec<BlockObject>>> {
+    let head_count = heads.len();
     let mut closures = Vec::new();
-    for head in &plan.heads {
-        let closure = catalog.block_closure(&head.head_resource_id)?;
+    for (volume_id, head_resource_id) in heads {
+        let closure = catalog.block_closure(head_resource_id)?;
         let object = &closure[0];
         let registered = VolumeHead {
-            volume_id: head.volume_id.clone(),
-            head_resource_id: head.head_resource_id.clone(),
+            volume_id: volume_id.into(),
+            head_resource_id: head_resource_id.into(),
         };
         if !object.spec.mutable()
             || catalog.volume_identity(&registered)? != object.backing_identity
@@ -157,7 +169,51 @@ fn old_closures(catalog: &Catalog, plan: &Plan) -> Result<Vec<Vec<BlockObject>>>
         }
         closures.push(closure);
     }
+    let ancestor_count = closures
+        .iter()
+        .flatten()
+        .map(|object| &object.spec.resource_id)
+        .collect::<HashSet<_>>()
+        .len();
+    if ancestor_count + head_count > MAX_FDS {
+        return Err(Fault::new(
+            "E_RESOURCE_LIMIT",
+            "writer pivot closure exceeds one descriptor packet",
+        ));
+    }
     Ok(closures)
+}
+
+pub(crate) fn check_capture_budget(catalog: &Catalog, heads: &[VolumeHead]) -> Result<()> {
+    old_closures(
+        catalog,
+        heads.iter().map(|head| (head.volume_id.as_str(), head.head_resource_id.as_str())),
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapturePivotDecision {
+    NoActivePivot,
+    Pending,
+    Committed,
+}
+
+pub(crate) fn capture_decision(catalog: &Catalog, operation: &str) -> Result<CapturePivotDecision> {
+    let state: Option<String> = catalog
+        .db
+        .query_row(
+            "SELECT state FROM writer_pivots WHERE operation_id=?",
+            [operation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match state.as_deref() {
+        None | Some("aborted") => CapturePivotDecision::NoActivePivot,
+        Some("preparing" | "offered") => CapturePivotDecision::Pending,
+        Some("commit" | "complete") => CapturePivotDecision::Committed,
+        _ => return Err(Fault::new("E_CATALOG", "unrecognized writer pivot decision")),
+    })
 }
 
 fn candidate(catalog: &Catalog, root: &File, op: &str, id: &str) -> Result<BlockObject> {
@@ -193,19 +249,7 @@ pub fn prepare(
     let id = &operation.operation_id;
     let mut plan: Plan = request.payload()?;
     verify_plan(&mut plan)?;
-    let sources = old_closures(catalog, &plan)?;
-    let ancestor_count = sources
-        .iter()
-        .flatten()
-        .map(|object| &object.spec.resource_id)
-        .collect::<HashSet<_>>()
-        .len();
-    if ancestor_count + plan.heads.len() > MAX_FDS {
-        return Err(Fault::new(
-            "E_RESOURCE_LIMIT",
-            "writer pivot closure exceeds one descriptor packet",
-        ));
-    }
+    let sources = old_closures(catalog, plan.source_heads())?;
     let pivot = if let Some(existing) = catalog.writer_pivot(id)? {
         existing.check_scope(execution)?;
         if existing.plan != plan {
@@ -435,7 +479,7 @@ fn finish(
     let mut old_heads = Vec::new();
     let mut fences = Vec::new();
     let mut closed_candidates = Vec::new();
-    for (old, new) in old_closures(catalog, &pivot.plan)?
+    for (old, new) in old_closures(catalog, pivot.plan.source_heads())?
         .into_iter()
         .zip(candidates)
     {
@@ -726,6 +770,58 @@ pub(crate) fn exact_successors(
         heads.push(next);
     }
     Ok(heads)
+}
+
+#[cfg(test)]
+#[test]
+fn capture_budget_counts_the_shared_closure_and_new_heads_together() {
+    use crate::blocks::BlockSpec;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(&temporary.path().join("catalog.sqlite"), "boot", "session").unwrap();
+    catalog.db.execute_batch(
+        "INSERT INTO runtime_bundles VALUES('bundle','reader',1);
+         INSERT INTO operations VALUES
+            ('launch','launch','digest','deep','machine','bundle',0,NULL,'COMPLETED','NONE',1);",
+    ).unwrap();
+    let insert_block = |spec: BlockSpec| {
+        let identity = format!("identity-{}", spec.resource_id);
+        catalog.db.execute(
+            "INSERT INTO resources VALUES(?,'block_head','available','durable',?,'{}','digest','launch',1)",
+            params![spec.resource_id, !spec.mutable()],
+        ).unwrap();
+        catalog.db.execute(
+            "INSERT INTO managed_blocks VALUES(?,'launch',?,?)",
+            params![spec.resource_id, serde_json::to_string(&spec).unwrap(), identity],
+        ).unwrap();
+        if spec.mutable() {
+            catalog.db.execute(
+                "INSERT INTO volume_heads VALUES(?,?,?)",
+                params![spec.volume_id, spec.resource_id, identity],
+            ).unwrap();
+        }
+    };
+    insert_block(BlockSpec {
+        resource_id: "shared".into(), capacity_bytes: 4096, volume_id: None, backing_id: None,
+        content_sha256: None, sealed: true,
+    });
+    let mut heads = Vec::new();
+    for volume in ["a", "b"] {
+        let mut backing = String::from("shared");
+        for depth in 1..=31 {
+            let resource = format!("{volume}-{depth}");
+            insert_block(BlockSpec {
+                resource_id: resource.clone(), capacity_bytes: 4096, volume_id: Some(volume.into()),
+                backing_id: Some(backing), content_sha256: None, sealed: depth < 31,
+            });
+            backing = resource;
+        }
+        heads.push(VolumeHead { volume_id: volume.into(), head_resource_id: backing });
+    }
+    check_capture_budget(&catalog, &heads[..1]).unwrap();
+    let error = check_capture_budget(&catalog, &heads).unwrap_err();
+    assert_eq!(error.code, "E_RESOURCE_LIMIT");
+    assert_eq!(error.message, "writer pivot closure exceeds one descriptor packet");
 }
 
 #[cfg(test)]

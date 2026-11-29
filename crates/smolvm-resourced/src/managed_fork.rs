@@ -1,10 +1,11 @@
 //! One held source cut per admitted batch, independent of the HTTP connection.
 use crate::admission::{self, Capacity};
-use crate::catalog::{Catalog, Execution, Operation};
+use crate::catalog::{Catalog, Execution, Operation, VolumeHead};
 use crate::escrow::Escrow;
 use crate::ipc::{valid_id, Fault, Request, Result};
 use crate::managed::{key, machine_id, Machine, Restore};
 use crate::native_control::{Endpoint, Inventory};
+use crate::pivots::{self, CapturePivotDecision};
 use crate::statepoint_capture::{self, Export, Purpose};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -350,6 +351,7 @@ pub(crate) fn submit(
     let template_bytes = serde_json::to_string(&template.machine).map_err(invalid)?;
     let mut dest = BTreeMap::new();
     let mut grants = HashSet::new();
+    let mut observed_heads = Vec::new();
     for disk in &inv.devices {
         let item = &disk["block"]["managed_attachment"];
         if let Some(v) = item["writable_head_id"].as_str() {
@@ -364,6 +366,7 @@ pub(crate) fn submit(
                 .as_str()
                 .ok_or_else(|| conflict("missing observed writer grant"))?;
             grants.insert(g);
+            observed_heads.push(VolumeHead { volume_id: vol.clone(), head_resource_id: v.into() });
             dest.insert(vol, key(id, "next", dest.len()));
         }
     }
@@ -373,6 +376,12 @@ pub(crate) fn submit(
     let pivot=grants.iter().next().map(|grant|->Result<String>{
         let previous=c.writer_grant(grant)?.ok_or_else(||conflict("missing current writer grant"))?;
         if previous.incarnation_id!=incarnation || previous.execution_epoch!=source.execution_epoch || previous.state!="attached"{return Err(conflict("source writer epoch changed"))}
+        observed_heads.sort_unstable();
+        let writers = c.writer_set(&previous.operation_id)?.ok_or_else(||conflict("missing writer heads"))?;
+        if observed_heads != writers.heads {
+            return Err(conflict("source inventory differs from the current writer heads"));
+        }
+        pivots::check_capture_budget(c, &writers.heads)?;
         Ok(json!({"operation_id":id,"request_digest":r.operation()?.1,"previous_grant_revision":previous.revision,
             "admitted_grant_id":previous.grant_id,"next_grant_id":key(id,"grant",0),"destinations":dest}).to_string())
     }).transpose()?;
@@ -554,6 +563,7 @@ struct Job {
     network: bool,
     pivot: Option<String>,
     kernel_cow: bool,
+    cancel_requested: bool,
     credential_relay_hold: Option<String>,
 }
 impl Job {
@@ -791,8 +801,8 @@ mod backend_tests {
 #[cfg(test)]
 mod relay_tests {
     use super::{
-        active_credential_relay_hold, credential_relay_fork_eligible, source_exited, Catalog,
-        Execution, Inventory,
+        active_credential_relay_hold, credential_relay_fork_eligible, record_pivot_reply, source_exited, Catalog,
+        Execution, Fault, Inventory, PivotCommand,
     };
     use serde_json::json;
 
@@ -881,12 +891,61 @@ mod relay_tests {
         ).unwrap();
         assert_eq!(capture_pin, "dropped");
     }
+
+    #[test]
+    fn writer_pivot_refusal_only_releases_an_uncommitted_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        catalog.db.execute_batch(
+            "INSERT INTO runtime_bundles VALUES('bundle','reader',1);
+             INSERT INTO operations VALUES
+               ('launch','launch','digest','deep','machine','bundle',0,NULL,'COMPLETED','NONE',1),
+               ('capture-op','vm_snapshot','digest','deep','machine','bundle',1,'source','NEW','NONE',1);
+             INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
+                 pid,pid_start_time,uid,phase,last_operation_id) VALUES
+                ('source','deep','machine',1,'bundle','boot',10,10,1000,'registered','launch');
+             INSERT INTO managed_fork_batches(operation_id,source_incarnation,serve_instance,capture_id,template,children,
+                 session,token,anchor,network_gate,original,stage)
+                 VALUES('capture-op','source','serve','capture','{}','[]',1,'hold','gate',0,'RUNNING','pivoting');",
+        ).unwrap();
+        let stage = || -> String {
+            catalog.db.query_row("SELECT stage FROM managed_fork_batches", [], |row| row.get(0)).unwrap()
+        };
+        let refuse = || Err(Fault::new("E_NATIVE_REFUSED", "E_RESOURCE_LIMIT writer pivot closure exceeds one descriptor packet"));
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, refuse()).unwrap();
+        assert_eq!(stage(), "pivot_aborting");
+        let missing = || Err(Fault::new("E_NATIVE_REFUSED", "ESTALE no writer pivot is in progress"));
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Abort, missing()).unwrap();
+        assert_eq!(stage(), "failure_return");
+
+        catalog.db.execute_batch(
+            "INSERT INTO writer_sets VALUES ('launch','[]','reserved',1);
+             INSERT INTO writer_grants VALUES ('old-grant','launch','source',1,'attached',1);
+             INSERT INTO writer_pivots VALUES ('capture-op','source',1,'old-grant','next-grant','hold','{}','offered',1);
+             UPDATE managed_fork_batches SET stage='pivot_aborting';",
+        ).unwrap();
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Abort, missing()).unwrap();
+        assert_eq!(stage(), "pivot_aborting");
+        catalog.db.execute_batch("UPDATE writer_pivots SET state='commit'").unwrap();
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Abort, missing()).unwrap();
+        assert_eq!(stage(), "pivoting");
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, refuse()).unwrap();
+        assert_eq!(stage(), "pivoting");
+    }
 }
+
+#[derive(Clone, Copy)]
+enum PivotCommand {
+    Drive,
+    Abort,
+}
+
+type PivotReply = (String, PivotCommand, Result<String>);
 
 pub(crate) struct Actor {
     active: HashSet<String>,
-    tx: mpsc::Sender<(String, Result<String>)>,
-    rx: mpsc::Receiver<(String, Result<String>)>,
+    tx: mpsc::Sender<PivotReply>,
+    rx: mpsc::Receiver<PivotReply>,
 }
 impl Default for Actor {
     fn default() -> Self {
@@ -898,36 +957,82 @@ impl Default for Actor {
         }
     }
 }
+
+fn record_pivot_reply(
+    catalog: &Catalog,
+    id: &str,
+    action: PivotCommand,
+    reply: Result<String>,
+) -> Result<()> {
+    let state = reply
+        .as_ref()
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(body).ok());
+    let matches = |expected: &str| {
+        state.as_ref().is_some_and(|receipt| receipt["state"] == expected && receipt["operation_id"] == id)
+    };
+    let fault = reply.as_ref().err();
+    let refused = fault.filter(|fault| fault.code == "E_NATIVE_REFUSED");
+    match action {
+        PivotCommand::Drive if matches("complete") => {
+            catalog.db.execute(
+                "UPDATE managed_fork_batches SET stage='exporting',error=NULL
+                 WHERE operation_id=? AND stage='pivoting'",
+                [id],
+            )?;
+        }
+        PivotCommand::Drive => {
+            let permanent = refused.is_some_and(|fault| {
+                let code = fault.message.split_ascii_whitespace().next();
+                matches!(code, Some("E_RESOURCE_LIMIT" | "E_HOST_IO" | "ENOSPC"))
+            });
+            let next = if permanent && pivots::capture_decision(catalog, id)? != CapturePivotDecision::Committed {
+                "pivot_aborting"
+            } else {
+                "pivoting"
+            };
+            let detail = fault.map_or("writer pivot returned an incomplete receipt", |fault| fault.message.as_str());
+            catalog.db.execute(
+                "UPDATE managed_fork_batches SET stage=?,error=? WHERE operation_id=? AND stage='pivoting'",
+                params![next, detail, id],
+            )?;
+        }
+        PivotCommand::Abort => {
+            let decision = pivots::capture_decision(catalog, id)?;
+            if decision == CapturePivotDecision::Committed {
+                // The original command may have committed immediately before
+                // the abort reached the VMM. Finish publishing that writer.
+                catalog.db.execute(
+                    "UPDATE managed_fork_batches SET stage='pivoting' WHERE operation_id=? AND stage='pivot_aborting'",
+                    [id],
+                )?;
+            } else if decision == CapturePivotDecision::NoActivePivot
+                && (matches("aborted")
+                    || refused.is_some_and(|fault| fault.message == "ESTALE no writer pivot is in progress"))
+            {
+                catalog.db.execute(
+                    "UPDATE managed_fork_batches SET stage='failure_return' WHERE operation_id=? AND stage='pivot_aborting'",
+                    [id],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Actor {
     pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str) -> Result<()> {
-        while let Ok((id, result)) = self.rx.try_recv() {
+        while let Ok((id, action, result)) = self.rx.try_recv() {
             self.active.remove(&id);
-            match result {
-                Ok(value)
-                    if serde_json::from_str::<Value>(&value)
-                        .is_ok_and(|v| v["state"] == "complete") =>
-                {
-                    c.db.execute("UPDATE managed_fork_batches SET stage='exporting',error=NULL WHERE operation_id=? AND stage='pivoting'",[id])?;
-                }
-                reply => {
-                    let detail = match reply {
-                        Err(e) => e.message,
-                        Ok(v) => v,
-                    };
-                    c.db.execute(
-                        "UPDATE managed_fork_batches SET error=? WHERE operation_id=?",
-                        params![detail, id],
-                    )?;
-                }
-            }
+            record_pivot_reply(c, &id, action, result)?;
         }
         let jobs = {
             // Keep the original command stable across reconnects. The running
             // VMM may already have accepted it even before the first catalog write.
             let mut q=c.db.prepare("SELECT operation_id,source_incarnation,capture_id,session,token,anchor,stage,original,network_gate,
                 json_remove(pivot_json,'$.admitted_grant_id','$.reconciled_writer'),(SELECT kind FROM operations o WHERE o.operation_id=b.operation_id),
-                selected_memory_fork_backend='kernel_cow',credential_relay_hold
-                FROM managed_fork_batches b WHERE stage IN ('failure_return','cancel_preflight','children','cancel_gate','arming','parking','standby','holding','pivoting','source_return','waking','kernel_confirming','kernel_abandon')
+                selected_memory_fork_backend='kernel_cow',credential_relay_hold,cancel_requested
+                FROM managed_fork_batches b WHERE stage IN ('failure_return','cancel_preflight','children','cancel_gate','arming','parking','standby','holding','pivoting','pivot_aborting','source_return','waking','kernel_confirming','kernel_abandon')
                 OR (stage='exporting' AND EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=b.operation_id AND o.kind IN ('independent_fork','fork_batch'))) ORDER BY rowid")?;
             let result = q
                 .query_map([], |r| {
@@ -945,6 +1050,7 @@ impl Actor {
                         kind: r.get(10)?,
                         kernel_cow: r.get(11)?,
                         credential_relay_hold: r.get(12)?,
+                        cancel_requested: r.get(13)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1056,8 +1162,13 @@ impl Actor {
                     return Ok(());
                 }
                 if inv.source_disposition==j.original {
-                    let reason:String=c.db.query_row("SELECT coalesce(error,'native capture refused') FROM managed_fork_batches WHERE operation_id=?",[&j.id],|r|r.get(0))?;
-                    finish_abort(c,&j.id,Some(&reason))?;
+                    let reason: Option<String> = c.db.query_row(
+                        "SELECT error FROM managed_fork_batches WHERE operation_id=?",
+                        [&j.id],
+                        |row| row.get(0),
+                    )?;
+                    let reason = reason.as_deref().or((!j.cancel_requested).then_some("native capture refused"));
+                    finish_abort(c, &j.id, reason)?;
                 }
             }
             "holding" => {
@@ -1097,22 +1208,29 @@ impl Actor {
                     )?
                 }
             }
-            "pivoting" => {
-                if !self.active.contains(&j.id) {
-                    let command = format!(
-                        "CAPTURE_BLOCK_PIVOT {scope} {}",
-                        j.pivot
-                            .as_deref()
-                            .ok_or_else(|| conflict("missing pivot plan"))?
-                    );
-                    let id = j.id.clone();
-                    let tx = self.tx.clone();
-                    self.active.insert(id.clone());
-                    thread::spawn(move || {
-                        let answer = ep.command_with_timeout(&command, std::time::Duration::from_secs(90));
-                        let _ = tx.send((id, answer));
-                    });
+            "pivoting" | "pivot_aborting" => {
+                if self.active.contains(&j.id) {
+                    return Ok(());
                 }
+                if j.stage == "pivoting" && j.cancel_requested
+                    && pivots::capture_decision(c, &j.id)? != CapturePivotDecision::Committed
+                {
+                    return j.advance(c, "pivot_aborting");
+                }
+                let (action, verb) = if j.stage == "pivot_aborting" {
+                    (PivotCommand::Abort, "CAPTURE_BLOCK_PIVOT_ABORT")
+                } else {
+                    (PivotCommand::Drive, "CAPTURE_BLOCK_PIVOT")
+                };
+                let plan = j.pivot.as_deref().ok_or_else(|| conflict("missing pivot plan"))?;
+                let command = format!("{verb} {scope} {plan}");
+                let id = j.id.clone();
+                let tx = self.tx.clone();
+                self.active.insert(id.clone());
+                thread::spawn(move || {
+                    let reply = ep.command_with_timeout(&command, std::time::Duration::from_secs(90));
+                    let _ = tx.send((id, action, reply));
+                });
             }
             "exporting" | "kernel_confirming" if j.kernel_cow => j.kernel_export(c, objects, escrow, &ep)?,
             "kernel_abandon" => j.kernel_abandon(c, &ep)?,
