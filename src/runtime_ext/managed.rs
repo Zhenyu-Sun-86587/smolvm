@@ -44,20 +44,32 @@ const LAUNCH_SCAN_INTERVAL: Duration = Duration::from_millis(600);
 struct LaunchSlots {
     active: HashSet<String>,
     retry_after: HashMap<String, Instant>,
+    waiting_for_slot: bool,
 }
 
 impl LaunchSlots {
-    fn try_start(&mut self, id: &str, now: Instant) -> bool {
-        self.active.len() < MAX_MANAGED_LAUNCHES
-            && !self.retry_after.get(id).is_some_and(|until| *until > now)
-            && self.active.insert(id.to_owned())
+    fn begin_scan(&mut self, now: Instant) {
+        self.waiting_for_slot = false;
+        self.retry_after.retain(|_, until| *until > now);
     }
 
-    fn complete(&mut self, id: String, now: Instant) {
+    fn try_start(&mut self, id: &str, now: Instant) -> bool {
+        if self.active.contains(id) || self.retry_after.get(id).is_some_and(|until| *until > now) {
+            return false;
+        }
+        if self.active.len() >= MAX_MANAGED_LAUNCHES {
+            self.waiting_for_slot = true;
+            return false;
+        }
+        self.active.insert(id.to_owned())
+    }
+
+    fn complete(&mut self, id: String, now: Instant) -> bool {
         self.active.remove(&id);
         // A failed or no-effect drive may still be listed as pending.
         // Make its slot available to other work without immediately retrying it.
         self.retry_after.insert(id, now + LAUNCH_SCAN_INTERVAL);
+        self.waiting_for_slot
     }
 }
 
@@ -69,20 +81,22 @@ pub(super) fn dispatch(socket: PathBuf) {
             .spawn(move || {
                 let slots = Arc::new(Mutex::new(LaunchSlots::default()));
                 let (wake, completed) = mpsc::sync_channel(1);
+                let mut next_scan = Instant::now();
                 loop {
+                    let periodic = Instant::now() >= next_scan;
                     boot_environment::reap();
                     if let Ok(serve) = deep_state::require_instance() {
                         if let Ok(client) = super::launch::verified_client(&socket) {
                             if let Ok(plans) = client.managed_pending(&serve) {
                                 let now = Instant::now();
-                                slots.lock().unwrap().retry_after.retain(|_, until| *until > now);
+                                slots.lock().unwrap().begin_scan(now);
                                 for plan in plans {
                                     let id = plan.launch.operation_id.clone();
                                     let mut open = slots.lock().unwrap();
-                                    if open.active.len() >= MAX_MANAGED_LAUNCHES {
-                                        break;
-                                    }
                                     if !open.try_start(&id, now) {
+                                        if open.waiting_for_slot {
+                                            break;
+                                        }
                                         continue;
                                     }
                                     drop(open);
@@ -95,16 +109,20 @@ pub(super) fn dispatch(socket: PathBuf) {
                                         if let Err(error) = drive(&client, &plan) {
                                             tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
                                         }
-                                        slots.lock().unwrap().complete(id, Instant::now());
-                                        let _ = wake.try_send(());
+                                        if slots.lock().unwrap().complete(id, Instant::now()) {
+                                            let _ = wake.try_send(());
+                                        }
                                     });
                                 }
                             }
                         }
                     }
-                    // Several completions may coalesce into one catalog scan.
-                    // The timeout covers new launches and Worker reconnects.
-                    let _ = completed.recv_timeout(LAUNCH_SCAN_INTERVAL);
+                    // A refill scan must not push the regular discovery of
+                    // new launches and Worker reconnects farther into the future.
+                    if periodic {
+                        next_scan = Instant::now() + LAUNCH_SCAN_INTERVAL;
+                    }
+                    let _ = completed.recv_timeout(next_scan.saturating_duration_since(Instant::now()));
                 }
             })
             .expect("managed launch dispatcher");
@@ -601,19 +619,22 @@ mod tests {
     fn completion_releases_a_slot_without_restarting_the_same_pending_launch() {
         let start = Instant::now();
         let mut slots = LaunchSlots::default();
+        assert!(slots.try_start("only-launch", start));
+        assert!(!slots.complete("only-launch".into(), start));
         assert!(slots.try_start("finishes", start));
         for index in 1..MAX_MANAGED_LAUNCHES {
             assert!(slots.try_start(&format!("running-{index}"), start));
         }
 
         assert!(!slots.try_start("queued", start));
-        slots.complete("finishes".into(), start);
+        assert!(slots.complete("finishes".into(), start));
+        slots.begin_scan(start);
         assert!(!slots.try_start("finishes", start));
         assert!(slots.try_start("queued", start));
         assert_eq!(slots.active.len(), MAX_MANAGED_LAUNCHES);
 
         let retry_at = start + LAUNCH_SCAN_INTERVAL;
-        slots.complete("queued".into(), retry_at);
+        assert!(!slots.complete("queued".into(), retry_at));
         assert!(slots.try_start("finishes", retry_at));
     }
 }

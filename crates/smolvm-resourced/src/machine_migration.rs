@@ -11,6 +11,7 @@ use crate::network_memberships::{self, Membership};
 use crate::network_runtime::NetworkRuntime;
 use crate::network_transfer::{self, OwnerDecision, SourceFence, Transfer};
 use crate::statepoint_catalog::Record;
+use crate::statepoints::StatePoints;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1330,7 +1331,7 @@ fn prepare_target(
     catalog: &mut Catalog,
     objects: &File,
     imports: &mut crate::disk_closure_import::Actor,
-    points: &Path,
+    points: &mut StatePoints,
     boot: &str,
     input: &Input,
     wire: &Request,
@@ -1419,7 +1420,7 @@ fn prepare_target(
             .collect();
         let capture = if live {
             Some(crate::disk_closure_import::MigrationCapture {
-                points: points.to_owned(),
+                points: points.directory().to_owned(),
                 capture_id: hold["capture_id"]
                     .as_str()
                     .ok_or_else(|| Fault::invalid("missing capture ID"))?
@@ -1467,16 +1468,21 @@ fn prepare_target(
         &details.devices,
     )?;
     if live {
-        crate::managed_state_restore::submit_migration(
-            catalog,
-            &native,
-            crate::managed_state_restore::Input {
-                name: endpoint.runtime_name.clone(),
-                capture_id: hold["capture_id"].as_str().unwrap().into(),
-                mode: crate::managed_state_restore::RestoreMode::CloneConflicts,
-                network_id: None,
-            },
-        )?;
+        let restore = || crate::managed_state_restore::Input {
+            name: endpoint.runtime_name.clone(),
+            capture_id: hold["capture_id"].as_str().unwrap().into(),
+            mode: crate::managed_state_restore::RestoreMode::CloneConflicts,
+            network_id: None,
+        };
+        if let Err(error) = crate::managed_state_restore::submit_migration(catalog, &native, restore()) {
+            if error.code != "E_RESOURCE_LIMIT" || !points.discard_unissued_import(&input.ticket().id) {
+                return Err(error);
+            }
+            // The failed reservation rolled back. An optional raw image must
+            // not prevent the same launch from using the durable restore path.
+            eprintln!("resourced statepoint reuse skipped migration={} reason=resource_limit", input.ticket().id);
+            crate::managed_state_restore::submit_migration(catalog, &native, restore())?;
+        }
         if let Some((transfer, spec)) = transfer.as_ref().zip(network_spec.as_ref()) {
             reserve_target_tap(catalog, network, input, &native, spec, transfer)?;
         }
@@ -2458,7 +2464,7 @@ impl crate::worker::Worker {
                     &mut self.catalog,
                     &self.objects,
                     &mut self.closure_imports,
-                    self.statepoints.directory(),
+                    &mut self.statepoints,
                     &self.boot,
                     &input,
                     request,

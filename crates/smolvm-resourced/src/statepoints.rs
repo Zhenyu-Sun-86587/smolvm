@@ -156,6 +156,16 @@ impl StatePoints {
         }
     }
 
+    pub(crate) fn discard_unissued_import(&mut self, migration_id: &str) -> bool {
+        if self.imported.as_ref().is_some_and(|prior| {
+            prior.point.migration_id == migration_id && prior.issued_to.is_none()
+        }) {
+            self.imported = None;
+            return true;
+        }
+        false
+    }
+
     fn verified_import(
         &self,
         catalog: &Catalog,
