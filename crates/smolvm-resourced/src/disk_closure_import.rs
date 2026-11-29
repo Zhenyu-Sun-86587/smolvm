@@ -219,6 +219,7 @@ pub(crate) struct Migration {
 #[derive(Default)]
 pub(crate) struct Actor {
     intake: Option<PathBuf>,
+    precopy: Option<crate::machine_migration::precopy::TargetPrecopyStore>,
     receiving: Option<Receiving>,
     copying: Option<Copying>,
     cleaning: Option<Cleaning>,
@@ -690,6 +691,13 @@ impl Actor {
         Ok(Self { intake: Some(root.to_owned()), ..Self::default() })
     }
 
+    pub(crate) fn set_precopy_store(
+        &mut self,
+        store: crate::machine_migration::precopy::TargetPrecopyStore,
+    ) {
+        self.precopy = Some(store);
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.receiving.is_some() || self.copying.is_some() || self.cleaning.is_some()
     }
@@ -781,12 +789,20 @@ impl Actor {
             })?;
             let socket = receive::socket(descriptor)?;
             let native_digest = input.worker_manifest_digest.clone();
+            let import_id = input.import_id.clone();
+            let precopy_store = self.precopy.clone();
             self.receiving = Some(Receiving {
                 id: input.import_id.clone(),
                 digest: identity(input),
                 bundle: bundle.to_owned(),
                 state: ReceiveState::Reading(Job::start_with_timeout("receive-migration", Duration::from_secs(3600), move |cancel| {
-                    receive::receive(&root, socket, &native_digest, cancel)
+                    receive::receive_with_precopy(
+                        &root,
+                        socket,
+                        &native_digest,
+                        cancel,
+                        precopy_store.as_ref().map(|s| (import_id.as_str(), s)),
+                    )
                 })?),
             });
             return Err(bulk_work::deferred());

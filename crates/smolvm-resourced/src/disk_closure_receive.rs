@@ -40,6 +40,8 @@ struct Member {
     name: String,
     bytes: u64,
     digest: String,
+    #[serde(default)]
+    precopy_hash: Option<String>,
 }
 
 pub(super) struct Received {
@@ -120,11 +122,22 @@ pub(super) fn socket(descriptor: OwnedFd) -> Result<UnixStream> {
     Ok(stream)
 }
 
+#[cfg(test)]
 pub(super) fn receive(
     root: &Path,
     socket: UnixStream,
     native_digest: &str,
     cancel: &Cancel,
+) -> Result<Received> {
+    receive_with_precopy(root, socket, native_digest, cancel, None)
+}
+
+pub(super) fn receive_with_precopy(
+    root: &Path,
+    socket: UnixStream,
+    native_digest: &str,
+    cancel: &Cancel,
+    precopy: Option<(&str, &crate::machine_migration::precopy::TargetPrecopyStore)>,
 ) -> Result<Received> {
     let mut stream = Stream { socket, cancel };
     let mut prefix = [0; 4];
@@ -142,7 +155,7 @@ pub(super) fn receive(
             .any(|m| !valid_name(&m.name) || m.bytes > MEMBER_LIMIT || !valid_digest(&m.digest))
         || !members
             .iter()
-            .any(|m| m.name == "closure.json" && m.digest == native_digest && m.bytes <= 16 << 20)
+            .any(|m| m.name == "closure.json" && m.digest == native_digest && m.bytes <= 16 << 20 && m.precopy_hash.is_none())
     {
         return Err(invalid(
             "migration stream member scope differs from the request",
@@ -153,10 +166,36 @@ pub(super) fn receive(
         .tempdir_in(root)
         .map_err(invalid)?;
     let mut written = 0u64;
+    let mut precopy_reused_chunks = 0usize;
+    let mut precopy_reused_bytes = 0u64;
     let mut buffer = vec![0u8; 256 << 10];
     let mut stamps = Vec::with_capacity(members.len());
     for member in &members {
         let target = stage.path().join(&member.name);
+        if let Some(precopy_hash) = member.precopy_hash.as_deref() {
+            if !member.name.starts_with("statepoints/")
+                || !member.name.ends_with(&format!("/objects/{precopy_hash}"))
+            {
+                return Err(invalid("precopy_hash only applies to StatePoint chunk objects"));
+            }
+            let (migration_id, store) = precopy.ok_or_else(|| {
+                Fault::new(
+                    "E_MIGRATION_PRECOPY_UNAVAILABLE",
+                    "target Worker has no precopy store for omitted chunk",
+                )
+            })?;
+            let stamp = store.adopt_into_stage(
+                migration_id,
+                precopy_hash,
+                member.bytes,
+                &member.digest,
+                &target,
+            )?;
+            precopy_reused_chunks += 1;
+            precopy_reused_bytes = precopy_reused_bytes.saturating_add(member.bytes);
+            stamps.push(stamp);
+            continue;
+        }
         let parent = target
             .parent()
             .ok_or_else(|| invalid("missing member parent"))?;
@@ -198,6 +237,11 @@ pub(super) fn receive(
     stream.read_exact(&mut end).map_err(invalid)?;
     if end != [0xa5] || stream.read(&mut end).map_err(invalid)? != 0 {
         return Err(invalid("migration stream completion marker differs"));
+    }
+    if precopy_reused_chunks > 0 {
+        eprintln!(
+            "resourced migration receive precopy_reused_chunks={precopy_reused_chunks} precopy_reused_bytes={precopy_reused_bytes} stream_written_bytes={written}"
+        );
     }
     Ok(Received {
         stage,

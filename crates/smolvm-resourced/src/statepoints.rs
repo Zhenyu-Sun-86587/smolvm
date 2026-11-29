@@ -93,6 +93,7 @@ pub(crate) struct StatePoints {
     restores: HashMap<String, RestoreJob>,
     prepared: Option<(String, Materialized)>,
     imported: Option<ImportedRestore>,
+    pub(crate) precopy: crate::machine_migration::precopy::SourcePrecopyState,
 }
 
 fn conflict(detail: &str) -> Fault {
@@ -136,6 +137,7 @@ impl StatePoints {
             restores: HashMap::new(),
             prepared: None,
             imported: None,
+            precopy: Default::default(),
         }
     }
 
@@ -290,10 +292,16 @@ impl StatePoints {
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let bundle = operation.bundle_digest;
         let commit_id = operation.operation_id;
+        let precopy_plan = self.precopy.take_verified_for_capture(
+            &source.incarnation_id,
+            source.execution_epoch,
+            capture.precopy_final.as_ref(),
+            &point.regions,
+        );
         let job = thread::Builder::new()
             .name("statepoint-export".into())
             .spawn(move || {
-                statepoint_store::write_native(
+                statepoint_store::write_native_with_precopy(
                     &directory,
                     point,
                     bundle,
@@ -302,6 +310,7 @@ impl StatePoints {
                     opened,
                     &verified_disks,
                     mounts,
+                    precopy_plan,
                 )
             })
             .map_err(host_io)?;

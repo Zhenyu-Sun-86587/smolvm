@@ -23,6 +23,8 @@ use std::path::Path;
 
 #[path = "machine_migration_prewarm.rs"]
 mod prewarm;
+#[path = "machine_migration_precopy.rs"]
+pub(crate) mod precopy;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1091,13 +1093,21 @@ fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
     } else {
         None
     };
+    let precopy_cap = if input.ticket().mode == "live"
+        && input.endpoint().execution.incarnation_id.is_some()
+    {
+        precopy::inspect_source_capability(catalog, &execution.incarnation_id, boot)
+    } else {
+        None
+    };
     make_receipt(
         input,
         json!({"details":{"profile":profile,
         "vcpus":plan.machine.cpus,"memory_mib":plan.machine.memory_mib,"storage_bytes":storage,
         "product_volumes":product_volumes,"reversible_network":attachment.is_some(),
         "source_attachment":attachment, "historical_network":history,
-        "network_topology":plan.machine.network,"prewarm_template_root":root}}),
+        "network_topology":plan.machine.network,"prewarm_template_root":root,
+        "precopy_ram_v1":precopy_cap}}),
     )
 }
 
@@ -1165,7 +1175,8 @@ fn preflight(
     }
     make_receipt(
         input,
-        json!({"details":{"boot_environment_migration":true,"prewarm_template_root_v1":true}}),
+        json!({"details":{"boot_environment_migration":true,"prewarm_template_root_v1":true,
+            "precopy_ram_v1":precopy::target_preflight_supported()}}),
     )
 }
 
@@ -2674,6 +2685,7 @@ impl crate::worker::Worker {
                     return Err(pending("waiting for cancelled target StatePoint preparation to exit"));
                 }
                 self.statepoints.discard_imported_restore(&input.ticket().id);
+                self.precopy_target.remove(&input.ticket().id);
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
                 release_import(
                     &mut self.catalog,
@@ -2695,6 +2707,7 @@ impl crate::worker::Worker {
             ("resume_source", "reserved" | "held" | "fenced" | "resuming")
                 if decision.is_none() =>
             {
+                self.abort_source_precopy_if_any(Some(&input.ticket().id));
                 abort_receipt(&input)?;
                 self.catalog.db.execute(
                     "UPDATE machine_migrations SET state='resuming' WHERE migration_id=?",
@@ -2773,6 +2786,7 @@ impl crate::worker::Worker {
                 self.catalog.db.execute("UPDATE root_refs SET state='dropped',revision=revision+1
                     WHERE owner_kind='statepoint_hibernate' AND owner_id=? AND resource_id=? AND state='active'",
                     params![record.point.capture_id,record.point.representation_id])?;
+                self.abort_source_precopy_if_any(Some(&input.ticket().id));
                 remember(&mut self.catalog, &input, "complete", json!({}))
             }
             ("finalize_target", "active") => {
@@ -2784,6 +2798,7 @@ impl crate::worker::Worker {
                 )?;
                 record_decision(&self.catalog, &input, decision.as_deref())?;
                 self.statepoints.discard_imported_restore(&input.ticket().id);
+                self.precopy_target.remove(&input.ticket().id);
                 release_import(
                     &mut self.catalog,
                     &mut self.closure_imports,

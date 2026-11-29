@@ -336,6 +336,171 @@ impl Read for RamReader<'_> {
     }
 }
 
+struct FlatRamMap<'a> {
+    capture: &'a Capture,
+    extents: Vec<(u64, u64, &'a crate::escrow::Extent)>,
+}
+
+impl<'a> FlatRamMap<'a> {
+    fn new(capture: &'a Capture) -> Self {
+        let mut extents = Vec::new();
+        let mut offset = 0u64;
+        for region in &capture.descriptor.regions {
+            for extent in &region.extents {
+                let end = offset + extent.length;
+                extents.push((offset, end, extent));
+                offset = end;
+            }
+        }
+        Self { capture, extents }
+    }
+
+    fn read_at(&self, mut flat_offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let mut remaining = out.len();
+        let mut dst = 0usize;
+        let mut idx = self
+            .extents
+            .partition_point(|&(_, end, _)| end <= flat_offset);
+        while remaining > 0 {
+            let &(start, end, extent) = self.extents.get(idx).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "flat RAM offset out of range")
+            })?;
+            if flat_offset < start || flat_offset >= end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-contiguous flat RAM extent map",
+                ));
+            }
+            let within = flat_offset - start;
+            let count = ((end - flat_offset) as usize).min(remaining);
+            self.capture.backings[&extent.backing_id]
+                .read_exact_at(&mut out[dst..dst + count], extent.backing_offset + within)?;
+            dst += count;
+            flat_offset += count as u64;
+            remaining -= count;
+            idx += 1;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_native_with_precopy(
+    directory: &Path,
+    point: Point,
+    required_bundle: String,
+    commit_id: String,
+    capture: Capture,
+    disks: BTreeMap<String, File>,
+    verified: &BTreeMap<String, VerifiedDigest>,
+    mountinfo: Option<Vec<u8>>,
+    precopy: Option<crate::machine_migration::precopy::SourcePrecopyPlan>,
+) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
+    if let Some(plan) = precopy {
+        let start = Instant::now();
+        let total_chunks = plan.chunks.len();
+        let dirty_count = plan.dirty_chunks.len();
+        let attempt = (|| -> io::Result<Option<(Manifest, Vec<ComputedDiskDigest>)>> {
+            point.validate_checkpoint(&capture.checkpoint)?;
+            let memory_bytes = point.memory_bytes()?;
+            let staging = tempfile::Builder::new()
+                .prefix(".statepoint-")
+                .tempdir_in(directory)?;
+            let mut writer = Writer::new(&directory.join(".chunks"), staging.path())?;
+            let cpu = writer.ingest(
+                CHECKPOINT,
+                point.checkpoint_bytes,
+                0o400,
+                &mut Cursor::new(&capture.checkpoint),
+            )?;
+            let ram_map = FlatRamMap::new(&capture);
+            let chunk_size = store::CHUNK_SIZE as u64;
+            let ram = match writer.ingest_precopied(
+                MEMORY,
+                memory_bytes,
+                0o400,
+                &plan.chunks,
+                &plan.dirty_chunks,
+                |chunk_idx, buf| ram_map.read_at(chunk_idx as u64 * chunk_size, buf),
+            ) {
+                Ok(stored) => stored,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    eprintln!(
+                        "resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
+                        point.capture_id
+                    );
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            let index_manifest = PackManifest::new(
+                "StatePoint/1".into(),
+                required_bundle.clone(),
+                "linux/amd64".into(),
+                "linux/amd64".into(),
+            );
+            writer.finish(staging.path(), index_manifest, vec![cpu, ram])?;
+            drop(writer);
+            let cloned_disks = disks
+                .iter()
+                .map(|(k, f)| Ok((k.clone(), f.try_clone()?)))
+                .collect::<io::Result<BTreeMap<_, _>>>()?;
+            let (disk_assets, computed) =
+                disk_digests_verified(cloned_disks, true, None, verified, "export")?;
+            let manifest = Manifest {
+                schema: "CaptureManifest/1".into(),
+                closure_digest: digest(&serde_json::to_vec(&point)?),
+                chunk_index_digest: store::index_digest(staging.path())?,
+                encoding: "smolvm-checkpoint-zstd-sha256-v1".into(),
+                durability: "durable".into(),
+                disk_assets,
+                statepoint: point.clone(),
+                required_bundle: required_bundle.clone(),
+                commit_id: commit_id.clone(),
+            };
+            let mut header = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(staging.path().join(MANIFEST))?;
+            header.write_all(&serde_json::to_vec(&manifest)?)?;
+            header.sync_all()?;
+            if let Some(raw) = mountinfo.clone() {
+                crate::saved_files::write_mounts(staging.path(), &manifest, raw)?;
+            }
+            File::open(staging.path())?.sync_all()?;
+            store::publish(
+                staging.path(),
+                &directory.join(&manifest.statepoint.representation_id),
+            )?;
+            eprintln!(
+                "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={} dirty_chunks={} reused_chunks={} duration_us={}",
+                manifest.statepoint.capture_id,
+                plan.session,
+                plan.epoch,
+                total_chunks,
+                dirty_count,
+                total_chunks.saturating_sub(dirty_count),
+                start.elapsed().as_micros(),
+            );
+            Ok(Some((manifest, computed)))
+        })()?;
+        if let Some(done) = attempt {
+            return Ok(done);
+        }
+    }
+    write_native(
+        directory,
+        point,
+        required_bundle,
+        commit_id,
+        capture,
+        disks,
+        verified,
+        mountinfo,
+    )
+}
+
 pub(crate) fn write_native(
     directory: &Path,
     point: Point,

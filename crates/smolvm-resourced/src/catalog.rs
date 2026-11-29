@@ -499,7 +499,8 @@ impl Catalog {
             "host_boot_id":boot, "broker_session_id":session, "vm_slice":slice, "executable_sha256":executable_sha256,
             "writer_authority_supported":true, "writer_authority_mode":"managed_block_full_sync",
             "fd_transfer_supported":true, "fd_transfer_mode":"sealed_memfd",
-            "migration_template_root_reuse":true,"migration_closure_stream":true}))
+            "migration_template_root_reuse":true,"migration_closure_stream":true,
+            "migration_ram_precopy":true}))
     }
 
     pub fn ready(&self) -> Result<()> {

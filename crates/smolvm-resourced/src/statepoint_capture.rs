@@ -53,6 +53,34 @@ impl Export {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct PrecopyFinalRegion {
+    pub gpa: u64,
+    pub length: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct PrecopyFinal {
+    pub session: u32,
+    pub hold_token: String,
+    pub epoch: u32,
+    pub manual_protect: bool,
+    pub coverage_verified: bool,
+    #[serde(default)]
+    pub taint_reason: Option<String>,
+    pub regions: Vec<PrecopyFinalRegion>,
+    pub total_ram_bytes: u64,
+    pub chunk_size: usize,
+    pub total_chunks: usize,
+    pub kvm_dirty_pages: u64,
+    pub userspace_dirty_pages: u64,
+    pub combined_dirty_pages: u64,
+    pub repeated_dirty_pages: u64,
+    pub dirty_chunks: Vec<usize>,
+    pub harvest_us: u64,
+}
+
 #[derive(Deserialize)]
 struct Header {
     protocol: String,
@@ -63,6 +91,8 @@ struct Header {
     descriptor_bytes: usize,
     fd_count: usize,
     devices: Vec<Device>,
+    #[serde(default)]
+    precopy_final: Option<PrecopyFinal>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -126,6 +156,7 @@ pub(crate) struct Capture {
     pub devices: Vec<Device>,
     pub anchor: String,
     pub helper_digest: String,
+    pub precopy_final: Option<PrecopyFinal>,
 }
 
 pub(crate) struct KernelCapture {
@@ -305,6 +336,7 @@ pub(crate) fn acquire(endpoint: &Endpoint, export: &Export) -> Result<Capture> {
         devices: header.devices,
         anchor: hex::encode(gate.anchor),
         helper_digest: format!("sha256:{}", hex::encode(gate.helper)),
+        precopy_final: header.precopy_final,
     })
 }
 

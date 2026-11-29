@@ -201,6 +201,7 @@ pub(crate) struct Worker {
     bucket: crate::bucket_online::Actor,
     backup_closures: crate::backup_closure::Actor,
     pub(crate) closure_imports: crate::disk_closure_import::Actor,
+    pub(crate) precopy_target: crate::machine_migration::precopy::TargetPrecopyStore,
 }
 
 struct Reply {
@@ -623,6 +624,8 @@ impl Worker {
                 | "ImportImmutableBlock"
                 | "ImportImmutableClosure"
                 | "MachineMigrationStep"
+                | "MigrationPrecopyRound"
+                | "ReceiveMigrationPrecopy"
                 | "ReconcileWriterSet"
                 | "CommitWriterPivot"
                 | "FinalizeWriterPivot"
@@ -653,6 +656,30 @@ impl Worker {
                     return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
                 }
                 self.machine_migration(request, descriptors)
+            }
+            "MigrationPrecopyRound" => {
+                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
+                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
+                }
+                self.migration_precopy_round(request, descriptors)
+            }
+            "ReceiveMigrationPrecopy" => {
+                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
+                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
+                }
+                self.receive_migration_precopy(request, descriptors)
+            }
+            "MigrationPrecopyAbort" => {
+                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
+                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
+                }
+                self.migration_precopy_abort(request)
+            }
+            "QueryMigrationPrecopy" => {
+                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
+                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
+                }
+                self.query_migration_precopy(request)
             }
             "ImportImmutableClosure" => {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
@@ -2939,6 +2966,9 @@ fn serve(
         );
     }
     let session = token()?;
+    let precopy_target = crate::machine_migration::precopy::TargetPrecopyStore::open(&statepoints)?;
+    let mut closure_imports = crate::disk_closure_import::Actor::with_intake(&migration_intake)?;
+    closure_imports.set_precopy_store(precopy_target.clone());
     let mut worker = Worker {
         catalog: Catalog::open(&state.join("catalog.sqlite"), &boot, &session)?,
         last_gc_row: 0,
@@ -2956,13 +2986,14 @@ fn serve(
             private_network_overlay_config.as_deref(),
         )?,
         activation: ActivationRuntime::default(),
-        statepoints: StatePoints::new(statepoints),
+        statepoints: StatePoints::new(statepoints.clone()),
         forks: Default::default(),
         lifecycle: Default::default(),
         resize: Default::default(),
         bucket: crate::bucket_online::Actor::new(),
         backup_closures: Default::default(),
-        closure_imports: crate::disk_closure_import::Actor::with_intake(&migration_intake)?,
+        closure_imports,
+        precopy_target,
     };
     worker.network.overlay().configure_catalog(&worker.catalog)?;
     worker

@@ -28,6 +28,69 @@ pub(crate) struct Endpoint {
     ino: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PrecopyCoverage {
+    pub supported: bool,
+    #[serde(default)]
+    pub blocker: Option<String>,
+    #[serde(default)]
+    pub manual_protect_available: bool,
+    #[serde(default)]
+    pub page_size: usize,
+    #[serde(default)]
+    pub chunk_size: usize,
+    #[serde(default)]
+    pub total_ram_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct VmmPrecopyRegion {
+    pub gpa: u64,
+    pub length: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct VmmPrecopyStart {
+    pub protocol: String,
+    pub session: u32,
+    pub hold_token: String,
+    pub manual_protect: bool,
+    pub page_size: usize,
+    pub chunk_size: usize,
+    pub total_ram_bytes: u64,
+    pub total_chunks: usize,
+    pub regions: Vec<VmmPrecopyRegion>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct VmmPrecopyRoundHeader {
+    pub protocol: String,
+    pub session: u32,
+    pub hold_token: String,
+    pub round: u32,
+    pub manual_protect: bool,
+    pub tainted: bool,
+    #[serde(default)]
+    pub taint_reason: Option<String>,
+    pub regions: Vec<VmmPrecopyRegion>,
+    pub total_ram_bytes: u64,
+    pub chunk_size: usize,
+    pub total_chunks: usize,
+    pub kvm_dirty_pages: u64,
+    pub userspace_dirty_pages: u64,
+    pub combined_dirty_pages: u64,
+    pub repeated_dirty_pages: u64,
+    pub dirty_chunks_this_round: usize,
+    pub data_chunks: Vec<usize>,
+    pub zero_chunks: Vec<usize>,
+    pub remaining_pending_chunks: usize,
+    pub payload_bytes: usize,
+    pub harvest_us: u64,
+    pub read_us: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Inventory {
     protocol: String,
@@ -45,6 +108,8 @@ pub(crate) struct Inventory {
     pub credential_relay_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separate_native_standby_scope: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_precopy_dirty_epoch_v1: Option<PrecopyCoverage>,
     pub devices: Vec<Value>,
 }
 
@@ -237,6 +302,66 @@ impl Endpoint {
             return Err(unavailable("incomplete native inventory"));
         }
         Ok(result)
+    }
+
+    pub(crate) fn precopy_start(&self, session: u32, hold_token: &str) -> Result<VmmPrecopyStart> {
+        let raw = self.command_with_timeout(
+            &format!("PRECOPY_START {session} {hold_token}"),
+            Duration::from_secs(5),
+        )?;
+        let parsed: VmmPrecopyStart = serde_json::from_str(&raw)
+            .map_err(|_| unavailable("malformed native PRECOPY_START reply"))?;
+        if parsed.protocol != "PrecopyControl/1"
+            || parsed.session != session
+            || parsed.hold_token != hold_token
+            || parsed.chunk_size != 1024 * 1024
+        {
+            return Err(unavailable("unexpected native PRECOPY_START scope"));
+        }
+        Ok(parsed)
+    }
+
+    pub(crate) fn precopy_abort(&self, session: Option<(u32, &str)>) -> Result<()> {
+        let cmd = match session {
+            Some((s, tok)) => format!("PRECOPY_ABORT {s} {tok}"),
+            None => "PRECOPY_ABORT".to_string(),
+        };
+        let _ = self.command_with_timeout(&cmd, Duration::from_secs(2))?;
+        Ok(())
+    }
+
+    pub(crate) fn precopy_read_round(
+        &self,
+        session: u32,
+        hold_token: &str,
+        round: u32,
+        max_bytes: usize,
+    ) -> Result<(VmmPrecopyRoundHeader, Vec<u8>)> {
+        let (socket, pidfd) = self.connect()?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .map_err(unavailable)?;
+        let mut stream = std::os::unix::net::UnixStream::from(OwnedFd::from(socket));
+        let cmd = format!("PRECOPY_READ_ROUND {session} {hold_token} {round} {max_bytes}");
+        let header_val = crate::statepoint_capture::control_reply(&stream, &cmd)?;
+        let header: VmmPrecopyRoundHeader = serde_json::from_value(header_val)
+            .map_err(|_| unavailable("malformed native PRECOPY_READ_ROUND header"))?;
+        if header.protocol != "PrecopyControl/1"
+            || header.session != session
+            || header.hold_token != hold_token
+            || header.round != round
+            || header.payload_bytes > max_bytes.saturating_add(1024 * 1024)
+        {
+            return Err(unavailable("invalid native PRECOPY_READ_ROUND scope or length"));
+        }
+        let mut payload = vec![0u8; header.payload_bytes];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload).map_err(unavailable)?;
+        }
+        if pid_exited(&pidfd).map_err(unavailable)? {
+            return Err(stale());
+        }
+        Ok((header, payload))
     }
 
     pub(crate) fn recover_descriptors(
