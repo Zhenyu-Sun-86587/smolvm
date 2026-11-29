@@ -2299,7 +2299,7 @@ pub(super) async fn guest_machine(
             }
             if crate::data::image_source::is_local_ref(&pull_ref) {
                 // A local image goes in as its archive, which the guest unpacks.
-                let dir = crate::data::image_source::packed_layers_dir_for_ref(&pull_ref)
+                let dir = crate::data::image_source::verified_packed_layers_dir_for_ref(&pull_ref)?
                     .ok_or_else(|| crate::Error::config("image", format!("{pull_ref} is gone")))?;
                 return super::image_share::Lease::acquire(
                     &root,

@@ -1009,6 +1009,16 @@ impl VmRecord {
         crate::data::image_source::packed_layers_dir_for_ref(self.image.as_deref()?)
     }
 
+    pub(crate) fn verified_local_image_layers_dir(&self) -> crate::Result<Option<std::path::PathBuf>> {
+        if self.packed_image_on_storage {
+            return Ok(None);
+        }
+        match self.image.as_deref() {
+            Some(image) => crate::data::image_source::verified_packed_layers_dir_for_ref(image),
+            None => Ok(None),
+        }
+    }
+
     /// The artifact whose layers must be mounted from the host, if any.
     pub fn packed_layer_source(&self) -> Option<&str> {
         if self.packed_image_on_storage {

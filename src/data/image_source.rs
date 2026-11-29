@@ -242,7 +242,7 @@ fn resolve_archive(input: ArchiveInput) -> Result<ResolvedImage> {
     })
 }
 
-/// Hash an on-disk archive and hardlink (or copy) it into `cache/<hash>/`.
+/// Snapshot an on-disk archive into its content-addressed cache.
 fn stage_from_file(path: &Path, cache_base: &Path) -> Result<String> {
     let meta = std::fs::metadata(path).map_err(|e| {
         Error::config(
@@ -271,73 +271,119 @@ fn stage_from_file(path: &Path, cache_base: &Path) -> Result<String> {
     if meta.len() > max_archive_bytes() {
         return Err(too_large(meta.len()));
     }
-    // Stage the file a symlink points at, not the link: a hardlink to a
-    // symlink is itself a symlink to a host path, which the guest cannot
-    // follow through the share.
-    let path = &path.canonicalize()?;
-    let hash = hash_file(path)?;
-    let archive_path = cache_base.join(&hash).join(ARCHIVE_FILE);
-    // A cache hit is trusted only if the staged file is still the size we just
-    // hashed. `link_or_copy` HARDLINKS the caller's archive when it can, so the
-    // cache entry and their file share an inode: a later in-place rewrite of
-    // that path — `docker save -o the-same-file.tar` truncates rather than
-    // replaces — mutates the cache too. The entry is keyed by content hash, so
-    // the damaged copy is then reused forever for that content, and every boot
-    // fails in the guest with a `manifest.json not found in tar` that points at
-    // the user's (valid) archive rather than at the cache. Re-stage instead.
-    let staged_len = std::fs::metadata(&archive_path).ok().map(|m| m.len());
-    if staged_len != Some(meta.len()) {
-        create_shared_dir(archive_path.parent().expect("hash dir has a parent"))?;
-        // Remove first: the stale entry may be a hardlink to the caller's file,
-        // and linking onto an existing path fails.
-        let _ = std::fs::remove_file(&archive_path);
-        link_or_copy(path, &archive_path)?;
+    let mut file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::config("--image", "archive input must be a regular file"));
     }
-    // Also for an entry staged before this was done, whatever umask it got.
-    create_shared_dir(archive_path.parent().expect("hash dir has a parent"))?;
-    make_archive_readable(&archive_path)?;
+    stage_archive(&mut file, cache_base)
+}
+
+fn stage_from_stdin(cache_base: &Path) -> Result<String> {
+    stage_archive(&mut std::io::stdin().lock(), cache_base)
+}
+
+fn stage_archive(reader: &mut impl Read, cache_base: &Path) -> Result<String> {
+    let (tmp, hash) = copy_and_hash(reader, cache_base, max_archive_bytes())?;
+    let dir = cache_base.join(&hash);
+    create_shared_dir(&dir)?;
+    let archive = dir.join(ARCHIVE_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&archive) {
+        if meta.is_file() && hash_file(&archive).is_ok_and(|existing| existing == hash) {
+            if archive_is_private(&archive) {
+                return Ok(hash);
+            }
+            tmp.as_file().set_modified(meta.modified()?)?;
+        }
+    }
+    publish_archive(tmp, &archive)?;
     Ok(hash)
 }
 
-/// Stream stdin to a temp file (hashing as we go), then place it at
-/// `cache/<hash>/`. Single-pass, so one write is unavoidable.
-fn stage_from_stdin(cache_base: &Path) -> Result<String> {
+fn copy_and_hash(
+    reader: &mut impl Read,
+    cache_base: &Path,
+    limit: u64,
+) -> Result<(tempfile::NamedTempFile, String)> {
     let mut tmp = tempfile::NamedTempFile::new_in(cache_base)?;
     let mut hasher = Sha256::new();
-    let mut stdin = std::io::stdin().lock();
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut total: u64 = 0;
     loop {
-        let n = stdin.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
         total += n as u64;
-        if total > max_archive_bytes() {
+        if total > limit {
             return Err(too_large(total));
         }
         hasher.update(&buf[..n]);
         tmp.write_all(&buf[..n])?;
     }
-    tmp.flush()?;
-    let hash = hex::encode(hasher.finalize());
-    let archive_path = cache_base.join(&hash).join(ARCHIVE_FILE);
-    // Same validation as the file path: an entry staged earlier may have been
-    // truncated through a hardlink to the original archive, and reusing it
-    // would fail the boot with a misleading "manifest.json not found in tar".
-    if std::fs::metadata(&archive_path).is_ok_and(|m| m.len() == total) {
-        // Already staged; the temp file is dropped/removed.
-        create_shared_dir(archive_path.parent().expect("hash dir has a parent"))?;
-        make_archive_readable(&archive_path)?;
-        return Ok(hash);
+    Ok((tmp, hex::encode(hasher.finalize())))
+}
+
+fn publish_archive(staged: tempfile::NamedTempFile, archive: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;
     }
-    let _ = std::fs::remove_file(&archive_path);
-    create_shared_dir(archive_path.parent().expect("hash dir has a parent"))?;
-    // A temp file is created 0600 whatever the umask.
-    tmp.persist(&archive_path)
-        .map_err(|e| Error::storage("stage stdin archive", e.to_string()))?;
-    make_archive_readable(&archive_path)?;
-    Ok(hash)
+    staged.as_file().sync_all()?;
+    staged.persist(archive).map_err(|error| Error::storage("image archive cache", error.to_string()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn archive_is_private(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o004 != 0
+    })
+}
+
+#[cfg(not(unix))]
+fn archive_is_private(_path: &Path) -> bool {
+    // Legacy caches can contain hardlinks. Where the link count is not
+    // available, always replace the entry with a verified private copy.
+    false
+}
+
+fn verify_cached_archive(base: &Path, key: &str) -> Result<PathBuf> {
+    let mut parts = key.split("-m");
+    let digest = parts.next().unwrap_or_default();
+    let mismatch = || Error::config(
+        "image archive cache",
+        format!("cached local:{key} does not match its content digest; import the original archive again"),
+    );
+    if digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || parts.any(|part| part.parse::<u64>().is_err())
+    {
+        return Err(mismatch());
+    }
+    let archive = base.join(key).join(ARCHIVE_FILE);
+    let meta = std::fs::symlink_metadata(&archive)?;
+    if !meta.is_file() {
+        return Err(mismatch());
+    }
+    if archive_is_private(&archive) {
+        if hash_file(&archive)? != digest {
+            return Err(mismatch());
+        }
+    } else {
+        let mut source = std::fs::File::open(&archive)?;
+        let (copy, hash) = copy_and_hash(&mut source, base, meta.len())?;
+        if hash != digest {
+            return Err(mismatch());
+        }
+        // Restored guests key their already flattened image on this time.
+        drop(source);
+        copy.as_file().set_modified(meta.modified()?)?;
+        create_shared_dir(archive.parent().expect("cache archive has a parent"))?;
+        publish_archive(copy, &archive)?;
+    }
+    Ok(archive)
 }
 
 fn hash_file(path: &Path) -> Result<String> {
@@ -354,15 +400,6 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Hardlink `src` into the cache, copying as a fallback across filesystems.
-fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
-    if std::fs::hard_link(src, dst).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(src, dst)?;
-    Ok(())
-}
-
 /// Create `dir` and its missing parents, and leave `dir` enterable by every
 /// uid. The VMM that serves a staged archive runs as the machine's own uid, so
 /// a cache directory left at the umask's mode (0700 under umask 077) hid the
@@ -374,34 +411,6 @@ fn create_shared_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
     }
-    Ok(())
-}
-
-/// Make the staged archive at `path` readable by every uid, for the same
-/// reason as [`create_shared_dir`]. An entry hardlinked to the caller's own
-/// file is replaced with a private copy first, so the caller's file keeps its
-/// mode.
-fn make_archive_readable(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = std::fs::metadata(path)?;
-        if meta.mode() & 0o004 != 0 {
-            return Ok(());
-        }
-        if meta.nlink() > 1 {
-            let dir = path
-                .parent()
-                .expect("an archive lives in its hash directory");
-            let copy = tempfile::NamedTempFile::new_in(dir)?;
-            std::fs::copy(path, copy.path())?;
-            copy.persist(path)
-                .map_err(|e| Error::storage("image archive cache", e.to_string()))?;
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -429,8 +438,19 @@ pub fn packed_layers_dir_for_ref(reference: &str) -> Option<PathBuf> {
     reference.strip_prefix(LOCAL_DIR_PREFIX).map(PathBuf::from)
 }
 
-/// A scratch directory inside the archive cache, so an archive built there is
-/// staged by hardlink rather than copied.
+/// Resolve a local launch source and verify an archive's bytes before use.
+pub fn verified_packed_layers_dir_for_ref(reference: &str) -> Result<Option<PathBuf>> {
+    if let Some(key) = local_archive_hash(reference) {
+        let archive = verify_cached_archive(&archive_cache_base()?, key)?;
+        return Ok(archive.parent().map(Path::to_path_buf));
+    }
+    if reference.starts_with(LOCAL_ARCHIVE_PREFIX) {
+        return Err(Error::config("image archive cache", "invalid local archive key"));
+    }
+    Ok(packed_layers_dir_for_ref(reference))
+}
+
+/// A scratch directory inside the archive cache for fetched archives.
 pub fn archive_staging_dir() -> Result<tempfile::TempDir> {
     let base = archive_cache_base()?;
     create_shared_dir(&base)?;
@@ -518,7 +538,7 @@ fn archive_with_mtime_in(base: &Path, reference: &str, mtime: u64) -> Result<Str
             format!("{reference} is not a staged image archive"),
         )
     })?;
-    let source = base.join(key).join(ARCHIVE_FILE);
+    let source = verify_cached_archive(base, key)?;
     let (size, current) = archive_signature(&source)?;
     if current == mtime {
         return Ok(reference.to_string());
@@ -526,27 +546,20 @@ fn archive_with_mtime_in(base: &Path, reference: &str, mtime: u64) -> Result<Str
     let variant = format!("{key}-m{mtime}");
     let dir = base.join(&variant);
     let target = dir.join(ARCHIVE_FILE);
-    if archive_signature(&target).ok() == Some((size, mtime)) {
+    if archive_signature(&target).ok() == Some((size, mtime))
+        && verify_cached_archive(base, &variant).is_ok()
+    {
         return Ok(format!("{LOCAL_ARCHIVE_PREFIX}{variant}"));
     }
     create_shared_dir(&dir)?;
-    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
-    std::io::copy(&mut std::fs::File::open(&source)?, staged.as_file_mut())?;
-    staged.as_file().sync_all()?;
+    let (staged, hash) = copy_and_hash(&mut std::fs::File::open(&source)?, base, size)?;
+    if !key.starts_with(&hash) {
+        return Err(Error::config("image archive cache", "archive changed during restore staging"));
+    }
     staged
         .as_file()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime))?;
-    // Readable by the per-machine uid that serves it, like any staged archive.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        staged
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    }
-    staged
-        .persist(&target)
-        .map_err(|e| Error::storage("image archive cache", e.to_string()))?;
+    publish_archive(staged, &target)?;
     Ok(format!("{LOCAL_ARCHIVE_PREFIX}{variant}"))
 }
 
@@ -591,10 +604,9 @@ mod tests {
     fn a_private_staged_archive_becomes_readable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join(ARCHIVE_FILE);
-        std::fs::write(&archive, b"tar bytes").unwrap();
-        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
-        make_archive_readable(&archive).unwrap();
+        let mut data = &b"tar bytes"[..];
+        let hash = stage_archive(&mut data, dir.path()).unwrap();
+        let archive = dir.path().join(hash).join(ARCHIVE_FILE);
         let mode = std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
     }
@@ -607,11 +619,12 @@ mod tests {
         let callers = dir.path().join("mine.tar");
         std::fs::write(&callers, b"tar bytes").unwrap();
         std::fs::set_permissions(&callers, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let hash_dir = dir.path().join("hash");
+        let hash = hash_file(&callers).unwrap();
+        let hash_dir = dir.path().join(&hash);
         std::fs::create_dir(&hash_dir).unwrap();
         let archive = hash_dir.join(ARCHIVE_FILE);
         std::fs::hard_link(&callers, &archive).unwrap();
-        make_archive_readable(&archive).unwrap();
+        assert_eq!(verify_cached_archive(dir.path(), &hash).unwrap(), archive);
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&callers), 0o600, "the caller's file keeps its mode");
         assert_eq!(mode(&archive), 0o644);
@@ -620,6 +633,7 @@ mod tests {
             1,
             "the cache has its own copy"
         );
+        std::fs::write(&callers, b"new bytes").unwrap();
         assert_eq!(std::fs::read(&archive).unwrap(), b"tar bytes");
     }
 
@@ -655,38 +669,31 @@ mod tests {
     #[test]
     fn an_archive_is_served_with_the_time_the_guest_read() {
         let base = tempfile::tempdir().expect("tempdir");
-        let dir = base.path().join("abc");
-        std::fs::create_dir_all(&dir).expect("archive dir");
-        let archive = dir.join(ARCHIVE_FILE);
-        std::fs::write(&archive, b"image bytes").expect("write archive");
+        let digest = stage_archive(&mut &b"image bytes"[..], base.path()).unwrap();
+        let original = format!("local:{digest}");
+        let archive = base.path().join(&digest).join(ARCHIVE_FILE);
         set_archive_mtime(&archive, 1_000).expect("set mtime");
 
         // The same time: the shared entry itself.
         assert_eq!(
-            archive_with_mtime_in(base.path(), "local:abc", 1_000).unwrap(),
-            "local:abc"
+            archive_with_mtime_in(base.path(), &original, 1_000).unwrap(),
+            original
         );
         // Another time: a copy beside it with that time, the original untouched.
-        let variant = archive_with_mtime_in(base.path(), "local:abc", 2_000).unwrap();
-        assert_eq!(variant, "local:abc-m2000");
-        let copy = base.path().join("abc-m2000").join(ARCHIVE_FILE);
+        let variant = archive_with_mtime_in(base.path(), &original, 2_000).unwrap();
+        assert_eq!(variant, format!("local:{digest}-m2000"));
+        let copy = base.path().join(format!("{digest}-m2000")).join(ARCHIVE_FILE);
         assert_eq!(archive_signature(&copy).unwrap(), (11, 2_000));
         assert_eq!(std::fs::read(&copy).unwrap(), b"image bytes");
         assert_eq!(archive_signature(&archive).unwrap(), (11, 1_000));
         // A second restore reuses the copy.
         assert_eq!(
-            archive_with_mtime_in(base.path(), "local:abc", 2_000).unwrap(),
+            archive_with_mtime_in(base.path(), &original, 2_000).unwrap(),
             variant
         );
         assert!(archive_with_mtime_in(base.path(), "local-dir:/x", 1).is_err());
     }
 
-    /// The staged copy is hardlinked to the caller's archive when the cache is
-    /// on the same filesystem, so truncating that file through its own path —
-    /// what `docker save -o same-file.tar` does — empties the cache entry too.
-    /// Keyed by content hash, the damaged entry would otherwise be reused for
-    /// that content forever, failing every boot with a `manifest.json not found
-    /// in tar` that blames the user's perfectly valid archive.
     #[test]
     fn a_truncated_cache_entry_is_restaged_rather_than_reused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -702,9 +709,8 @@ mod tests {
             b"a valid archive's bytes"
         );
 
-        // Truncate through the ORIGINAL path; the hardlinked cache entry follows.
-        std::fs::write(&archive, b"").expect("truncate");
-        std::fs::write(&archive, b"a valid archive's bytes").expect("rewrite");
+        std::fs::write(&staged, b"").expect("simulate a truncated legacy cache");
+        assert!(verify_cached_archive(&cache, &hash).is_err());
 
         let again = stage_from_file(&archive, &cache).expect("second stage");
         assert_eq!(again, hash, "same content still hashes the same");
@@ -713,6 +719,17 @@ mod tests {
             b"a valid archive's bytes",
             "a stale/short entry must be replaced, not trusted"
         );
+    }
+
+    #[test]
+    fn source_rewrites_do_not_change_the_cached_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.tar");
+        std::fs::write(&source, b"original bytes").unwrap();
+        let hash = stage_from_file(&source, dir.path()).unwrap();
+        std::fs::write(&source, b"modified bytes").unwrap();
+        let archive = verify_cached_archive(dir.path(), &hash).unwrap();
+        assert_eq!(std::fs::read(archive).unwrap(), b"original bytes");
     }
 
     #[test]

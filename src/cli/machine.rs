@@ -2214,7 +2214,7 @@ impl RunCmd {
                                 platform,
                             ))?;
                         packed_layers_dir =
-                            smolvm::data::image_source::packed_layers_dir_for_ref(&fetched.local);
+                            smolvm::data::image_source::verified_packed_layers_dir_for_ref(&fetched.local)?;
                         host_fetched = Some((reference, fetched.digest));
                         Some(fetched.local)
                     }

@@ -432,7 +432,7 @@ fn record_launch_features(record: &VmRecord, features: LaunchFeatures) -> Result
             record.image.is_none(),
         )?;
     if features.packed_layers_dir.is_none() {
-        features.packed_layers_dir = record.local_image_layers_dir();
+        features.packed_layers_dir = record.verified_local_image_layers_dir()?;
     }
     Ok(features)
 }

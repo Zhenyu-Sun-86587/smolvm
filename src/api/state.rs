@@ -1493,8 +1493,9 @@ pub fn build_launch_features(
     // no network) is mounted the same way, so the guest boots it offline,
     // unless the image was prepared on the machine's storage disk.
     if features.packed_layers_dir.is_none() && !image_on_storage {
-        features.packed_layers_dir =
-            image.and_then(crate::data::image_source::packed_layers_dir_for_ref);
+        if let Some(image) = image {
+            features.packed_layers_dir = crate::data::image_source::verified_packed_layers_dir_for_ref(image)?;
+        }
     }
     // Carry the egress hostname allow-list into the boot config; `internal_boot`
     // starts the DNS filter for these names and learns their answers into the
@@ -2317,11 +2318,13 @@ mod tests {
 
     #[test]
     fn build_launch_features_mounts_a_local_image() {
+        assert!(build_launch_features(None, None, false, Some("local:abc"), None, None).is_err());
+        let dir = "local-dir:/srv/rootfs";
         let features =
-            build_launch_features(None, None, false, Some("local:abc"), None, None).unwrap();
+            build_launch_features(None, None, false, Some(dir), None, None).unwrap();
         assert_eq!(
             features.packed_layers_dir,
-            crate::data::image_source::packed_layers_dir_for_ref("local:abc")
+            crate::data::image_source::packed_layers_dir_for_ref(dir)
         );
         // A registry image is pulled by the guest; nothing to mount.
         let features =

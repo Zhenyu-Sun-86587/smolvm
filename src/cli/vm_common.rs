@@ -2089,9 +2089,7 @@ fn start_vm_named_locked(
     // reference; re-derive its virtiofs mount dir so the guest assembles the
     // rootfs from it instead of pulling.
     if features.packed_layers_dir.is_none() {
-        if let Some(dir) = record.local_image_layers_dir() {
-            features.packed_layers_dir = Some(dir);
-        }
+        features.packed_layers_dir = record.verified_local_image_layers_dir()?;
     }
 
     if restoring_checkpoint {

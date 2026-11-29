@@ -800,7 +800,10 @@ mod imp {
         // A staged archive is named by its content hash, which is its digest.
         let archive_hash = crate::data::image_source::local_archive_hash(image);
         let digest = match archive_hash {
-            Some(hash) => hash.to_string(),
+            Some(hash) => {
+                crate::data::image_source::verified_packed_layers_dir_for_ref(image)?;
+                hash.to_string()
+            }
             None => resolved_digest(image, auth, digest_ttl, resolve)?,
         };
         let key = seed_key(image, &digest, template.as_deref(), small_gb)?;
@@ -1281,6 +1284,9 @@ mod imp {
         ] {
             hash.update(part.as_bytes());
             hash.update([0]);
+        }
+        if crate::data::image_source::local_archive_hash(image).is_some() {
+            hash.update(b"verified-local-archive\0");
         }
         if let Some(gb) = small_gb {
             hash.update(format!("storage-gib:{gb}").as_bytes());
