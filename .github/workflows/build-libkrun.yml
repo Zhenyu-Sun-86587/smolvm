@@ -1,33 +1,26 @@
-name: Build libkrun (linux, glibc 2.31)
+name: Rebuild pinned libkrun libraries
 
-# Rebuild the bundled linux libkrun.so linked against glibc 2.31 (with zig and
-# cargo-zigbuild, on ubuntu-22.04 for its build dependencies), the same floor
-# the release binaries get (see release.yml): Ubuntu 20.04+, Debian 11+, RHEL 9+. A libkrun built on a newer distro (e.g. Ubuntu 24.04 / glibc
-# 2.39) loads fine there but fails on 22.04 with "GLIBC_2.39 not found", which is
-# exactly how a hand-built lib slipped a 2.39 floor into v1.2.0.
-#
-# SKIP_LIBKRUNFW=1: reuse the committed lib/linux-<arch>/libkrunfw.so (it wraps a
-# guest-kernel blob, floor GLIBC_2.2 — host-glibc-independent), so we skip the
-# multi-minute kernel rebuild and only recompile libkrun itself.
-#
-# Dispatch-only. Uploads lib/linux-<arch>/ as an artifact; the rebuilt .so is
-# then committed into the repo (git-LFS) and shipped in the next release.
-
+# Refresh all four standalone distribution targets before updating the LFS
+# entries and their byte-bound provenance together. The release/CI freshness
+# check continues to require the committed files to match the source gitlinks.
 on:
   workflow_dispatch:
     inputs:
       rebuild_libkrunfw:
-        description: "Rebuild libkrunfw from source (full guest-kernel rebuild) instead of reusing the committed .so. Needed when a libkrunfw patch changed the guest kernel."
+        description: "Build firmware from the pinned source. Turn off only to reuse byte-verified firmware at the same gitlink."
         type: boolean
-        default: false
+        default: true
       macos_only:
-        description: "Build only the bundled macOS libkrun dylib."
+        description: "Refresh only the macOS pair (a fresh guest kernel still requires a Linux ARM runner)."
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    name: libkrun ${{ matrix.arch }}
+    name: libkrun linux-${{ matrix.arch }}
     if: ${{ !inputs.macos_only }}
     strategy:
       fail-fast: false
@@ -41,8 +34,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive   # libkrun links against the libkrunfw source
-          lfs: true               # committed libkrunfw.so reused under SKIP_LIBKRUNFW
+          submodules: recursive
+          lfs: ${{ !inputs.rebuild_libkrunfw }}
 
       - name: Free disk space
         run: |
@@ -50,10 +43,10 @@ jobs:
             /opt/hostedtoolcache/CodeQL 2>/dev/null || true
           df -h / | tail -1
 
-      # By default reuse the committed libkrunfw.so (skips the multi-minute guest
-      # kernel rebuild). When a libkrunfw patch changed the guest kernel, dispatch
-      # with rebuild_libkrunfw=true so libkrunfw.so is rebuilt from the submodule
-      # source and picked up here.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+
       - name: Set up zig
         uses: goto-bus-stop/setup-zig@v2
         with:
@@ -67,27 +60,33 @@ jobs:
       - name: Build libkrun (GPU=1)
         env:
           LINUX_GLIBC: "2.31"
-        run: |
-          if [ "${{ inputs.rebuild_libkrunfw }}" = "true" ]; then
-            echo "Rebuilding libkrunfw from source"
-            GPU=1 ./scripts/build-libkrun-linux.sh
-          else
-            SKIP_LIBKRUNFW=1 GPU=1 ./scripts/build-libkrun-linux.sh
-          fi
+          SKIP_LIBKRUNFW: ${{ inputs.rebuild_libkrunfw && '0' || '1' }}
+        run: GPU=1 ./scripts/build-libkrun-linux.sh
 
-      - name: Assert glibc floor <= 2.31
-        run: ./scripts/check-glibc-floor.sh 2.31 "lib/linux-${{ matrix.arch }}/libkrun.so"
+      - name: Verify and archive the pair with its ELF aliases
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          dir="lib/linux-$ARCH"
+          ./scripts/check-libkrun-provenance.sh --platform "linux-$ARCH"
+          ./scripts/check-krun-exports.sh "$dir/libkrun.so"
+          ./scripts/check-glibc-floor.sh 2.31 "$dir/libkrun.so" "$dir/libkrunfw.so"
+          python3 ./scripts/check-krun-init-static.py "$dir/libkrun.so"
+          version="$(sed -n 's/^FULL_VERSION=//p' libkrun/Makefile)"
+          krun_soname="$(patchelf --print-soname "$dir/libkrun.so")"
+          firmware_soname="$(patchelf --print-soname "$dir/libkrunfw.so")"
+          firmware_file="$(realpath --relative-to=. "$dir/libkrunfw.so")"
+          tar -czf "libkrun-linux-$ARCH.tar.gz" -- \
+            "$dir/libkrun.so" "$dir/$krun_soname" "$dir/libkrun.so.$version" \
+            "$dir/libkrunfw.so" "$dir/$firmware_soname" "$firmware_file" \
+            "$dir/libkrun.provenance"
 
       - uses: actions/upload-artifact@v4
         with:
           name: libkrun-linux-${{ matrix.arch }}
-          path: lib/linux-${{ matrix.arch }}/
+          path: libkrun-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
-  # Build the Windows host library from the same pinned source. Checkpoint
-  # support is platform-gated in smolvm, but every shipped libkrun artifact
-  # must still match the pin so an unrelated release cannot silently retain an
-  # older runtime.
   windows-libkrun:
     name: libkrun windows-x86_64
     if: ${{ !inputs.macos_only }}
@@ -98,24 +97,42 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          lfs: true
+          lfs: ${{ !inputs.rebuild_libkrunfw }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu,x86_64-unknown-linux-musl
 
-      - name: Install cross toolchain
+      - name: Install cross and firmware toolchains
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 musl-tools clang libclang-dev
+          sudo apt-get install -y gcc-mingw-w64-x86-64 musl-tools clang libclang-dev \
+            make gcc bc bison flex libelf-dev libssl-dev python3-pyelftools curl xz-utils cpio kmod
 
-      - name: Build libkrun (BLK=1 NET=1)
+      - name: Build Windows firmware from the pinned source
+        if: inputs.rebuild_libkrunfw
         run: |
-          cargo build --manifest-path libkrun/Cargo.toml --release \
+          (cd libkrunfw && make OS=Windows -j"$(nproc)")
+          cp libkrunfw/libkrunfw.dll lib/windows-x86_64/libkrunfw.dll
+
+      - name: Verify reusable Windows firmware
+        if: ${{ !inputs.rebuild_libkrunfw }}
+        run: ./scripts/check-libkrun-provenance.sh --platform windows-x86_64 --firmware-only
+
+      - name: Build the Windows VMM and stamp the pair
+        env:
+          REBUILD_FIRMWARE: ${{ inputs.rebuild_libkrunfw }}
+        run: |
+          cargo build --manifest-path libkrun/Cargo.toml --locked --release \
             --target x86_64-pc-windows-gnu -p libkrun --features blk,net
-          cp libkrun/target/x86_64-pc-windows-gnu/release/krun.dll \
-            lib/windows-x86_64/krun.dll
-          ./scripts/stamp-libkrun-provenance.sh lib/windows-x86_64 --skip-libkrunfw
+          dir=lib/windows-x86_64
+          cp libkrun/target/x86_64-pc-windows-gnu/release/krun.dll "$dir/krun.dll"
+          stamp_args=("$dir")
+          if [[ "$REBUILD_FIRMWARE" != true ]]; then stamp_args+=(--skip-libkrunfw); fi
+          ./scripts/stamp-libkrun-provenance.sh "${stamp_args[@]}"
+          ./scripts/check-libkrun-provenance.sh --platform windows-x86_64
+          ./scripts/check-krun-exports.sh "$dir/krun.dll"
+          python3 ./scripts/check-krun-init-static.py "$dir/krun.dll"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -123,49 +140,53 @@ jobs:
           path: lib/windows-x86_64/
           if-no-files-found: error
 
-  # Cross-build the Windows libkrunfw.dll (guest kernel wrapped for a Windows
-  # host) with mingw-w64 on Linux. The kernel builds with native gcc; only the
-  # final bundle link uses the mingw toolchain (Makefile OS=Windows path). Only
-  # runs when refreshing libkrunfw, since the .dll wraps the guest kernel.
-  windows-libkrunfw:
-    name: libkrunfw.dll (windows cross)
-    if: ${{ inputs.rebuild_libkrunfw && !inputs.macos_only }}
-    runs-on: ubuntu-22.04
+  macos-kernel:
+    # Compile the Linux guest kernel natively with GCC. The hosted Mac runner
+    # only links the Mach-O wrapper, so it does not need nested virtualization.
+    name: Guest kernel for macOS ARM64
+    if: inputs.rebuild_libkrunfw
+    runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          lfs: false
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL 2>/dev/null || true
-
-      - name: Install build + mingw toolchain
+      - name: Install Linux kernel build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y make gcc bc bison flex libelf-dev libssl-dev \
-            python3-pyelftools curl xz-utils cpio kmod gcc-mingw-w64-x86-64
+          sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev \
+            python3-pyelftools curl xz-utils cpio kmod
 
-      - name: Build libkrunfw.dll (mingw cross)
-        run: cd libkrunfw && make OS=Windows -j"$(nproc)"
+      - name: Build the ARM64 kernel and record its source
+        run: |
+          stage="$RUNNER_TEMP/macos-kernel"
+          mkdir "$stage"
+          (cd libkrunfw && make -j"$(nproc)" GUESTARCH=aarch64 kernel.c)
+          kernel="$(sed -n 's/^KERNEL_VERSION *= *//p' libkrunfw/Makefile)"
+          cp libkrunfw/kernel.c "$stage/"
+          cp "libkrunfw/$kernel/.krunfw-source-inputs" "$stage/kernel.c.inputs"
+          git -C libkrunfw rev-parse HEAD > "$stage/firmware.commit"
+          test "$(cat "$stage/firmware.commit")" = "$(git rev-parse HEAD:libkrunfw)"
+          (cd "$stage" && sha256sum kernel.c kernel.c.inputs firmware.commit > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: libkrunfw-windows-x86_64
-          path: libkrunfw/libkrunfw.dll
+          name: libkrunfw-macos-kernel
+          path: ${{ runner.temp }}/macos-kernel/
           if-no-files-found: error
 
   macos-libkrun:
     name: libkrun macos-arm64
-    if: ${{ inputs.macos_only }}
+    needs: macos-kernel
+    if: ${{ !cancelled() && (needs.macos-kernel.result == 'success' || (!inputs.rebuild_libkrunfw && needs.macos-kernel.result == 'skipped')) }}
     runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          lfs: true
+          lfs: ${{ !inputs.rebuild_libkrunfw }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -176,27 +197,61 @@ jobs:
           brew tap libkrun/krun
           brew trust libkrun/krun
           brew install llvm lld libepoxy libkrun/krun/virglrenderer-krun
-          brew --prefix libkrun/krun/virglrenderer-krun
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
-      - name: Build bundled libkrun (BLK=1 NET=1 GPU=1 INPUT=1)
+      - name: Download the pinned Linux kernel
+        if: inputs.rebuild_libkrunfw
+        uses: actions/download-artifact@v4
+        with:
+          name: libkrunfw-macos-kernel
+          path: ${{ runner.temp }}/macos-kernel
+
+      - name: Link the macOS firmware wrapper
+        if: inputs.rebuild_libkrunfw
+        run: |
+          stage="$RUNNER_TEMP/macos-kernel"
+          (cd "$stage" && shasum -a 256 -c SHA256SUMS)
+          test "$(cat "$stage/firmware.commit")" = "$(git rev-parse HEAD:libkrunfw)"
+          cp "$stage/kernel.c" "$stage/kernel.c.inputs" libkrunfw/
+          make -C libkrunfw
+          cp libkrunfw/libkrunfw.5.dylib lib/
+          install_name_tool -id @rpath/libkrunfw.5.dylib lib/libkrunfw.5.dylib
+          codesign --force --sign - lib/libkrunfw.5.dylib
+
+      - name: Verify reusable macOS firmware
+        if: ${{ !inputs.rebuild_libkrunfw }}
+        run: ./scripts/check-libkrun-provenance.sh --platform darwin-arm64 --firmware-only
+
+      - name: Build the macOS VMM and stamp the pair
+        env:
+          REBUILD_FIRMWARE: ${{ inputs.rebuild_libkrunfw }}
         run: |
           export LIBCLANG_PATH="$(brew --prefix llvm)/lib"
           export PKG_CONFIG_PATH="$(brew --prefix libkrun/krun/virglrenderer-krun)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          make -C libkrun CLANG="$(brew --prefix llvm)/bin/clang" BLK=1 NET=1 GPU=1 INPUT=1
-          cp libkrun/target/release/libkrun.2.0.0.dylib lib/libkrun.dylib
+          make -C libkrun CLANG="$(brew --prefix llvm)/bin/clang" \
+            'FEATURE_FLAGS=--locked --features blk,net,gpu,input'
+          version="$(sed -n 's/^FULL_VERSION=//p' libkrun/Makefile)"
+          cp "libkrun/target/release/libkrun.$version.dylib" lib/libkrun.dylib
           epoxy="$(brew --prefix libepoxy)/lib/libepoxy.0.dylib"
           virgl="$(brew --prefix libkrun/krun/virglrenderer-krun)/lib/libvirglrenderer.1.dylib"
+          install_name_tool -id @rpath/libkrun.dylib lib/libkrun.dylib
           install_name_tool -change "$epoxy" @loader_path/libepoxy.0.dylib lib/libkrun.dylib
           install_name_tool -change "$virgl" @loader_path/libvirglrenderer.1.dylib lib/libkrun.dylib
           codesign --force --sign - lib/libkrun.dylib
-          ./scripts/stamp-libkrun-provenance.sh lib --skip-libkrunfw
+          stamp_args=(lib)
+          if [[ "$REBUILD_FIRMWARE" != true ]]; then stamp_args+=(--skip-libkrunfw); fi
+          ./scripts/stamp-libkrun-provenance.sh "${stamp_args[@]}"
+          ./scripts/check-libkrun-provenance.sh --platform darwin-arm64
+          ./scripts/check-krun-exports.sh lib/libkrun.dylib
+          python3 ./scripts/check-macos-deployment-target.py lib/libkrun.dylib lib/libkrunfw.5.dylib
+          python3 ./scripts/check-krun-init-static.py lib/libkrun.dylib
 
       - uses: actions/upload-artifact@v4
         with:
           name: libkrun-macos-arm64
           path: |
             lib/libkrun.dylib
+            lib/libkrunfw.5.dylib
             lib/libkrun.provenance
           if-no-files-found: error

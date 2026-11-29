@@ -35,7 +35,7 @@ DYLD_LIBRARY_PATH="./lib" SMOLVM_AGENT_ROOTFS="./target/agent-rootfs" ./target/r
 # Build distribution package
 cargo make dist
 
-# Build using local libkrun changes from ../libkrun
+# Build a development package with local libkrun changes from ../libkrun
 ./scripts/build-dist.sh --with-local-libkrun
 ```
 
@@ -93,14 +93,28 @@ The `cargo make dist` task wraps `scripts/build-dist.sh`; the other scripts are
 
 ## Rebuilding Libraries
 
-The pre-built library binaries in `lib/` cover most development workflows. If you
-need to rebuild them (after submodule updates, kernel config changes, or enabling
-new features), see:
+Standalone distributions check the selected library pair against Runtime's
+`libkrun` and `libkrunfw` gitlinks and the SHA-256 digests in
+`libkrun.provenance`. The same checks apply to a custom `LIB_DIR`. Development
+packages from `--with-local-libkrun` verify the firmware they reuse and can
+include work in progress from a local VMM checkout.
 
-- Linux: [`scripts/build-libkrun-linux.sh`](../scripts/build-libkrun-linux.sh) builds `libkrunfw`
-  and `libkrun` from the patched `libkrun/` and `libkrunfw/` submodules into `lib/linux-<arch>/`,
-  on a native host of that architecture.
-- macOS: no page covers rebuilding `lib/libkrun.dylib` or `lib/libkrunfw.5.dylib` yet.
+- Linux hosts can refresh their own pair with
+  [`scripts/build-libkrun-linux.sh`](../scripts/build-libkrun-linux.sh).
+- The [Build libkrun workflow](../.github/workflows/build-libkrun.yml) rebuilds
+  the pairs for Linux x86-64, Linux ARM64, macOS ARM64 and Windows x86-64.
+  It builds fresh firmware by default and checks the host ABI and embedded
+  guest init. Extract the Linux artifacts at the checkout root to preserve
+  the ELF aliases. Update the bundled library files and their generated
+  provenance together. Use `./scripts/check-libkrun-provenance.sh` to check all
+  four targets before committing.
+- `cargo make build-libkrun` copies a development build into `lib/`. Use the
+  pinned source build above to produce a verified full pair for packaging.
+
+The standalone package includes the input provenance and final package
+checksums. macOS linking and signing can change the shipped dylib bytes.
+Managed Deep Bundles record their verified library bytes in their existing
+build record.
 
 ## Troubleshooting
 

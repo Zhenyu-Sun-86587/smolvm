@@ -82,12 +82,14 @@ if [[ "${SKIP_DEPS:-0}" != "1" ]] && command -v apt-get >/dev/null 2>&1; then
 fi
 command -v cargo >/dev/null 2>&1 || { source "$HOME/.cargo/env" 2>/dev/null || true; }
 
-# Ensure the submodules + LFS are present (the kernel config lives in-tree).
-# Tolerate running on rsync'd working trees (no parent .git) — the libkrun /
-# libkrunfw dirs just need to already contain the patched source.
-if [[ "$VERIFIED_SOURCE" != "1" && -d .git ]]; then
-    git submodule update --init libkrun libkrunfw || true
-    git lfs pull 2>/dev/null || true
+# Use the pinned submodules. A firmware-only reuse is allowed once the pair
+# has byte-bound provenance for the same firmware commit.
+if [[ "$VERIFIED_SOURCE" != "1" ]]; then
+    git submodule update --init libkrun libkrunfw
+    if [[ "${SKIP_LIBKRUNFW:-0}" == "1" ]]; then
+        git lfs pull --include="$LIBDIR/libkrunfw.so*"
+        "$(dirname "$0")/check-libkrun-provenance.sh" --platform "linux-${ARCH}" --firmware-only
+    fi
 fi
 [ -d libkrun/src ] \
     || { echo "ERROR: libkrun/ source must be present (clone or rsync it here)." >&2; exit 1; }
@@ -185,7 +187,7 @@ elif [[ -n "${LINUX_GLIBC:-}" ]]; then
     ( cd libkrun && rm -rf target/release/libkrun.so*; \
       env "${INIT_ENV[@]}" PKG_CONFIG_ALLOW_CROSS=1 \
       RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C relro-level=partial" \
-      cargo zigbuild --release --target "${ARCH}-unknown-linux-gnu.${LINUX_GLIBC}" --features "$KRUN_FEATURES" \
+      cargo zigbuild --locked --release --target "${ARCH}-unknown-linux-gnu.${LINUX_GLIBC}" --features "$KRUN_FEATURES" \
       && mkdir -p target/release \
       && cp "target/${ARCH}-unknown-linux-gnu/release/libkrun.so" "target/release/libkrun.so.${KRUN_FULL_VERSION}" )
 else

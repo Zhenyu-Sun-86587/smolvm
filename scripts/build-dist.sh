@@ -23,7 +23,7 @@ Usage:
   ./scripts/build-dist.sh [options]
 
 Options:
-  --with-local-libkrun       Build libkrun from local checkout and refresh bundled lib/
+  --with-local-libkrun       Build a development distribution with local libkrun
   --local-libkrun-dir PATH   Local libkrun checkout (default: ../libkrun)
   --skip-agent-build         Skip agent cross-compilation (use pre-built binary)
   -h, --help                 Show this help text
@@ -88,8 +88,29 @@ fi
 
 echo "Building smolvm distribution: ${DIST_NAME}"
 
-# The base agent rootfs is built separately. Check for it before the long
-# compile below, not after it.
+# Resolve and verify the exact library inputs before the long package build.
+if [[ "$(uname -s)" == "Linux" ]]; then
+    ARCH="$(uname -m)"
+    LIB_TARGET="linux-${ARCH}"
+    DEFAULT_LIB_DIR="./lib/linux-${ARCH}"
+    STAGED_LIB_DIR="$LOCAL_STAGE_DIR/usr/local/lib64"
+else
+    LIB_TARGET="$PLATFORM"
+    DEFAULT_LIB_DIR="./lib"
+    STAGED_LIB_DIR="$LOCAL_STAGE_DIR/usr/local/lib"
+fi
+
+BASE_LIB_DIR="${LIB_DIR:-$DEFAULT_LIB_DIR}"
+WORK_LIB_DIR="$BASE_LIB_DIR"
+LOCAL_BUNDLE_DIR="$PROJECT_ROOT/target/local-lib-bundle"
+PROVENANCE_ARGS=(--platform "$LIB_TARGET" --lib-dir "$BASE_LIB_DIR")
+if [[ "$WITH_LOCAL_LIBKRUN" == "1" ]]; then
+    # A local VMM can contain work in progress, but still reuses the pinned
+    # firmware. It receives no source provenance for the local VMM.
+    PROVENANCE_ARGS+=(--firmware-only)
+fi
+"$SCRIPT_DIR/check-libkrun-provenance.sh" "${PROVENANCE_ARGS[@]}"
+
 ROOTFS_SRC="$PROJECT_ROOT/target/agent-rootfs"
 if [[ ! -d "$ROOTFS_SRC" ]]; then
     echo "Error: target/agent-rootfs not found"
@@ -98,25 +119,11 @@ if [[ ! -d "$ROOTFS_SRC" ]]; then
     exit 1
 fi
 
-# Check for git-lfs (required for library binaries)
+# LFS also provides separately bundled GPU dependencies.
 if ! command -v git-lfs &> /dev/null && ! git lfs version &> /dev/null 2>&1; then
     echo "Error: git-lfs is required to build smolvm distributions"
     exit 1
 fi
-
-# Resolve bundled library directory
-if [[ "$(uname -s)" == "Linux" ]]; then
-    ARCH="$(uname -m)"
-    DEFAULT_LIB_DIR="./lib/linux-${ARCH}"
-    STAGED_LIB_DIR="$LOCAL_STAGE_DIR/usr/local/lib64"
-else
-    DEFAULT_LIB_DIR="./lib"
-    STAGED_LIB_DIR="$LOCAL_STAGE_DIR/usr/local/lib"
-fi
-
-BASE_LIB_DIR="${LIB_DIR:-$DEFAULT_LIB_DIR}"
-WORK_LIB_DIR="$BASE_LIB_DIR"
-LOCAL_BUNDLE_DIR="$PROJECT_ROOT/target/local-lib-bundle"
 
 run_make() {
     local repo="$1"
@@ -256,6 +263,15 @@ if [[ ! -f "$WORK_LIB_DIR/libkrunfw.5.dylib" ]] && [[ ! -f "$WORK_LIB_DIR/libkru
     exit 1
 fi
 
+LINK_LIB_DIR="$WORK_LIB_DIR"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    # Cargo changes the dylib install name and signs it. Keep the verified
+    # source bytes intact and use that exact transformed copy in the package.
+    LINK_LIB_DIR="$(mktemp -d "$PROJECT_ROOT/target/dist-libkrun-link.XXXXXXXX")"
+    trap 'rm -f "$LINK_LIB_DIR/libkrun.dylib"; rmdir "$LINK_LIB_DIR"' EXIT
+    cp "$WORK_LIB_DIR/libkrun.dylib" "$LINK_LIB_DIR/"
+fi
+
 # Build a release binary. On Linux, LINUX_GLIBC=2.31 links it against that
 # glibc with zig and cargo-zigbuild instead of the build host's, so it runs on
 # hosts that old; the binary still lands in target/release for the steps below.
@@ -275,13 +291,13 @@ cargo_release() { # $1 = binary name, rest = cargo args
 
 # Build release binaries
 echo "Building release binaries..."
-LIBKRUN_BUNDLE="$WORK_LIB_DIR" cargo_release smolvm --bin smolvm
+LIBKRUN_BUNDLE="$LINK_LIB_DIR" cargo_release smolvm --bin smolvm
 
 # The containerd shim, so a release can run pods as microVMs under Kubernetes
 # without a source checkout. Linux only: containerd is the only consumer, and
 # there is nothing to register it with on macOS or Windows.
 if [[ "$(uname -s)" == "Linux" ]]; then
-    LIBKRUN_BUNDLE="$WORK_LIB_DIR" cargo_release containerd-shim-smolvm-v2 -p smolvm-shim --bin containerd-shim-smolvm-v2
+    LIBKRUN_BUNDLE="$LINK_LIB_DIR" cargo_release containerd-shim-smolvm-v2 -p smolvm-shim --bin containerd-shim-smolvm-v2
 fi
 
 # Build the unified `smol` CLI if its source is present (it lives in a sibling
@@ -291,7 +307,7 @@ fi
 BUILD_SMOL=0
 if [[ -f "./smol/Cargo.toml" ]]; then
     echo "Building unified smol CLI..."
-    _ABS_LIB_BUNDLE="$(cd "$WORK_LIB_DIR" && pwd)"
+    _ABS_LIB_BUNDLE="$(cd "$LINK_LIB_DIR" && pwd)"
     ( cd ./smol && LIBKRUN_BUNDLE="$_ABS_LIB_BUNDLE" cargo_release smol --bin smol )
     BUILD_SMOL=1
 else
@@ -391,7 +407,7 @@ fi
 
 # Copy libraries
 if [[ "$(uname -s)" == "Darwin" ]]; then
-    cp "$WORK_LIB_DIR/libkrun.dylib" "$DIST_DIR/lib/"
+    cp "$LINK_LIB_DIR/libkrun.dylib" "$DIST_DIR/lib/"
     cp "$WORK_LIB_DIR/libkrunfw.5.dylib" "$DIST_DIR/lib/"
     # Create symlink for compatibility
     ln -sf libkrunfw.5.dylib "$DIST_DIR/lib/libkrunfw.dylib"
@@ -502,6 +518,15 @@ else
         cp "$WORK_LIB_DIR/virgl_render_server" "$DIST_DIR/lib/"
         chmod +x "$DIST_DIR/lib/virgl_render_server"
         echo "Bundled: virgl_render_server ($(du -h "$DIST_DIR/lib/virgl_render_server" | cut -f1))"
+    fi
+fi
+
+if [[ "$WITH_LOCAL_LIBKRUN" == "0" ]]; then
+    # This records the verified input, while checksums.txt binds the final
+    # package bytes after any macOS relocation and signing.
+    cp "$BASE_LIB_DIR/libkrun.provenance" "$DIST_DIR/lib/libkrun.provenance"
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        "$SCRIPT_DIR/check-libkrun-provenance.sh" --platform "$LIB_TARGET" --lib-dir "$DIST_DIR/lib"
     fi
 fi
 

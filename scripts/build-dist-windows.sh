@@ -35,12 +35,7 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDO
 echo "Building smolvm Windows distribution: ${DIST_NAME}"
 
 # --- Preconditions ---------------------------------------------------------
-for dll in krun.dll libkrunfw.dll; do
-    if [[ ! -f "$LIB_DIR/$dll" ]]; then
-        echo "Error: $dll not found in $LIB_DIR (set LIB_DIR to the Windows lib dir)" >&2
-        exit 1
-    fi
-done
+"$SCRIPT_DIR/check-libkrun-provenance.sh" --platform "$PLATFORM" --lib-dir "$LIB_DIR"
 if [[ ! -d "$ROOTFS_SRC" ]]; then
     echo "Error: target/agent-rootfs not found." >&2
     echo "       Run ./scripts/build-agent-rootfs.sh --arch x86_64 first (CI downloads it)." >&2
@@ -69,6 +64,8 @@ mkdir -p "$DIST_DIR"
 cp "$EXE" "$DIST_DIR/smolvm.exe"
 cp "$LIB_DIR/krun.dll" "$DIST_DIR/krun.dll"
 cp "$LIB_DIR/libkrunfw.dll" "$DIST_DIR/libkrunfw.dll"
+cp "$LIB_DIR/libkrun.provenance" "$DIST_DIR/libkrun.provenance"
+"$SCRIPT_DIR/check-libkrun-provenance.sh" --platform "$PLATFORM" --lib-dir "$DIST_DIR"
 
 # Ship the Linux x86_64 guest rootfs as a TARBALL, not an extracted dir: a `.zip`
 # can't carry the dir tree (busybox symlinks, modes, special files) — that is what
@@ -146,7 +143,7 @@ EOF
 
 # --- Checksums + zip --------------------------------------------------------
 echo "Generating checksums..."
-( cd "$DIST_DIR" && sha256sum smolvm.exe krun.dll libkrunfw.dll agent-rootfs.tar.gz > checksums.txt )
+( cd "$DIST_DIR" && sha256sum smolvm.exe krun.dll libkrunfw.dll libkrun.provenance agent-rootfs.tar.gz > checksums.txt )
 
 echo "Creating zip..."
 ( cd dist && rm -f "${DIST_NAME}.zip" && zip -qr "${DIST_NAME}.zip" "${DIST_NAME}" )

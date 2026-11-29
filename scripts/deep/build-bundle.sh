@@ -200,13 +200,15 @@ PY
     cmp -s "$WORK/verified-kernel.config" "$KERNEL_DIR/.config" || fail "kernel build changed the verified configuration"
 
     LIBS="$SOURCES/lib/linux-x86_64"
-    "$SOURCES/scripts/check-libkrun-provenance.sh"
-    "$SOURCES/scripts/check-krun-exports.sh"
+    "$SOURCES/scripts/check-libkrun-provenance.sh" --platform linux-x86_64 --lib-dir "$LIBS"
+    "$SOURCES/scripts/check-krun-exports.sh" "$LIBS/libkrun.so"
     "$SOURCES/scripts/check-glibc-floor.sh" "$MAX_GLIBC" "$LIBS/libkrun.so" "$LIBS/libkrunfw.so"
     python3 "$SOURCES/scripts/check-krun-init-static.py" "$LIBS/libkrun.so"
 
     # Store the SONAME aliases as regular files in the Bundle stage.
-    cp -L -- "$LIBS"/libkrun.so* "$LIBS"/libkrunfw.so* "$LIBS/libkrun.provenance" "$CANDIDATE/lib/"
+    cp -L -- "$LIBS"/libkrun.so* "$LIBS"/libkrunfw.so* "$CANDIDATE/lib/"
+    # RuntimeBuildRecord/1 stores the artifact digests separately.
+    grep -E '^libkrun(fw)?=' "$LIBS/libkrun.provenance" > "$CANDIDATE/lib/libkrun.provenance"
     install -m 0644 -- "$KERNEL_DIR/vmlinux" "$CANDIDATE/guest/vmlinux"
     install -m 0644 -- "$KERNEL_DIR/.config" "$CANDIDATE/guest/kernel.config"
     install -m 0755 -- "$SOURCES/libkrun/target/deep-init/x86_64-unknown-linux-musl/release/krun-init" "$CANDIDATE/guest/init"

@@ -18,9 +18,12 @@ KRUN_RS="$ROOT/src/agent/krun.rs"
 
 # Source of truth: the identifiers passed to load_sym!(...) (required), not the
 # string literals passed to load_optional_sym!(...) (optional).
-mapfile -t REQUIRED < <(grep -oE 'load_sym!\(krun_[a-z0-9_]+\)' "$KRUN_RS" \
+REQUIRED=()
+while IFS= read -r symbol; do
+  REQUIRED+=("$symbol")
+done < <(grep -oE 'load_sym!\(krun_[a-z0-9_]+\)' "$KRUN_RS" \
   | sed -E 's/.*\((krun_[a-z0-9_]+)\)/\1/' | sort -u)
-if [ "${#REQUIRED[@]}" -eq 0 ]; then
+if [ -z "${REQUIRED[0]:-}" ]; then
   echo "ERROR: parsed 0 required symbols from $KRUN_RS — check the load_sym! pattern"
   exit 1
 fi
@@ -61,27 +64,28 @@ exports_of() {
       nmtool="$(command -v llvm-nm || command -v nm)"
       # Defined external text symbols; leading '_' on Mach-O is ignored by the
       # krun_* grep. Try dynamic (-D, ELF) then general defined (-gU, Mach-O).
-      { "$nmtool" -D --defined-only "$f" 2>/dev/null; "$nmtool" -gU "$f" 2>/dev/null; } \
+      { "$nmtool" -D --defined-only "$f" 2>/dev/null || true
+        "$nmtool" -gU "$f" 2>/dev/null || true; } \
         | grep -oE 'krun_[a-z0-9_]+'
       ;;
   esac | sort -u
 }
 
-# Resolve to the real files (skip symlinks; pick the versioned .so).
-libs=()
-[ -f "$ROOT/lib/libkrun.dylib" ] && libs+=("$ROOT/lib/libkrun.dylib")
-for d in linux-x86_64 linux-aarch64; do
-  so="$(ls "$ROOT/lib/$d"/libkrun.so.*.* 2>/dev/null | head -1 || true)"
-  [ -n "$so" ] && libs+=("$so")
-done
-[ -f "$ROOT/lib/windows-x86_64/krun.dll" ] && libs+=("$ROOT/lib/windows-x86_64/krun.dll")
+# Check exactly the files loaded by the Runtime, including the canonical ELF
+# aliases. A selected source build may supply its one artifact explicitly.
+if (($#)); then
+  libs=("$@")
+else
+  libs=("$ROOT/lib/libkrun.dylib" "$ROOT/lib/linux-x86_64/libkrun.so"
+        "$ROOT/lib/linux-aarch64/libkrun.so" "$ROOT/lib/windows-x86_64/krun.dll")
+fi
 
 rc=0
 for lib in "${libs[@]}"; do
   rel="${lib#$ROOT/}"
-  present="$(exports_of "$lib")"
-  if [ -z "$present" ]; then
-    echo "⚠ $rel: could not read exports (missing tool for this format?) — skipping"
+  if ! present="$(exports_of "$lib")" || [[ -z "$present" ]]; then
+    echo "✗ $rel — could not read any exports (missing library or symbol-reading tool)"
+    rc=1
     continue
   fi
   missing=()

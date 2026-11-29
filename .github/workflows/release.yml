@@ -436,30 +436,13 @@ jobs:
             --password "$APPLE_APP_PASSWORD" \
             --wait
 
-      - name: Verify bundled libraries match source
+      - name: Verify archived library provenance and package checksums
         run: |
           VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
-          DIST_LIB="dist/smolvm-${VERSION}-${{ matrix.platform }}/lib"
-          echo "Source libraries:"
-          ls -la ${{ matrix.lib_dir }}/
-          echo "Bundled libraries:"
-          ls -la "$DIST_LIB"/
-          # Verify sizes match for all bundled libraries (catches stale LFS or copy issues).
-          # Covers both required libs (libkrun, libkrunfw) and optional GPU libs.
-          for lib in "$DIST_LIB"/lib*; do
-            [[ -L "$lib" ]] && continue  # skip symlinks
-            name=$(basename "$lib")
-            src="${{ matrix.lib_dir }}/$name"
-            if [[ -f "$src" ]]; then
-              src_size=$(wc -c < "$src")
-              dst_size=$(wc -c < "$lib")
-              if [[ "$src_size" != "$dst_size" ]]; then
-                echo "ERROR: $name size mismatch: source=$src_size bundled=$dst_size"
-                exit 1
-              fi
-              echo "OK: $name ($dst_size bytes)"
-            fi
-          done
+          DIST_DIR="dist/smolvm-${VERSION}-${{ matrix.platform }}"
+          cmp "${{ matrix.lib_dir }}/libkrun.provenance" "$DIST_DIR/lib/libkrun.provenance"
+          cd "$DIST_DIR"
+          shasum -a 256 -c checksums.txt
 
       # --gpu on Linux uses the renderer in lib/ in preference to the host's,
       # so a dist without it would silently run whatever the distro packages.
@@ -546,6 +529,13 @@ jobs:
         run: ./scripts/build-dist-windows.sh
         env:
           LIB_DIR: lib/windows-x86_64
+
+      - name: Verify archived Windows library provenance and package checksums
+        run: |
+          VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          DIST_DIR="dist/smolvm-${VERSION}-windows-x86_64"
+          cmp lib/windows-x86_64/libkrun.provenance "$DIST_DIR/libkrun.provenance"
+          (cd "$DIST_DIR" && sha256sum -c checksums.txt)
 
       - uses: actions/upload-artifact@v7
         with:
