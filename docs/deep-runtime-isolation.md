@@ -67,6 +67,14 @@ Size those filesystems from the Worker budget. A directory or bind mount
 backed by the shared `/dev/shm` filesystem leaves the state-directory
 scratch path in use.
 
+Saved-state file browsing uses `saved-files-scratch` in the Worker's
+private state directory. The Worker reserves space for each disk it needs
+to read and for the response. The default combined reservation is 32 GiB.
+Set `SMOLVM_WORKER_SAVED_FILES_SCRATCH_BYTES` on the Worker to override the
+limit in bytes. The reader also reserves 128 MiB of free filesystem space
+for other Worker activity. A request that exceeds the available budget
+fails without waking the Guest.
+
 The Worker records generation-bearing file handles for new managed blocks
 on ext4 and btrfs. These can identify the same backing when Linux assigns a
 different device number after reboot. Live writer authorization still

@@ -5,9 +5,15 @@ use std::{
     ffi::CString,
     fs::{self, DirBuilder},
     io,
-    os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt}},
-    path::{Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, Mutex},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -22,7 +28,10 @@ pub(super) struct Control {
 
 impl Control {
     pub(super) fn new() -> Self {
-        Self { cancelled: AtomicBool::new(false), deadline: Instant::now() + Duration::from_secs(110) }
+        Self {
+            cancelled: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(110),
+        }
     }
 
     pub(super) fn cancel(&self) {
@@ -35,16 +44,23 @@ impl Control {
 
     pub(super) fn check(&self) -> Result<()> {
         if self.is_cancelled() {
-            return Err(Fault::new("E_SAVED_FILE_CANCELLED", "saved file request was cancelled"));
+            return Err(Fault::new(
+                "E_SAVED_FILE_CANCELLED",
+                "saved file request was cancelled",
+            ));
         }
         if Instant::now() >= self.deadline {
-            return Err(Fault::new("E_SAVED_FILE_TIMEOUT", "saved file reader exceeded its deadline"));
+            return Err(Fault::new(
+                "E_SAVED_FILE_TIMEOUT",
+                "saved file reader exceeded its deadline",
+            ));
         }
         Ok(())
     }
 
     pub(super) fn check_io(&self) -> io::Result<()> {
-        self.check().map_err(|error| io::Error::other(error.message))
+        self.check()
+            .map_err(|error| io::Error::other(error.message))
     }
 }
 
@@ -62,17 +78,30 @@ impl Scratch {
             result => result.map_err(host)?,
         }
         let metadata = fs::symlink_metadata(&root).map_err(host)?;
-        if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(unavailable("saved file scratch directory must be private to the Worker"));
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(unavailable(
+                "saved file scratch directory must be private to the Worker",
+            ));
         }
         let limit = match std::env::var("SMOLVM_WORKER_SAVED_FILES_SCRATCH_BYTES") {
-            Ok(value) => value.parse::<u64>().ok().filter(|size| *size > 0)
+            Ok(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|size| *size > 0)
                 .ok_or_else(|| unavailable("invalid saved file scratch budget"))?,
             Err(std::env::VarError::NotPresent) => DEFAULT_LIMIT,
             Err(error) => return Err(unavailable(error)),
         };
         let path = CString::new(root.as_os_str().as_bytes()).map_err(unavailable)?;
-        Ok(Self { root, path, limit, reserved: Cell::new(0) })
+        Ok(Self {
+            root,
+            path,
+            limit,
+            reserved: Cell::new(0),
+        })
     }
 
     fn available(&self) -> io::Result<u64> {
@@ -85,10 +114,17 @@ impl Scratch {
     }
 
     pub(super) fn reserve(&self, bytes: u64) -> io::Result<()> {
-        let mut total = RESERVED.lock().map_err(|_| io::Error::other("saved file scratch budget unavailable"))?;
-        let headroom = self.available()?.saturating_sub(FILESYSTEM_RESERVE.saturating_add(*total));
+        let mut total = RESERVED
+            .lock()
+            .map_err(|_| io::Error::other("saved file scratch budget unavailable"))?;
+        let headroom = self
+            .available()?
+            .saturating_sub(FILESYSTEM_RESERVE.saturating_add(*total));
         if bytes > self.limit.saturating_sub(*total) || bytes > headroom {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, "saved file scratch budget exhausted"));
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "saved file scratch budget exhausted",
+            ));
         }
         *total += bytes;
         self.reserved.set(self.reserved.get() + bytes);
@@ -97,7 +133,10 @@ impl Scratch {
 
     pub(super) fn check_space(&self, bytes: u64) -> io::Result<()> {
         if bytes > self.available()?.saturating_sub(FILESYSTEM_RESERVE) {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, "saved file scratch filesystem is too full"));
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "saved file scratch filesystem is too full",
+            ));
         }
         Ok(())
     }
@@ -131,7 +170,10 @@ mod tests {
         first.limit = 1024;
         second.limit = 1024;
         first.reserve(600).unwrap();
-        assert_eq!(second.reserve(600).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            second.reserve(600).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
         drop(first);
         second.reserve(600).unwrap();
     }
