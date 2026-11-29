@@ -1330,7 +1330,9 @@ fn launch_agent_vm_inner(
                     GuestNetworkConfig::default(),
                     resources,
                 )
-                .inspect_err(|_| krun_free_ctx(ctx))?;
+                .inspect_err(|_| {
+                    krun_free_ctx(ctx);
+                })?;
                 guest_network.host_service = crate::network::launch::guest_host_service()
                     .map_err(|reason| Error::config("configure guest rollout ingress", reason))?;
                 // The interceptor runs in this process beside the network stack;

@@ -74,7 +74,7 @@ pub struct KrunFunctions {
     _lib_dir: PathBuf,
     pub set_log_level: unsafe extern "C" fn(u32) -> i32,
     pub create_ctx: unsafe extern "C" fn() -> i32,
-    pub free_ctx: unsafe extern "C" fn(u32),
+    pub free_ctx: unsafe extern "C" fn(u32) -> i32,
     pub set_vm_config: unsafe extern "C" fn(u32, u8, u32) -> i32,
     pub set_cpu_template: unsafe extern "C" fn(u32, u32) -> i32,
     pub set_live_resize: Option<unsafe extern "C" fn(u32, u32) -> i32>,
