@@ -546,6 +546,11 @@ pub fn abort(catalog: &Catalog, root: &File, request: &Request) -> Result<Value>
         return Err(Fault::invalid("invalid managed block resource ID"));
     }
     let operation = catalog.active_operation(request)?;
+    if operation.kind == crate::disk_closure_import::KIND {
+        return Err(Fault::invalid(
+            "cancel a disk closure through its scoped release",
+        ));
+    }
     if let Some((owner, spec, identity)) = catalog.block_intent(&input.resource_id)? {
         if owner != operation.operation_id || identity.is_some() {
             return Err(conflict(
@@ -967,12 +972,7 @@ impl Catalog {
             let backing_identity = identity.ok_or_else(|| {
                 Fault::new("E_RESOURCE_UNAVAILABLE", "managed block object is staging")
             })?;
-            let object = BlockObject {
-                format: spec.format().into(),
-                verified_identity: self.verified_backing(&target, &backing_identity)?,
-                backing_identity,
-                spec,
-            };
+            let object = self.block_object(spec, backing_identity)?;
             if self.resource(&object.spec.resource_id)?["state"] != "available"
                 || (!closure.is_empty() && object.spec.mutable())
             {
@@ -988,6 +988,19 @@ impl Catalog {
                 None => return Ok(closure),
             }
         }
+    }
+
+    pub(crate) fn block_object(
+        &self,
+        spec: BlockSpec,
+        backing_identity: String,
+    ) -> Result<BlockObject> {
+        Ok(BlockObject {
+            format: spec.format().into(),
+            verified_identity: self.verified_backing(&spec.resource_id, &backing_identity)?,
+            backing_identity,
+            spec,
+        })
     }
 
     fn seal_pins(&self, op: &str) -> Result<Vec<(String, String)>> {

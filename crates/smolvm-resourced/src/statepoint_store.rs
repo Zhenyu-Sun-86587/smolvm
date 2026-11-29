@@ -158,7 +158,11 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn disk_digests(disks: BTreeMap<String, File>, flush: bool) -> io::Result<Vec<DiskAsset>> {
+fn disk_digests(
+    disks: BTreeMap<String, File>,
+    flush: bool,
+    cancel: Option<&crate::bulk_work::Cancel>,
+) -> io::Result<Vec<DiskAsset>> {
     disks
         .into_iter()
         .map(|(resource_id, mut file)| {
@@ -166,7 +170,10 @@ fn disk_digests(disks: BTreeMap<String, File>, flush: bool) -> io::Result<Vec<Di
                 file.sync_all()?;
             }
             let mut digest = Sha256::new();
-            let bytes = io::copy(&mut file, &mut digest)?;
+            let bytes = match cancel {
+                Some(cancel) => io::copy(&mut cancel.reader(&mut file), &mut digest)?,
+                None => io::copy(&mut file, &mut digest)?,
+            };
             if bytes != file.metadata()?.len() {
                 return Err(invalid("captured disk length changed"));
             }
@@ -286,7 +293,7 @@ pub(crate) fn write(
         chunk_index_digest: store::index_digest(staging.path())?,
         encoding: "smolvm-checkpoint-zstd-sha256-v1".into(),
         durability: "durable".into(),
-        disk_assets: disk_digests(disks, true)?,
+        disk_assets: disk_digests(disks, true, None)?,
         statepoint: point,
         required_bundle,
         commit_id,
@@ -384,7 +391,27 @@ pub(crate) fn materialize_in(
     disks: BTreeMap<String, File>,
     scratch_dir: &Path,
 ) -> io::Result<(File, File)> {
-    if disk_digests(disks, false)? != manifest.disk_assets {
+    materialize_in_with_cancel(directory, manifest, disks, scratch_dir, None)
+}
+
+pub(crate) fn materialize_in_cancelled(
+    directory: &Path,
+    manifest: &Manifest,
+    disks: BTreeMap<String, File>,
+    scratch_dir: &Path,
+    cancel: &crate::bulk_work::Cancel,
+) -> io::Result<(File, File)> {
+    materialize_in_with_cancel(directory, manifest, disks, scratch_dir, Some(cancel))
+}
+
+fn materialize_in_with_cancel(
+    directory: &Path,
+    manifest: &Manifest,
+    disks: BTreeMap<String, File>,
+    scratch_dir: &Path,
+    cancel: Option<&crate::bulk_work::Cancel>,
+) -> io::Result<(File, File)> {
+    if disk_digests(disks, false, cancel)? != manifest.disk_assets {
         return Err(invalid("StatePoint disk generation length or hash changed"));
     }
     let artifact = directory.join(&manifest.statepoint.representation_id);
@@ -392,7 +419,10 @@ pub(crate) fn materialize_in(
         .prefix(".restore-")
         .tempdir_in(scratch_dir)?;
     let output = scratch.path().join("materialized");
-    let pack = store::materialize(&artifact, &output)?;
+    let pack = match cancel {
+        Some(cancel) => store::materialize_cancellable(&artifact, &output, &|| cancel.check())?,
+        None => store::materialize(&artifact, &output)?,
+    };
     if pack.digest != manifest.required_bundle {
         return Err(invalid("checkpoint store requires a different bundle"));
     }

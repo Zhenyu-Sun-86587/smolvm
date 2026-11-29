@@ -19,6 +19,8 @@ mod bucket_bases;
 #[cfg(target_os = "linux")]
 mod bucket_online;
 #[cfg(target_os = "linux")]
+mod bulk_work;
+#[cfg(target_os = "linux")]
 mod catalog;
 #[cfg(target_os = "linux")]
 mod disk_backup;

@@ -1984,6 +1984,16 @@ pub fn materialize(directory: &Path, output: &Path) -> io::Result<PackManifest> 
     materialize_with_base(directory, output, None)
 }
 
+/// Restore fresh materialized files, checking caller cancellation between
+/// assets and chunks. A cancelled caller should discard its private output.
+pub fn materialize_cancellable(
+    directory: &Path,
+    output: &Path,
+    check: &(dyn Fn() -> io::Result<()> + Sync),
+) -> io::Result<PackManifest> {
+    materialize_generation(directory, None, output, None, check)
+}
+
 /// [`materialize`] for a retained ancestor generation of `directory`. Every
 /// object an ancestor needs was hard-linked into the checkpoint when it was
 /// retained, so this works even after the ancestor's own directory is gone.
@@ -1992,7 +2002,7 @@ pub fn materialize_at(
     generation: &str,
     output: &Path,
 ) -> io::Result<PackManifest> {
-    materialize_generation(directory, Some(generation), output, None)
+    materialize_generation(directory, Some(generation), output, None, &|| Ok(()))
 }
 
 /// Restore with a bounded LRU of pristine materializations keyed by the full
@@ -2201,7 +2211,7 @@ pub fn materialize_with_base(
     output: &Path,
     base: Option<&Path>,
 ) -> io::Result<PackManifest> {
-    materialize_generation(directory, None, output, base)
+    materialize_generation(directory, None, output, base, &|| Ok(()))
 }
 
 fn materialize_generation(
@@ -2209,7 +2219,9 @@ fn materialize_generation(
     generation: Option<&str>,
     output: &Path,
     base: Option<&Path>,
+    check: &(dyn Fn() -> io::Result<()> + Sync),
 ) -> io::Result<PackManifest> {
+    check()?;
     let index = read_index_at(directory, generation)?;
     // Hold the base's shared lock for the whole restore: a concurrent
     // promotion takes it exclusively, so the files cloned below always belong
@@ -2226,6 +2238,7 @@ fn materialize_generation(
     let threads = worker_threads();
     let (mut reused_total, mut written_total) = (0u64, 0u64);
     for entry in &index.files {
+        check()?;
         let destination = output.join(&entry.path);
         fs::create_dir_all(
             destination
@@ -2313,6 +2326,7 @@ fn materialize_generation(
             threads,
             jobs.into_iter(),
             |(offset, count, hash, unchanged)| {
+                check()?;
                 // The base index describes expected bytes, not proof that
                 // its mutable cache file still contains them. Verify our
                 // private clone so a later change to the base cannot race
@@ -2802,7 +2816,7 @@ pub fn export_at(directory: &Path, generation: Option<&str>, output: &Path) -> i
         .prefix(".checkpoint-export-")
         .tempdir_in(parent)?;
     let staging = temporary.path().join("staging");
-    let manifest = materialize_generation(directory, generation, &staging, None)?;
+    let manifest = materialize_generation(directory, generation, &staging, None, &|| Ok(()))?;
     let collector =
         smolvm_pack::assets::AssetCollector::new(staging).map_err(|e| invalid(e.to_string()))?;
     let artifact = temporary.path().join("export.smolcheckpoint");
@@ -5345,7 +5359,7 @@ mod tests {
         assert!(expanded.to_string().contains("quote it as --at '~N'"));
         for (generation, expected) in [(Some(G1), &a), (Some(G2), &b)] {
             let out = root.path().join(format!("restore-{}", generation.unwrap()));
-            materialize_generation(&third, generation, &out, None).unwrap();
+            materialize_generation(&third, generation, &out, None, &|| Ok(())).unwrap();
             assert_eq!(
                 fs::read(out.join("checkpoint/memory.bin")).unwrap(),
                 *expected

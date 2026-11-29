@@ -1,10 +1,11 @@
 //! Enroll an already transferred immutable disk closure in a running Worker.
 
 use crate::backup_closure::{self, Manifest};
-use crate::blocks::{self, BlockSpec};
+use crate::blocks::{self, BlockObject, BlockSpec};
+use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
 use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,11 +14,12 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::PathBuf;
 
 pub(crate) const KIND: &str = "disk_closure_import";
+const PENDING_PIN: &str = "disk_closure_pending";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Import {
     import_id: String,
@@ -150,6 +152,7 @@ fn verify_bytes(
     mut output: Option<&File>,
     bytes: u64,
     digest: &str,
+    cancel: &Cancel,
 ) -> Result<()> {
     if source.metadata().map_err(invalid)?.len() != bytes {
         return Err(invalid("disk member length changed"));
@@ -158,6 +161,7 @@ fn verify_bytes(
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     while remaining > 0 {
+        cancel.check().map_err(invalid)?;
         let size = remaining.min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..size];
         source.read_exact(chunk).map_err(invalid)?;
@@ -173,6 +177,7 @@ fn verify_bytes(
         }
         remaining -= size as u64;
     }
+    cancel.check().map_err(invalid)?;
     if source.read(&mut [0]).map_err(invalid)? != 0
         || format!("sha256:{:x}", hasher.finalize()) != digest
     {
@@ -188,149 +193,167 @@ fn verify_bytes(
     Ok(())
 }
 
-pub(crate) fn import(
-    catalog: &mut Catalog,
-    objects: &File,
-    request: &Request,
-    descriptors: Vec<OwnedFd>,
-) -> Result<Value> {
-    import_closure(catalog, objects, request, descriptors, None)
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MigrationCapture {
+    pub points: PathBuf,
+    pub capture_id: String,
+    pub operation_id: String,
+    pub manifest_digest: String,
+    pub source: crate::ipc::Expected,
 }
 
-pub(crate) struct MigrationCapture<'a> {
-    pub points: &'a Path,
-    pub capture_id: &'a str,
-    pub operation_id: &'a str,
-    pub manifest_digest: &'a str,
-    pub source: &'a crate::ipc::Expected,
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Migration {
+    pub import_json: String,
+    pub capture: Option<MigrationCapture>,
 }
 
-pub(crate) fn import_migration(
-    catalog: &mut Catalog,
-    objects: &File,
-    request: &Request,
-    descriptors: Vec<OwnedFd>,
-    capture: MigrationCapture<'_>,
-) -> Result<Value> {
-    import_closure(catalog, objects, request, descriptors, Some(capture))
+#[derive(Default)]
+pub(crate) struct Actor {
+    copying: Option<Copying>,
+    cleaning: Option<Cleaning>,
+    copy_failure: Option<(String, Fault)>,
+    release_failure: Option<(String, Fault)>,
 }
 
-fn import_closure(
-    catalog: &mut Catalog,
-    objects: &File,
-    request: &Request,
-    descriptors: Vec<OwnedFd>,
-    migration: Option<MigrationCapture<'_>>,
-) -> Result<Value> {
-    let (bundle, executable) = bundle(catalog, request)?;
-    let input: Import = request.payload()?;
-    let generation_set: BTreeSet<_> = input.generation_ids.iter().collect();
-    if !valid_id(&input.import_id)
-        || !valid_digest(&input.closure_digest)
-        || !valid_digest(&input.worker_manifest_digest)
-        || generation_set.is_empty()
-        || generation_set.len() != input.generation_ids.len()
-        || generation_set.len() > backup_closure::MAX_CLOSURE
-        || request.fd_table.len() != 1
-        || descriptors.len() != 1
-        || request.fd_table[0].resource_id != input.import_id
-        || request.fd_table[0].role != "closure_directory"
-    {
-        return Err(Fault::invalid(
-            "invalid disk closure import scope or descriptor",
-        ));
-    }
-    let executable = executable
-        .strip_prefix("sha256:")
-        .ok_or_else(|| invalid("invalid registered Worker hash"))?;
-    let handshake =
-        smolvm_runtime_protocol::handshake(input.bundle_manifest.clone(), executable).map_err(invalid)?;
-    if handshake.bundle_digest != bundle || handshake.state_reader_id != input.state_reader_id {
-        return Err(Fault::new(
-            "E_BUNDLE_UNAVAILABLE",
-            "import requires the original Bundle and reader",
-        ));
-    }
-    let op = crate::managed::key(&input.import_id, KIND, 0);
-    // Bind both digests to this attempt; the sender verifies the outer
-    // manifest, while this Worker independently verifies the native manifest.
-    let request_digest = attempt_digest(&input.closure_digest, &input.worker_manifest_digest);
-    let result = json!({"import_id":input.import_id,"closure_digest":input.closure_digest,
-        "generation_ids":input.generation_ids,"phase":"imported"});
-    let directory = File::from(descriptors.into_iter().next().unwrap());
-    let flags = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
-        || !directory.metadata().map_err(invalid)?.is_dir()
-    {
-        return Err(Fault::invalid(
-            "disk closure requires a readable directory descriptor",
-        ));
-    }
-    let (manifest, _) = backup_closure::load(
-        &directory,
-        &input.worker_manifest_digest,
-        bundle,
-        &input.state_reader_id,
-    )
-    .map_err(invalid)?;
-    let layers = ordered_blocks(&manifest, &input.generation_ids, migration.is_some())?;
-    if let Some(capture) = &migration {
-        let archived = &manifest.captures[0];
-        if archived.commit_id != capture.operation_id || archived.manifest_digest != capture.manifest_digest
-            || archived.point.capture_id != capture.capture_id
-            || Some(&archived.point.incarnation_id) != capture.source.incarnation_id.as_ref()
-            || archived.point.execution_epoch != capture.source.execution_epoch
-            || archived.point.disk_generations != input.generation_ids {
-            return Err(invalid("archive does not carry the ticket's final held StatePoint"));
+struct Copying {
+    input: Import,
+    bundle: String,
+    migration: Option<Migration>,
+    existing_count: usize,
+    job: Job<Prepared>,
+}
+
+struct Cleaning {
+    id: String,
+    operation: String,
+    job: Option<Job<()>>,
+}
+
+struct Prepared {
+    objects: Vec<BlockObject>,
+    capture: Option<Manifest>,
+}
+
+struct Plan {
+    archive: File,
+    objects: File,
+    manifest: Manifest,
+    existing: Vec<BlockObject>,
+    incoming: Vec<BlockSpec>,
+    operation: String,
+    migration: Option<MigrationCapture>,
+}
+
+impl Plan {
+    fn execute(self, cancel: &Cancel) -> Result<Prepared> {
+        for object in self.existing {
+            cancel.check().map_err(invalid)?;
+            let id = &object.spec.resource_id;
+            verify_bytes(
+                blocks::open_object(&self.objects, &object, false)?,
+                None,
+                self.manifest.members[&format!("blocks/{id}/data")],
+                &self.manifest.block_digests[id],
+                cancel,
+            )?;
         }
+        let mut prepared = Vec::new();
+        for spec in self.incoming {
+            cancel.check().map_err(invalid)?;
+            let name = format!("blocks/{}/data", spec.resource_id);
+            let bytes = self.manifest.members[&name];
+            let digest = &self.manifest.block_digests[&spec.resource_id];
+            let object = if let Some(published) = blocks::read_published(&self.objects, &spec)? {
+                verify_bytes(
+                    blocks::open_object(&self.objects, &published, false)?,
+                    None,
+                    bytes,
+                    digest,
+                    cancel,
+                )?;
+                // Re-sync the parent after replay of a pre-catalog publication.
+                self.objects.sync_all().map_err(invalid)?;
+                published
+            } else {
+                let file = backup_closure::open_member(&self.archive, &name).map_err(invalid)?;
+                blocks::materialize_with(&self.objects, &self.operation, spec, |_, data| {
+                    verify_bytes(file, Some(data), bytes, digest, cancel)
+                })?
+            };
+            prepared.push(object);
+        }
+        let capture = if let Some(migration) = self.migration {
+            publish_capture(&self.archive, &self.manifest, &migration.points, cancel)?;
+            Some(self.manifest)
+        } else {
+            None
+        };
+        cancel.check().map_err(invalid)?;
+        Ok(Prepared {
+            objects: prepared,
+            capture,
+        })
     }
-    match catalog.operation(&op) {
-        Ok(previous)
-            if previous.kind != KIND
-                || previous.bundle_digest != bundle
-                || previous.request_digest != request_digest
-                || previous.phase == "ABORTED" =>
+}
+
+fn identity(input: &Import) -> String {
+    attempt_digest(&input.closure_digest, &input.worker_manifest_digest)
+}
+
+fn imported(input: &Import) -> Value {
+    json!({"import_id":input.import_id,"closure_digest":input.closure_digest,
+        "generation_ids":input.generation_ids,"phase":"imported"})
+}
+
+fn verify_migration(catalog: &Catalog, id: &str, migration: Option<&Migration>) -> Result<()> {
+    let local: Option<(String, Option<String>, Option<String>)> = catalog
+        .db
+        .query_row(
+            "SELECT state,import_json,decision_json FROM machine_migrations
+         WHERE migration_id=? AND side='target'",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    match (migration, local) {
+        (None, None) => Ok(()),
+        (Some(migration), Some((phase, Some(intent), None)))
+            if phase == "importing" && migration.import_json == intent =>
         {
-            return Err(conflict(
-                "disk closure import was released or its scope changed",
-            ));
+            Ok(())
         }
-        Ok(previous) if previous.phase == "COMPLETED" => {
-            let count: i64 = catalog.db.query_row(
-                "SELECT COUNT(*) FROM root_refs WHERE owner_kind=? AND owner_id=? AND state='active'",
-                params![KIND, input.import_id], |row| row.get(0))?;
-            let expected_count = input.generation_ids.len() + usize::from(migration.is_some());
-            if count != expected_count as i64 {
-                return Err(conflict("disk closure import was released"));
-            }
-            return Ok(result);
-        }
-        Ok(_) => {}
-        Err(error) if error.code == "E_NOT_FOUND" => {}
-        Err(error) => return Err(error),
+        _ => Err(conflict(
+            "disk closure import lost its exact target migration scope",
+        )),
     }
-    catalog.ready()?;
+}
 
-    let mut existing = BTreeSet::new();
-    for spec in &layers {
+fn plan(
+    catalog: &mut Catalog,
+    objects: &File,
+    input: &Import,
+    bundle: &str,
+    operation: String,
+    archive: File,
+    manifest: Manifest,
+    layers: &[BlockSpec],
+    migration: Option<MigrationCapture>,
+) -> Result<Plan> {
+    let mut existing = Vec::new();
+    let mut incoming = Vec::new();
+    for spec in layers {
         let id = &spec.resource_id;
         if let Some((owner, prior, identity)) = catalog.block_intent(id)? {
-            if prior != **spec || (identity.is_none() && owner != op) {
+            if prior != *spec || (identity.is_none() && owner != operation) {
                 return Err(conflict(
                     "disk generation is already registered with different content",
                 ));
             }
-            if identity.is_some() {
-                let closure = catalog.block_closure(id)?;
-                let file = blocks::open_object(objects, &closure[0], false)?;
-                verify_bytes(
-                    file,
-                    None,
-                    manifest.members[&format!("blocks/{id}/data")],
-                    &manifest.block_digests[id],
-                )?;
-                existing.insert(id.as_str());
+            if let Some(identity) = identity {
+                existing.push(catalog.block_object(prior, identity)?);
+            } else {
+                incoming.push(spec.clone());
             }
         } else {
             match catalog.resource(id) {
@@ -339,89 +362,314 @@ fn import_closure(
                         "disk generation conflicts with an existing resource",
                     ));
                 }
-                Err(error) if error.code == "E_NOT_FOUND" => {}
+                Err(error) if error.code == "E_NOT_FOUND" => (),
                 Err(error) => return Err(error),
             }
+            incoming.push(spec.clone());
         }
     }
+    let objects = objects.try_clone().map_err(invalid)?;
     let tx = catalog
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT OR IGNORE INTO operations VALUES(?, ?, ?, 'deep', ?, ?, 0, NULL, 'NEW', 'NONE', 1)",
-        params![op, KIND, request_digest, input.import_id, bundle],
+        params![operation, KIND, identity(input), input.import_id, bundle],
     )?;
-    for spec in layers
-        .iter()
-        .filter(|spec| !existing.contains(spec.resource_id.as_str()))
-    {
+    bulk_work::hold_immutable(
+        &tx,
+        PENDING_PIN,
+        &input.import_id,
+        &operation,
+        existing.iter().map(|object| &object.spec.resource_id),
+    )?;
+    for spec in &incoming {
         tx.execute(
             "INSERT OR IGNORE INTO managed_blocks VALUES(?,?,?,NULL)",
             params![
                 spec.resource_id,
-                op,
+                operation,
                 serde_json::to_string(spec).map_err(invalid)?
             ],
         )?;
     }
     tx.commit()?;
+    Ok(Plan {
+        archive,
+        objects,
+        manifest,
+        existing,
+        incoming,
+        operation,
+        migration,
+    })
+}
 
-    let mut prepared = Vec::new();
-    for spec in layers
-        .into_iter()
-        .filter(|spec| !existing.contains(spec.resource_id.as_str()))
-    {
-        let name = format!("blocks/{}/data", spec.resource_id);
-        let bytes = manifest.members[&name];
-        let digest = &manifest.block_digests[&spec.resource_id];
-        let object = if let Some(published) = blocks::read_published(objects, spec)? {
-            verify_bytes(
-                blocks::open_object(objects, &published, false)?,
-                None,
-                bytes,
-                digest,
-            )?;
-            published
-        } else {
-            let file = backup_closure::open_member(&directory, &name).map_err(invalid)?;
-            blocks::materialize_with(objects, &op, spec.clone(), |_, data| {
-                verify_bytes(file, Some(data), bytes, digest)
-            })?
-        };
-        prepared.push(object);
-    }
-    if let Some(capture) = &migration {
-        publish_capture(&directory, &input, &manifest, capture.points, bundle)?;
-    }
+fn publish(catalog: &mut Catalog, copy: &Copying, op: &str, prepared: Prepared) -> Result<Value> {
+    let input = &copy.input;
+    catalog.ready()?;
+    verify_migration(catalog, &input.import_id, copy.migration.as_ref())?;
     let tx = catalog.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for object in &prepared {
-        blocks::publish_block_record(&tx, &op, object)?;
+    bulk_work::verify_pins(&tx, PENDING_PIN, &input.import_id, op, copy.existing_count)?;
+    let applied = tx.execute(
+        "UPDATE operations SET phase='COMPLETED',revision=revision+1
+         WHERE operation_id=? AND kind=? AND bundle_digest=? AND request_digest=?
+           AND phase='NEW' AND decision='NONE'",
+        params![op, KIND, copy.bundle, identity(input)],
+    )?;
+    if applied != 1 {
+        return Err(conflict("disk closure scope changed before publication"));
     }
-    for id in &input.generation_ids {
-        tx.execute(
-            "INSERT INTO root_refs VALUES(?,?,?,'active',1,?)",
-            params![KIND, input.import_id, id, op],
+    for object in &prepared.objects {
+        let admitted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_blocks WHERE resource_id=? AND operation_id=?
+                           AND spec_json=? AND backing_identity IS NULL)",
+            params![
+                object.spec.resource_id,
+                op,
+                serde_json::to_string(&object.spec).map_err(invalid)?
+            ],
+            |row| row.get(0),
         )?;
+        if !admitted {
+            return Err(conflict(
+                "disk generation intent changed before publication",
+            ));
+        }
+        blocks::publish_block_record(&tx, op, object)?;
     }
-    if migration.is_some() {
-        let item = &manifest.captures[0];
-        crate::backup_import::capture(&tx, &manifest, item)?;
+    bulk_work::hold_immutable(&tx, KIND, &input.import_id, op, &input.generation_ids)?;
+    if let Some(manifest) = &prepared.capture {
+        let capture = &manifest.captures[0];
+        crate::backup_import::capture(&tx, manifest, capture)?;
         // The captured frame is a migration staging root, owned by this attempt.
         tx.execute("DELETE FROM root_refs WHERE owner_kind='backup_import' AND owner_id=? AND resource_id=?",
-            params![manifest.backup_id,item.point.representation_id])?;
-        tx.execute("INSERT INTO root_refs VALUES(?,?,?,'active',1,?)",
-            params![KIND,input.import_id,item.point.representation_id,op])?;
+            params![manifest.backup_id,capture.point.representation_id])?;
+        bulk_work::hold_immutable(
+            &tx,
+            KIND,
+            &input.import_id,
+            op,
+            [&capture.point.representation_id],
+        )?;
     }
-    tx.execute(
-        "UPDATE operations SET phase='COMPLETED',revision=revision+1 WHERE operation_id=?",
-        [&op],
-    )?;
+    if let Some(migration) = &copy.migration {
+        let applied = tx.execute(
+            "UPDATE machine_migrations SET state='imported'
+             WHERE migration_id=? AND side='target' AND state='importing' AND import_json=?
+               AND decision_json IS NULL",
+            params![input.import_id, migration.import_json],
+        )?;
+        if applied != 1 {
+            return Err(conflict(
+                "target migration changed before import publication",
+            ));
+        }
+    }
+    bulk_work::drop_pins(&tx, PENDING_PIN, &input.import_id)?;
     tx.commit()?;
-    Ok(result)
+    Ok(imported(input))
+}
+
+impl Actor {
+    pub(crate) fn active(&self) -> bool {
+        self.copying.is_some() || self.cleaning.is_some()
+    }
+
+    pub(crate) fn reap(&mut self, catalog: &mut Catalog, objects: &File) {
+        if let Some(result) = self.copying.as_ref().and_then(|copy| copy.job.poll()) {
+            let copy = self.copying.take().unwrap();
+            let id = &copy.input.import_id;
+            let op = crate::managed::key(id, KIND, 0);
+            if let Err(fault) = result.and_then(|prepared| publish(catalog, &copy, &op, prepared)) {
+                let cleanup = (|| {
+                    let tx = catalog
+                        .db
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    bulk_work::drop_pins(&tx, PENDING_PIN, id)?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                self.copy_failure = Some((op, cleanup.err().unwrap_or(fault)));
+            }
+        }
+        if self.copying.is_none() {
+            if let Some(cleaning) = &mut self.cleaning {
+                if let Some(result) = cleaning.reap(catalog, objects) {
+                    let cleaning = self.cleaning.take().unwrap();
+                    if let Err(fault) = result {
+                        self.release_failure = Some((cleaning.operation, fault));
+                    } else if self
+                        .copy_failure
+                        .as_ref()
+                        .is_some_and(|(op, _)| *op == cleaning.operation)
+                    {
+                        self.copy_failure.take();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn copying(&self, id: &str) -> bool {
+        self.copying
+            .as_ref()
+            .is_some_and(|copy| copy.input.import_id == id)
+    }
+
+    pub(crate) fn import(
+        &mut self,
+        catalog: &mut Catalog,
+        objects: &File,
+        request: &Request,
+        descriptors: Vec<OwnedFd>,
+        migration: Option<Migration>,
+    ) -> Result<Value> {
+        let (bundle, executable) = bundle(catalog, request)?;
+        let input: Import = request.payload()?;
+        let generation_set: BTreeSet<_> = input.generation_ids.iter().collect();
+        if !valid_id(&input.import_id)
+            || !valid_digest(&input.closure_digest)
+            || !valid_digest(&input.worker_manifest_digest)
+            || generation_set.is_empty()
+            || generation_set.len() != input.generation_ids.len()
+            || generation_set.len() > backup_closure::MAX_CLOSURE
+            || request.fd_table.len() != 1
+            || descriptors.len() != 1
+            || request.fd_table[0].resource_id != input.import_id
+            || request.fd_table[0].role != "closure_directory"
+        {
+            return Err(Fault::invalid(
+                "invalid disk closure import scope or descriptor",
+            ));
+        }
+        let archive = File::from(descriptors.into_iter().next().unwrap());
+        let flags = unsafe { libc::fcntl(archive.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
+            || !archive.metadata().map_err(invalid)?.is_dir()
+        {
+            return Err(Fault::invalid(
+                "disk closure requires a readable directory descriptor",
+            ));
+        }
+        verify_migration(catalog, &input.import_id, migration.as_ref())?;
+        let op = crate::managed::key(&input.import_id, KIND, 0);
+        let completed = match catalog.operation(&op) {
+            Ok(previous)
+                if previous.kind != KIND
+                    || previous.bundle_digest != bundle
+                    || previous.request_digest != identity(&input)
+                    || previous.decision != "NONE" =>
+            {
+                return Err(conflict(
+                    "disk closure import was released or its scope changed",
+                ));
+            }
+            Ok(previous) => previous.phase == "COMPLETED",
+            Err(error) if error.code == "E_NOT_FOUND" => false,
+            Err(error) => return Err(error),
+        };
+        if !completed {
+            if let Some(copy) = &self.copying {
+                if copy.input.import_id != input.import_id {
+                    return Err(bulk_work::busy());
+                }
+                if copy.bundle != bundle || copy.input != input || copy.migration != migration {
+                    return Err(conflict("in-flight import scope changed"));
+                }
+                return Err(bulk_work::deferred());
+            }
+            if self
+                .copy_failure
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed == op)
+            {
+                return Err(self.copy_failure.take().unwrap().1);
+            }
+            if self.cleaning.is_some() {
+                return Err(bulk_work::busy());
+            }
+        }
+        let executable = executable
+            .strip_prefix("sha256:")
+            .ok_or_else(|| invalid("invalid registered Worker hash"))?;
+        let handshake =
+            smolvm_runtime_protocol::handshake(input.bundle_manifest.clone(), executable)
+                .map_err(invalid)?;
+        if handshake.bundle_digest != bundle || handshake.state_reader_id != input.state_reader_id {
+            return Err(Fault::new(
+                "E_BUNDLE_UNAVAILABLE",
+                "import requires the original Bundle and reader",
+            ));
+        }
+        let (manifest, _) = backup_closure::load(
+            &archive,
+            &input.worker_manifest_digest,
+            bundle,
+            &input.state_reader_id,
+        )
+        .map_err(invalid)?;
+        let capture = migration
+            .as_ref()
+            .and_then(|migration| migration.capture.as_ref());
+        let layers = ordered_blocks(&manifest, &input.generation_ids, capture.is_some())?
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(capture) = capture {
+            let archived = &manifest.captures[0];
+            if archived.commit_id != capture.operation_id
+                || archived.manifest_digest != capture.manifest_digest
+                || archived.point.capture_id != capture.capture_id
+                || Some(&archived.point.incarnation_id) != capture.source.incarnation_id.as_ref()
+                || archived.point.execution_epoch != capture.source.execution_epoch
+                || archived.point.disk_generations != input.generation_ids
+            {
+                return Err(invalid(
+                    "archive does not carry the ticket's final held StatePoint",
+                ));
+            }
+        }
+        if completed {
+            let tx = catalog
+                .db
+                .transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let expect = input.generation_ids.len() + usize::from(capture.is_some());
+            if bulk_work::verify_pins(&tx, KIND, &input.import_id, &op, expect).is_err() {
+                return Err(conflict("disk closure import was released"));
+            }
+            return Ok(imported(&input));
+        }
+        catalog.ready()?;
+        let plan = plan(
+            catalog,
+            objects,
+            &input,
+            bundle,
+            op,
+            archive,
+            manifest,
+            &layers,
+            capture.cloned(),
+        )?;
+        let existing_count = plan.existing.len();
+        self.copying = Some(Copying {
+            input,
+            bundle: bundle.to_owned(),
+            migration,
+            existing_count,
+            job: Job::start("import-closure", move |cancel| plan.execute(cancel))?,
+        });
+        Err(bulk_work::deferred())
+    }
 }
 
 fn publish_capture(
-    directory: &File, input: &Import, manifest: &Manifest, points: &Path, bundle: &str,
+    directory: &File,
+    manifest: &Manifest,
+    points: &std::path::Path,
+    cancel: &Cancel,
 ) -> Result<()> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
@@ -430,6 +678,7 @@ fn publish_capture(
     let destination = points.join(representation);
     if !destination.exists() {
         for (member, bytes) in manifest.members.iter().filter(|(name, _)| !name.starts_with("blocks/")) {
+            cancel.check().map_err(invalid)?;
             let path = member.strip_prefix(&prefix).ok_or_else(|| invalid("unexpected migration StatePoint member"))?;
             // The backup member reader validates every relative component and
             // refuses symlinks. Check it before creating the destination path.
@@ -442,7 +691,7 @@ fn publish_capture(
             }
             // The StatePoint reader verifies the manifest, exact chunk digests,
             // checkpoint, RAM, and immutable disk hashes before catalog publication.
-            let mut source = source.take(bytes.saturating_add(1));
+            let mut source = cancel.reader(source.take(bytes.saturating_add(1)));
             if io::copy(&mut source, &mut &output).map_err(invalid)? != *bytes {
                 return Err(invalid("StatePoint member changed during transfer"));
             }
@@ -450,13 +699,18 @@ fn publish_capture(
         }
     }
     let existing = destination.exists();
-    let root = if existing {points} else {stage.path()};
-    let stored = crate::statepoint_store::read(root, &item.point, bundle, &item.commit_id).map_err(invalid)?;
+    let root = if existing { points } else { stage.path() };
+    let stored =
+        crate::statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
+            .map_err(invalid)?;
     if stored.digest().map_err(invalid)? != item.manifest_digest {
         return Err(invalid("imported capture does not match the final StatePoint digest"));
     }
-    let disks = backup_closure::disk_set(directory, &manifest.blocks, &input.generation_ids).map_err(invalid)?;
-    crate::statepoint_store::materialize_in(root, &stored, disks, stage.path()).map_err(invalid)?;
+    let disks = backup_closure::disk_set(directory, &manifest.blocks, &manifest.generations)
+        .map_err(invalid)?;
+    crate::statepoint_store::materialize_in_cancelled(root, &stored, disks, stage.path(), cancel)
+        .map_err(invalid)?;
+    cancel.check().map_err(invalid)?;
     if !existing {
         let from = stage.path().join(representation);
         backup_closure::sync_directories(&from).map_err(invalid)?;
@@ -466,52 +720,144 @@ fn publish_capture(
     Ok(())
 }
 
-pub(crate) fn release(catalog: &mut Catalog, objects: &File, request: &Request) -> Result<Value> {
-    let (bundle, _) = bundle(catalog, request)?;
-    let input: Release = request.payload()?;
-    if !valid_id(&input.import_id)
-        || !valid_digest(&input.closure_digest)
-        || !valid_digest(&input.worker_manifest_digest)
-    {
-        return Err(Fault::invalid("invalid disk closure release scope"));
+impl Actor {
+    pub(crate) fn release(
+        &mut self,
+        catalog: &mut Catalog,
+        request: &Request,
+        migration_id: Option<&str>,
+    ) -> Result<Value> {
+        let (bundle, _) = bundle(catalog, request)?;
+        let input: Release = request.payload()?;
+        if !valid_id(&input.import_id)
+            || !valid_digest(&input.closure_digest)
+            || !valid_digest(&input.worker_manifest_digest)
+        {
+            return Err(Fault::invalid("invalid disk closure release scope"));
+        }
+        let op = crate::managed::key(&input.import_id, KIND, 0);
+        let record = catalog.operation(&op)?;
+        let migration: bool = catalog.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE migration_id=? AND side='target')",
+            [&input.import_id], |row| row.get(0),
+        )?;
+        if record.kind != KIND
+            || record.bundle_digest != bundle
+            || record.request_digest
+                != attempt_digest(&input.closure_digest, &input.worker_manifest_digest)
+            || (migration && migration_id != Some(input.import_id.as_str()))
+        {
+            return Err(conflict("disk closure differs from the original import"));
+        }
+        if record.phase == "NEW" {
+            if self
+                .release_failure
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed == op)
+            {
+                return Err(self.release_failure.take().unwrap().1);
+            }
+            if let Some(cleaning) = &self.cleaning {
+                return Err(if cleaning.operation == op {
+                    bulk_work::deferred()
+                } else {
+                    bulk_work::busy()
+                });
+            }
+            if self
+                .copying
+                .as_ref()
+                .is_some_and(|copy| copy.input.import_id != input.import_id)
+            {
+                return Err(bulk_work::busy());
+            }
+            catalog.db.execute(
+                "UPDATE operations SET decision='ABORT',revision=revision+1
+                 WHERE operation_id=? AND phase='NEW' AND decision='NONE'",
+                [&op],
+            )?;
+            if let Some(copy) = &self.copying {
+                copy.job.cancel();
+            }
+            self.cleaning = Some(Cleaning {
+                id: input.import_id,
+                operation: op,
+                job: None,
+            });
+            return Err(bulk_work::deferred());
+        }
+        let tx = catalog
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        bulk_work::drop_pins(&tx, PENDING_PIN, &input.import_id)?;
+        bulk_work::drop_pins(&tx, KIND, &input.import_id)?;
+        tx.commit()?;
+        Ok(
+            json!({"import_id":input.import_id,"closure_digest":input.closure_digest,"phase":"released"}),
+        )
     }
-    let op = crate::managed::key(&input.import_id, KIND, 0);
-    let record = catalog.operation(&op)?;
-    if record.kind != KIND
-        || record.bundle_digest != bundle
-        || record.request_digest
-            != attempt_digest(&input.closure_digest, &input.worker_manifest_digest)
-    {
-        return Err(conflict("disk closure differs from the original import"));
-    }
-    if record.phase == "NEW" {
-        let staged = {
-            let mut query = catalog.db.prepare(
-                "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL")?;
-            let rows = query.query_map([&op], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for raw in staged {
-            let spec = serde_json::from_str(&raw).map_err(invalid)?;
-            blocks::discard_staged(objects, &op, &spec)?;
+}
+
+impl Cleaning {
+    fn reap(&mut self, catalog: &mut Catalog, objects: &File) -> Option<Result<()>> {
+        if let Some(job) = &self.job {
+            return job
+                .poll()
+                .map(|result| result.and_then(|()| self.finish(catalog)));
+        }
+        match self.start(catalog, objects) {
+            Ok(Some(job)) => {
+                self.job = Some(job);
+                None
+            }
+            Ok(None) => Some(self.finish(catalog)),
+            Err(error) => Some(Err(error)),
         }
     }
-    let tx = catalog
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if record.phase == "NEW" {
+
+    fn start(&self, catalog: &Catalog, objects: &File) -> Result<Option<Job<()>>> {
+        let mut query = catalog.db.prepare(
+            "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL")?;
+        let rows = query.query_map([&self.operation], |row| row.get::<_, String>(0))?;
+        let staged = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if staged.is_empty() {
+            return Ok(None);
+        }
+        let objects = objects.try_clone().map_err(invalid)?;
+        let operation = self.operation.clone();
+        Job::start("discard-closure", move |cancel| {
+            for raw in staged {
+                cancel.check().map_err(invalid)?;
+                let spec = serde_json::from_str(&raw).map_err(invalid)?;
+                blocks::discard_staged(&objects, &operation, &spec)?;
+            }
+            Ok(())
+        })
+        .map(Some)
+    }
+
+    fn finish(&self, catalog: &mut Catalog) -> Result<()> {
+        let tx = catalog
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cancelled = tx.execute(
+            "UPDATE operations SET phase='ABORTED',revision=revision+1
+             WHERE operation_id=? AND kind=? AND phase='NEW' AND decision='ABORT'",
+            params![self.operation, KIND],
+        )?;
+        if cancelled != 1 {
+            return Err(conflict(
+                "disk closure cancellation no longer owns its original intent",
+            ));
+        }
         tx.execute(
             "DELETE FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
-            [&op],
+            [&self.operation],
         )?;
-        tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1 WHERE operation_id=?", [&op])?;
+        bulk_work::drop_pins(&tx, PENDING_PIN, &self.id)?;
+        tx.commit()?;
+        Ok(())
     }
-    tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind=? AND owner_id=? AND state='active'",
-        params![KIND, input.import_id])?;
-    tx.commit()?;
-    Ok(
-        json!({"import_id":input.import_id,"closure_digest":input.closure_digest,"phase":"released"}),
-    )
 }
 
 #[cfg(test)]
@@ -602,7 +948,17 @@ mod tests {
         });
         let open_stage = || vec![File::open(&stage).unwrap().into()];
 
-        let error = import(&mut catalog, &objects, &envelope, open_stage()).unwrap_err();
+        let mut actor = Actor::default();
+        let run = |actor: &mut Actor, catalog: &mut Catalog| loop {
+            actor.reap(catalog, &objects);
+            match actor.import(catalog, &objects, &envelope, open_stage(), None) {
+                Err(error) if error.code == bulk_work::DEFERRED => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                result => break result,
+            }
+        };
+        let error = run(&mut actor, &mut catalog).unwrap_err();
         assert_eq!(error.code, "E_BACKUP_CLOSURE_INVALID");
         assert!(catalog.resource("root").is_err());
         assert!(catalog.resource("attached").is_err());
@@ -611,12 +967,9 @@ mod tests {
         let mut catalog = Catalog::open(&catalog_path, "host", "after-restart").unwrap();
         catalog.complete_recovery("after-restart").unwrap();
         fs::write(stage.join("blocks/attached/data"), &second).unwrap();
-        let receipt = import(&mut catalog, &objects, &envelope, open_stage()).unwrap();
+        let receipt = run(&mut actor, &mut catalog).unwrap();
         assert_eq!(receipt["generation_ids"], json!(["root", "attached"]));
-        assert_eq!(
-            receipt,
-            import(&mut catalog, &objects, &envelope, open_stage()).unwrap()
-        );
+        assert_eq!(receipt, run(&mut actor, &mut catalog).unwrap());
         let mutable: bool = catalog
             .db
             .query_row(
@@ -642,10 +995,10 @@ mod tests {
             }),
         );
         assert_eq!(
-            release(&mut catalog, &objects, &release_request).unwrap()["phase"],
+            actor.release(&mut catalog, &release_request, None).unwrap()["phase"],
             "released"
         );
-        let error = import(&mut catalog, &objects, &envelope, open_stage()).unwrap_err();
+        let error = run(&mut actor, &mut catalog).unwrap_err();
         assert_eq!(error.code, "E_IDEMPOTENCY_CONFLICT");
     }
 }

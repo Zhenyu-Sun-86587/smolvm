@@ -199,6 +199,8 @@ pub(crate) struct Worker {
     lifecycle:crate::lifecycle_controller::Controller,
     resize: crate::resource_resize::Controller,
     bucket: crate::bucket_online::Actor,
+    backup_closures: crate::backup_closure::Actor,
+    pub(crate) closure_imports: crate::disk_closure_import::Actor,
 }
 
 struct Reply {
@@ -644,7 +646,13 @@ impl Worker {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
                     return Err(Fault::new("E_PERMISSION_DENIED", "disk closure import requires the Worker administrator"));
                 }
-                crate::disk_closure_import::import(&mut self.catalog, &self.objects, request, descriptors)
+                self.closure_imports.import(
+                    &mut self.catalog,
+                    &self.objects,
+                    request,
+                    descriptors,
+                    None,
+                )
             }
             "RegisterBucketBase" => {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
@@ -689,8 +697,13 @@ impl Worker {
                     return Err(Fault::new("E_PERMISSION_DENIED", "native backups require the Worker administrator"));
                 }
                 let prepare = request.method == "PrepareBackupClosure";
-                let (result,file) = if prepare {
-                    crate::backup_closure::prepare(&mut self.catalog, self.statepoints.directory(), &self.objects, request)?
+                let (result, file) = if prepare {
+                    self.backup_closures.prepare(
+                        &mut self.catalog,
+                        self.statepoints.directory(),
+                        &self.objects,
+                        request,
+                    )?
                 } else {
                     crate::backup_closure::read(&self.catalog, self.statepoints.directory(), &self.objects, request)?
                 };
@@ -1171,12 +1184,21 @@ impl Worker {
                 self.network.activity(&self.catalog,&source)
             }
             "QueryWorkerBudget" => crate::admission::status(&self.catalog.db),
-            "ReleaseBackupClosure" => crate::backup_closure::release(&mut self.catalog, request),
+            "ReleaseBackupClosure" => {
+                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
+                    return Err(Fault::new(
+                        "E_PERMISSION_DENIED",
+                        "native backup release requires the Worker administrator",
+                    ));
+                }
+                self.backup_closures.release(&mut self.catalog, request)
+            }
             "ReleaseImmutableClosure" => {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
                     return Err(Fault::new("E_PERMISSION_DENIED", "disk closure release requires the Worker administrator"));
                 }
-                crate::disk_closure_import::release(&mut self.catalog, &self.objects, request)
+                self.closure_imports
+                    .release(&mut self.catalog, request, None)
             }
             "ReleaseStatePoint" => self.statepoints.release_root(&mut self.catalog, request),
             "QueryProductVolume" => crate::product_volumes::query(&self.catalog, request),
@@ -2904,6 +2926,8 @@ fn serve(
         lifecycle: Default::default(),
         resize: Default::default(),
         bucket: crate::bucket_online::Actor::new(),
+        backup_closures: Default::default(),
+        closure_imports: Default::default(),
     };
     worker.network.overlay().configure_catalog(&worker.catalog)?;
     worker
@@ -2933,7 +2957,29 @@ fn serve(
     }
     socket.listen(32)?;
     let mut next_stop_check = Instant::now() + Duration::from_secs(1);
+    let mut next_bulk_check = Instant::now();
+    let mut deferred = Vec::<DeferredReply>::new();
     loop {
+        if (worker.backup_closures.active()
+            || worker.closure_imports.active()
+            || !deferred.is_empty())
+            && Instant::now() >= next_bulk_check
+        {
+            // Complete admitted work independently of the client socket.
+            // A failed, disconnected or stale reply cannot hold either lane.
+            worker.backup_closures.reap(&mut worker.catalog);
+            worker
+                .closure_imports
+                .reap(&mut worker.catalog, &worker.objects);
+            deferred.retain(|reply| match reply.progress(&mut worker) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    eprintln!("resourced bulk reply: {error}");
+                    false
+                }
+            });
+            next_bulk_check = Instant::now() + Duration::from_millis(50);
+        }
         if Instant::now() >= next_stop_check {
             if let Err(error) = worker.reconcile_capture_source_exits() {
                 eprintln!("resourced capture source recovery: {error}");
@@ -2991,7 +3037,15 @@ fn serve(
             events: libc::POLLIN,
             revents: 0,
         };
-        let wait = next_stop_check
+        let deadline = if worker.backup_closures.active()
+            || worker.closure_imports.active()
+            || !deferred.is_empty()
+        {
+            next_stop_check.min(next_bulk_check)
+        } else {
+            next_stop_check
+        };
+        let wait = deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
             .max(1) as i32;
@@ -3010,44 +3064,129 @@ fn serve(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
-        if let Err(error) = serve_packet(&mut worker, &client) {
+        if let Err(error) = serve_packet(&mut worker, client, &mut deferred) {
             eprintln!("resourced connection: {error}");
         }
     }
 }
 
-fn serve_packet(worker: &mut Worker, socket: &Socket) -> io::Result<()> {
-    let peer = ipc::peer(socket)?;
-    ipc::set_timeout(socket)?;
-    let response = match ipc::receive_packet(socket).and_then(|packet| {
+const MAX_DEFERRED_BULK: usize = 8;
+const RESERVED_BULK_RELEASES: usize = 2;
+
+struct DeferredReply {
+    socket: Socket,
+    request: Request,
+    peer: libc::ucred,
+    descriptors: Vec<OwnedFd>,
+}
+
+impl DeferredReply {
+    fn progress(&self, worker: &mut Worker) -> io::Result<bool> {
+        // Retain the original reply so the wire contract remains synchronous
+        // for callers. Actor publication advances independently of this reply.
+        let descriptors = self
+            .descriptors
+            .iter()
+            .map(OwnedFd::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
+        let result = worker.packet(&self.request, self.peer, descriptors);
+        if result
+            .as_ref()
+            .is_err_and(|fault| fault.code == crate::bulk_work::DEFERRED)
+        {
+            return Ok(true);
+        }
+        send_worker_reply(worker, &self.socket, &self.request.request_id, result)?;
+        Ok(false)
+    }
+}
+
+fn serve_packet(
+    worker: &mut Worker,
+    socket: Socket,
+    deferred: &mut Vec<DeferredReply>,
+) -> io::Result<()> {
+    let peer = ipc::peer(&socket)?;
+    ipc::set_timeout(&socket)?;
+    let (request, descriptors) = match ipc::receive_packet(&socket).and_then(|packet| {
         serde_json::from_slice::<Request>(&packet.body)
             .map(|request| (request, packet.descriptors))
             .map_err(|e| Fault::invalid(e.to_string()))
     }) {
-        Ok((request, descriptors)) => match worker.packet(&request, peer, descriptors) {
-            Ok(reply) => {
-                let mut message = json!({"protocol":PROTOCOL,"request_id":request.request_id,"result":reply.result});
-                if !reply.table.is_empty() {
-                    message["fd_table"] = json!(reply.table);
-                }
-                let serialized = message.to_string();
-                if serialized.len() <= ipc::MAX_PACKET {
-                    ipc::send_packet(socket, serialized.as_bytes(), &reply.descriptors)?;
-                    if let Some((id, count)) = reply.delivered {
-                        worker
-                            .catalog
-                            .delivered(&id, count)
-                            .map_err(io::Error::other)?;
-                    }
-                    return Ok(());
-                }
-                Fault::new("E_RESOURCE_LIMIT", "response exceeds transport limit")
-                    .response(Some(&request.request_id))
-            }
-            Err(error) => error.response(Some(&request.request_id)),
-        },
-        Err(error) => error.response(None),
+        Ok(parsed) => parsed,
+        Err(error) => return send_fault(&socket, error.response(None)),
     };
+    let step = request.payload["request"]["step"].as_str();
+    let release = matches!(
+        request.method.as_str(),
+        "ReleaseBackupClosure" | "ReleaseImmutableClosure"
+    ) || request.method == "MachineMigrationStep"
+        && matches!(step, Some("abort_target" | "finalize_target"));
+    let bulk = release
+        || matches!(
+            request.method.as_str(),
+            "PrepareBackupClosure" | "ImportImmutableClosure"
+        )
+        || request.method == "MachineMigrationStep" && step == Some("prepare_target");
+    if bulk && descriptors.len() <= 1 {
+        let capacity = MAX_DEFERRED_BULK + if release { RESERVED_BULK_RELEASES } else { 0 };
+        if deferred.len() >= capacity {
+            return send_fault(
+                &socket,
+                crate::bulk_work::busy().response(Some(&request.request_id)),
+            );
+        }
+        // A client that stops reading cannot stall the control loop when its
+        // bulk result, including any descriptor, is ready to send.
+        socket.set_nonblocking(true)?;
+        let reply = DeferredReply {
+            socket,
+            request,
+            peer,
+            descriptors,
+        };
+        if reply.progress(worker)? {
+            deferred.push(reply);
+        }
+        return Ok(());
+    }
+    let result = worker.packet(&request, peer, descriptors);
+    send_worker_reply(worker, &socket, &request.request_id, result)
+}
+
+fn send_worker_reply(
+    worker: &mut Worker,
+    socket: &Socket,
+    request_id: &str,
+    result: Result<Reply>,
+) -> io::Result<()> {
+    let response = match result {
+        Ok(reply) => {
+            let mut message =
+                json!({"protocol":PROTOCOL,"request_id":request_id,"result":reply.result});
+            if !reply.table.is_empty() {
+                message["fd_table"] = json!(reply.table);
+            }
+            let serialized = message.to_string();
+            if serialized.len() <= ipc::MAX_PACKET {
+                ipc::send_packet(socket, serialized.as_bytes(), &reply.descriptors)?;
+                if let Some((id, count)) = reply.delivered {
+                    worker
+                        .catalog
+                        .delivered(&id, count)
+                        .map_err(io::Error::other)?;
+                }
+                return Ok(());
+            }
+            Fault::new("E_RESOURCE_LIMIT", "response exceeds transport limit")
+                .response(Some(request_id))
+        }
+        Err(error) => error.response(Some(request_id)),
+    };
+    send_fault(socket, response)
+}
+
+fn send_fault(socket: &Socket, response: Value) -> io::Result<()> {
     let serialized = response.to_string();
     if serialized.len() > ipc::MAX_PACKET {
         return ipc::send(

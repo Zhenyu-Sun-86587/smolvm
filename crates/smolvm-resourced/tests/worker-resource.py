@@ -104,6 +104,132 @@ class WorkerResource(unittest.TestCase):
         self.assertIn("result", response, response)
         return response["result"]
 
+    def test_bulk_closures_keep_control_responsive_and_replay_exactly(self):
+        executable = "1" * 64
+        bundle_manifest = {
+            "schema": "RuntimeBundle/1", "platform": "linux-x86_64",
+            "artifacts": [{"path": "smolvm-bin", "sha256": executable}],
+            "contracts": {"state_reader_id": "reader:fixture", "worker_resource": 1,
+                          "capture_control": 1, "statepoint": 1, "guest_identity": 1,
+                          "block_attachment": 1, "network_attachment": 1},
+        }
+        def encode(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        bundle = digest(encode(bundle_manifest))
+        bundle_manifest["bundle_digest"] = bundle
+        self.call("RegisterBundle", {"executable_sha256": "sha256:" + executable}, bundle_digest=bundle)
+        scope = {"route_id": "deep", "bundle_digest": bundle}
+        closure = self.root / "closure"
+        capacity = 64 << 20
+        generations = ["bulk-root", "bulk-attached"]
+        blocks, digests, members = {}, {}, {}
+        tail = bytes(1 << 20)
+        for index, identifier in enumerate(generations, 1):
+            member = f"blocks/{identifier}/data"
+            path = closure / member
+            path.parent.mkdir(parents=True)
+            head = bytes([index]) + tail[1:]
+            hasher = hashlib.sha256(head)
+            for _ in range(63):
+                hasher.update(tail)
+            with path.open("wb") as output:
+                output.write(head[:1])
+                output.truncate(capacity)
+            members[member] = capacity
+            digests[identifier] = "sha256:" + hasher.hexdigest()
+            blocks[identifier] = {
+                "resource_id": identifier, "capacity_bytes": capacity, "volume_id": f"vol-{identifier}",
+                "backing_id": None, "content_sha256": None, "sealed": True,
+            }
+        native = encode({"schema": "NativeBackupClosure/1", "backup_id": "bulk-source",
+                         "bundle_digest": bundle, "state_reader_id": "reader:fixture", "captures": [],
+                         "generations": generations, "blocks": blocks, "block_digests": digests,
+                         "members": members})
+        (closure / "closure.json").write_bytes(native)
+        identity = {"closure_digest": digest(b"verified outer fixture"), "worker_manifest_digest": digest(native)}
+
+        def query(identifier, kind):
+            suffix = hashlib.sha256(f"{identifier}\0{kind}\0{0}".encode()).hexdigest()[:32]
+            return self.call("QueryOperation", operation_id=f"{kind}-{suffix}", **scope)
+
+        def send(method, payload, directory=None):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self.addCleanup(client.close)
+            client.settimeout(60)
+            client.connect(str(self.path))
+            packet = request(method, payload, **scope)
+            ancillary = []
+            if directory is not None:
+                packet["fd_table"] = [{"index": 0, "resource_id": payload["import_id"],
+                                       "role": "closure_directory"}]
+                ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [directory]))]
+            client.sendmsg([encode(packet)], ancillary)
+            return client
+
+        def check_control(identifier, kind):
+            started = time.monotonic()
+            self.assertEqual(query(identifier, kind)["phase"], "NEW")
+            self.assertEqual(self.call("Health")["state"], "ready")
+            self.assertIsInstance(self.call("QueryWorkerBudget"), dict)
+            self.assertLess(time.monotonic() - started, 2)
+
+        directory = os.open(closure, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        payload = {**identity, "import_id": "bulk-cancelled", "state_reader_id": "reader:fixture",
+                   "generation_ids": generations, "bundle_manifest": bundle_manifest}
+        cancelled = send("ImportImmutableClosure", payload, directory)
+        check_control(payload["import_id"], "disk_closure_import")
+        self.assertEqual(self.call("ReleaseImmutableClosure", {**identity, "import_id": payload["import_id"]},
+                                   **scope)["phase"], "released")
+        self.assertIn("error", json.loads(cancelled.recv(65536)))
+        self.assertEqual(query(payload["import_id"], "disk_closure_import")["phase"], "ABORTED")
+        self.call("QueryResource", {"resource_id": generations[0]}, error="E_NOT_FOUND", **scope)
+
+        payload["import_id"] = "bulk-committed"
+        with send("ImportImmutableClosure", payload, directory):
+            check_control(payload["import_id"], "disk_closure_import")
+        deadline = time.monotonic() + 60
+        while query(payload["import_id"], "disk_closure_import")["phase"] != "COMPLETED":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        with send("ImportImmutableClosure", payload, directory) as replay:
+            receipt = json.loads(replay.recv(65536))["result"]
+            self.assertEqual(receipt["generation_ids"], generations)
+            self.assertEqual(receipt["phase"], "imported")
+
+        selection = {"backup_id": "bulk-backup", "state_reader_id": "reader:fixture",
+                     "capture_ids": [], "generation_ids": generations, "bundle_manifest": bundle_manifest,
+                     "require_member_digests": True}
+        with send("PrepareBackupClosure", selection) as backup:
+            check_control(selection["backup_id"], "backup_closure_prepare")
+            self.assertEqual(self.call("ReleaseImmutableClosure", {**identity, "import_id": payload["import_id"]},
+                                       **scope)["phase"], "released")
+            self.call("MarkResourceForGC", {"resource_id": generations[0], "expected_revision": 1},
+                      error="E_RESOURCE_PINNED")
+            self.stop(self.process)
+            self.assertEqual(backup.recv(65536), b"")
+        self.start()
+        session = {"broker_session_id": self.call("Health")["broker_session_id"]}
+        self.assertEqual(self.call("CompleteRecovery", session)["state"], "ready")
+        self.assertEqual(query(selection["backup_id"], "backup_closure_prepare")["phase"], "NEW")
+        self.call("MarkResourceForGC", {"resource_id": generations[0], "expected_revision": 1},
+                  error="E_RESOURCE_PINNED")
+        with send("PrepareBackupClosure", selection) as backup:
+            raw, ancillary, flags, _ = backup.recvmsg(65536, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
+        received = array.array("i")
+        for level, kind, value in ancillary:
+            self.assertEqual((level, kind), (socket.SOL_SOCKET, socket.SCM_RIGHTS))
+            received.frombytes(value)
+        self.assertEqual(flags & socket.MSG_CTRUNC, 0)
+        self.assertEqual(len(received), 1)
+        with os.fdopen(received[0], "rb") as manifest:
+            raw_manifest = manifest.read()
+        self.assertEqual(json.loads(raw)["result"]["manifest_digest"], digest(raw_manifest))
+        self.assertEqual(json.loads(json.loads(raw_manifest)["closure"])["block_digests"], digests)
+        self.assertEqual(query(selection["backup_id"], "backup_closure_prepare")["phase"], "COMPLETED")
+        self.assertEqual(self.call("ReleaseBackupClosure", {"backup_id": selection["backup_id"]},
+                                   **scope)["phase"], "released")
+
     def test_replacement_policy_initializes_once_at_the_machine_revision(self):
         target = fence("replacement")
         policy = {"keep_running": True, "auto_hibernate": False}

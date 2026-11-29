@@ -536,6 +536,8 @@ impl Catalog {
         // them on the same recovery barrier when they acquire resources.
         // An undecided migration also needs its original held source to reach
         // the owner-gated recovery RPC once its runtime resources are accounted for.
+        // Backup preparation retains only immutable roots and can replay from
+        // its catalog pins after recovery, including on a new broker session.
         let outstanding: bool = tx.query_row(
             "WITH accounted_kernel_cuts AS (
                  SELECT a.capture_id,a.operation_id,a.source_incarnation,a.source_epoch,a.source_session,a.host_boot_id,ram.state
@@ -609,7 +611,7 @@ impl Catalog {
              )
              SELECT EXISTS (SELECT 1 FROM executions WHERE phase='unknown')
                 OR EXISTS (SELECT 1 FROM operations o WHERE o.phase='NEW'
-                           AND o.kind NOT IN ('disk_closure_import','disk_backup')
+                           AND o.kind NOT IN ('disk_closure_import','disk_backup','backup_closure_prepare')
                            AND NOT EXISTS (SELECT 1 FROM replayable_operations p WHERE p.operation_id=o.operation_id))
                 OR EXISTS (SELECT 1 FROM writer_reservations r LEFT JOIN writer_grants g USING(operation_id)
                     WHERE g.grant_id IS NULL OR g.state!='attached')
@@ -806,6 +808,15 @@ impl Catalog {
             ));
         }
         let mut operation = self.matching_operation(r)?;
+        if matches!(
+            operation.kind.as_str(),
+            crate::disk_closure_import::KIND | crate::backup_closure::PREPARE_KIND
+        ) {
+            return Err(conflict(
+                "E_OPERATION_HAS_EFFECTS",
+                "bulk closure outcome is owned by its scoped actor",
+            ));
+        }
         if operation.kind == crate::managed_retirement::KIND {
             return Err(conflict(
                 "E_OPERATION_HAS_EFFECTS",

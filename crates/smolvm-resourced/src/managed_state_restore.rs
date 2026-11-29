@@ -61,6 +61,16 @@ pub(crate) fn source(
     bundle: &str,
     capture: &str,
 ) -> Result<(Record, Operation)> {
+    source_with_backup_pin(catalog, route, bundle, capture, None)
+}
+
+pub(crate) fn source_with_backup_pin(
+    catalog: &Catalog,
+    route: &str,
+    bundle: &str,
+    capture: &str,
+    pending_backup: Option<&str>,
+) -> Result<(Record, Operation)> {
     let record = catalog.require_statepoint(capture)?;
     let operation = catalog.operation(&record.operation_id)?;
     if operation.route_id != route || operation.bundle_digest != bundle {
@@ -84,9 +94,21 @@ pub(crate) fn source(
         || resource["state"] != "available"
         || resource["durability"] != "durable"
         || resource["immutable"] != true
-        || !crate::statepoint_catalog::has_root(&catalog.db, &record)?
     {
         return Err(unavailable("StatePoint representation is unavailable"));
+    }
+    if !crate::statepoint_catalog::has_root(&catalog.db, &record)? {
+        let held = match pending_backup {
+            Some(operation) => crate::backup_closure::has_pending_pin(
+                catalog,
+                operation,
+                &record.point.representation_id,
+            )?,
+            None => false,
+        };
+        if !held {
+            return Err(unavailable("StatePoint representation is unavailable"));
+        }
     }
     Ok((record, operation))
 }

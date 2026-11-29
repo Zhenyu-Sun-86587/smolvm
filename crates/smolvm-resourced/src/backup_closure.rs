@@ -1,6 +1,7 @@
 //! Pin and transfer immutable backup members through the Worker administrator socket.
 
-use crate::blocks::{self, BlockSpec};
+use crate::blocks::{self, BlockObject, BlockSpec};
+use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
 use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
 use crate::statepoint_store::{self, Point};
@@ -13,12 +14,15 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_MANIFEST: usize = 16 << 20;
 pub(crate) const MAX_CLOSURE: usize = 1024;
 const SCHEMA: &str = "NativeBackupClosure/1";
 const TRANSFER_SCHEMA: &str = "NativeBackupTransfer/1";
+pub(crate) const PREPARE_KIND: &str = "backup_closure_prepare";
+const PENDING_PIN: &str = "backup_pending";
+const PIN: &str = "backup";
 
 fn disabled(value: &bool) -> bool {
     !value
@@ -143,6 +147,7 @@ fn enumerate(
     depth: usize,
     members: &mut BTreeMap<String, u64>,
     digests: &mut Option<BTreeMap<String, String>>,
+    cancel: &Cancel,
 ) -> io::Result<()> {
     if depth > 6 {
         return Err(io::Error::other(
@@ -150,11 +155,12 @@ fn enumerate(
         ));
     }
     for entry in fs::read_dir(base.join(sub))? {
+        cancel.check()?;
         let entry = entry?;
         let name = sub.join(entry.file_name());
         let mode = entry.file_type()?;
         if mode.is_dir() {
-            enumerate(base, root, &name, depth + 1, members, digests)?;
+            enumerate(base, root, &name, depth + 1, members, digests, cancel)?;
         } else if mode.is_file() {
             let name = name
                 .to_str()
@@ -163,7 +169,7 @@ fn enumerate(
             let bytes = if let Some(digests) = digests {
                 let mut file = open_member(root, name)?;
                 let bytes = file.metadata()?.len();
-                let hash = hash_file(&mut file)?;
+                let hash = hash_file(&mut file, Some(cancel))?;
                 if file.stream_position()? != bytes {
                     return Err(io::Error::other("StatePoint member changed while pinning"));
                 }
@@ -196,122 +202,83 @@ fn manifest_file(raw: &str) -> Result<File> {
     File::open(temp.path()).map_err(corrupt)
 }
 
-pub(crate) fn prepare(
-    catalog: &mut Catalog,
-    points: &Path,
-    objects: &File,
-    request: &Request,
-) -> Result<(Value, File)> {
-    let bundle = bundle(catalog, request)?;
-    let selection: Selection = request.payload()?;
-    let enrolled = catalog.bundle(bundle)?;
-    let executable = enrolled
-        .strip_prefix("sha256:")
-        .ok_or_else(|| invalid("invalid registered executable digest"))?;
-    let handshake =
-        smolvm_runtime_protocol::handshake(selection.bundle_manifest.clone(), executable)
-            .map_err(corrupt)?;
-    if handshake.bundle_digest != bundle || handshake.state_reader_id != selection.state_reader_id {
-        return Err(invalid(
-            "backup requires the reader from the registered RuntimeBundle",
-        ));
-    }
-    let requested = selection.capture_ids.len() + selection.generation_ids.len();
-    if !valid_id(&selection.backup_id)
-        || requested > MAX_CLOSURE
-        || requested == 0
-        || selection
-            .capture_ids
-            .iter()
-            .chain(&selection.generation_ids)
-            .any(|id| !valid_id(id))
-    {
-        return Err(invalid("invalid native backup selection"));
-    }
-    let input = serde_json::to_string(&selection).map_err(corrupt)?;
-    if let Some((old_bundle, old_input, raw, phase)) = catalog.db.query_row(
-        "SELECT bundle_digest,selection_json,manifest_json,phase FROM native_backup_exports WHERE backup_id=?",
-        [&selection.backup_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)))
-        .optional()? {
-        if old_bundle != bundle || old_input != input || phase != "pinned" {
-            return Err(Fault::new("E_IDEMPOTENCY_CONFLICT", "backup scope changed or its roots were released"));
-        }
-        return Ok((json!({"backup_id":selection.backup_id,"manifest_digest":digest(raw.as_bytes())}), manifest_file(&raw)?));
-    }
-    // A committed backup has a durable root set and no execution-dependent
-    // provider. Recovery only gates the creation of a new closure.
-    catalog.ready()?;
+#[derive(Default)]
+pub(crate) struct Actor {
+    pending: Option<Pending>,
+    last: Option<Completed>,
+}
 
-    let mut manifest = Manifest {
-        schema: SCHEMA.into(),
-        backup_id: selection.backup_id.clone(),
-        bundle_digest: bundle.into(),
-        state_reader_id: selection.state_reader_id,
-        captures: Vec::new(),
-        generations: selection.generation_ids.clone(),
-        blocks: BTreeMap::new(),
-        block_digests: BTreeMap::new(),
-        members: BTreeMap::new(),
-    };
-    let mut roots: BTreeSet<String> = selection.generation_ids.into_iter().collect();
-    let mut pins = BTreeSet::new();
-    let mut hashes = BTreeMap::new();
-    let mut member_digests = selection.require_member_digests.then(BTreeMap::new);
-    for id in selection.capture_ids {
-        let (record, operation) =
-            crate::managed_state_restore::source(catalog, "deep", bundle, &id)?;
-        let state = statepoint_store::read(points, &record.point, bundle, &record.operation_id)
+struct Pending {
+    operation: String,
+    id: String,
+    bundle: String,
+    inputs: String,
+    identity: String,
+    pins: BTreeSet<String>,
+    job: Job<Prepared>,
+}
+
+struct Completed {
+    operation: String,
+    identity: String,
+    result: Result<(Value, File)>,
+}
+
+struct Prepared {
+    raw: String,
+    digest: String,
+    file: File,
+}
+
+struct Plan {
+    points: PathBuf,
+    objects: File,
+    manifest: Manifest,
+    layers: Vec<BlockObject>,
+    require_member_digests: bool,
+}
+
+impl Plan {
+    fn execute(mut self, cancel: &Cancel) -> Result<Prepared> {
+        let mut hashes = BTreeMap::new();
+        let mut member_digests = self.require_member_digests.then(BTreeMap::new);
+        for capture in &self.manifest.captures {
+            cancel.check().map_err(corrupt)?;
+            let state = statepoint_store::read(
+                &self.points,
+                &capture.point,
+                &self.manifest.bundle_digest,
+                &capture.commit_id,
+            )
             .map_err(corrupt)?;
-        let actual = state.digest().map_err(corrupt)?;
-        if record.manifest_digest.as_deref() != Some(actual.as_str()) {
-            return Err(invalid("StatePoint digest differs from the catalog"));
+            if state.digest().map_err(corrupt)? != capture.manifest_digest {
+                return Err(invalid("StatePoint digest differs from the catalog"));
+            }
+            for (disk, digest, bytes) in state.disk_hashes() {
+                if hashes
+                    .insert(disk.to_owned(), (digest.to_owned(), bytes))
+                    .is_some_and(|prior| prior != (digest.to_owned(), bytes))
+                {
+                    return Err(invalid("durable captures disagree on a disk digest"));
+                }
+            }
+            enumerate(
+                &self.points,
+                &File::open(&self.points).map_err(corrupt)?,
+                Path::new(&capture.point.representation_id),
+                0,
+                &mut self.manifest.members,
+                &mut member_digests,
+                cancel,
+            )
+            .map_err(corrupt)?;
         }
-        for (disk, digest, bytes) in state.disk_hashes() {
-            if hashes
-                .insert(disk.to_owned(), (digest.to_owned(), bytes))
-                .is_some_and(|prior| prior != (digest.to_owned(), bytes))
-            {
-                return Err(invalid("durable captures disagree on a disk digest"));
-            }
-        }
-        pins.insert(record.point.representation_id.clone());
-        roots.extend(record.point.disk_generations.iter().cloned());
-        enumerate(
-            points,
-            &File::open(points).map_err(corrupt)?,
-            Path::new(&record.point.representation_id),
-            0,
-            &mut manifest.members,
-            &mut member_digests,
-        )
-        .map_err(corrupt)?;
-        let origin = crate::backup_import::describe(catalog, &record, &operation)?;
-        manifest.captures.push(Capture {
-            point: record.point,
-            commit_id: operation.operation_id,
-            manifest_digest: actual,
-            origin: Some(origin),
-        });
-    }
-    for root in roots {
-        for layer in catalog.block_closure(&root)? {
-            let id = &layer.spec.resource_id;
-            if manifest.blocks.contains_key(id) {
-                continue;
-            }
-            let resource = catalog.resource(id)?;
-            if layer.spec.mutable()
-                || resource["immutable"] != true
-                || resource["durability"] != "durable"
-                || resource["state"] != "available"
-            {
-                return Err(invalid(
-                    "backup closure contains a live or unavailable block object",
-                ));
-            }
-            let mut file = blocks::open_object(objects, &layer, false)?;
+        for layer in self.layers {
+            cancel.check().map_err(corrupt)?;
+            let id = layer.spec.resource_id.clone();
+            let mut file = blocks::open_object(&self.objects, &layer, false)?;
             let bytes = file.metadata().map_err(corrupt)?.len();
-            let hash = if let Some((digest, length)) = hashes.get(id) {
+            let hash = if let Some((digest, length)) = hashes.get(&id) {
                 if *length != bytes {
                     return Err(invalid(
                         "backup ancestor length differs from the original capture",
@@ -321,53 +288,385 @@ pub(crate) fn prepare(
             } else if let Some(digest) = &layer.spec.content_sha256 {
                 digest.clone()
             } else {
-                hash_file(&mut file).map_err(corrupt)?
+                hash_file(&mut file, Some(cancel)).map_err(corrupt)?
             };
             let member = format!("blocks/{id}/data");
             if let Some(digests) = &mut member_digests {
                 digests.insert(member.clone(), hash.clone());
             }
-            manifest.members.insert(member, bytes);
-            manifest.block_digests.insert(id.clone(), hash);
-            pins.insert(id.clone());
-            manifest.blocks.insert(id.clone(), layer.spec);
+            self.manifest.members.insert(member, bytes);
+            self.manifest.block_digests.insert(id.clone(), hash);
+            self.manifest.blocks.insert(id, layer.spec);
+        }
+        let closure = serde_json::to_string(&self.manifest).map_err(corrupt)?;
+        let raw = match member_digests {
+            Some(member_digests) => serde_json::to_string(&TransferManifest {
+                schema: TRANSFER_SCHEMA.into(),
+                closure,
+                member_digests,
+            })
+            .map_err(corrupt)?,
+            None => closure,
+        };
+        if raw.len() > MAX_MANIFEST {
+            return Err(Fault::new(
+                "E_RESOURCE_LIMIT",
+                "backup closure manifest exceeds its supported size",
+            ));
+        }
+        let file = manifest_file(&raw)?;
+        Ok(Prepared {
+            digest: digest(raw.as_bytes()),
+            raw,
+            file,
+        })
+    }
+}
+
+fn plan(
+    catalog: &Catalog,
+    points: &Path,
+    objects: &File,
+    bundle: &str,
+    selection: &Selection,
+    operation: &str,
+) -> Result<(Plan, BTreeSet<String>)> {
+    let mut captures = Vec::new();
+    let mut roots: BTreeSet<String> = selection.generation_ids.iter().cloned().collect();
+    let mut pins = BTreeSet::new();
+    for id in &selection.capture_ids {
+        let (record, operation) = crate::managed_state_restore::source_with_backup_pin(
+            catalog,
+            "deep",
+            bundle,
+            id,
+            Some(operation),
+        )?;
+        let origin = crate::backup_import::describe(catalog, &record, &operation)?;
+        pins.insert(record.point.representation_id.clone());
+        roots.extend(record.point.disk_generations.iter().cloned());
+        captures.push(Capture {
+            point: record.point,
+            commit_id: operation.operation_id,
+            manifest_digest: record
+                .manifest_digest
+                .ok_or_else(|| invalid("missing capture hash"))?,
+            origin: Some(origin),
+        });
+    }
+    let mut layers = Vec::new();
+    for root in roots {
+        for layer in catalog.block_closure(&root)? {
+            if layer.spec.mutable() {
+                return Err(invalid("backup closure contains a live block object"));
+            }
+            if pins.insert(layer.spec.resource_id.clone()) {
+                layers.push(layer);
+            }
         }
     }
-    let closure = serde_json::to_string(&manifest).map_err(corrupt)?;
-    let raw = match member_digests {
-        Some(member_digests) => serde_json::to_string(&TransferManifest {
-            schema: TRANSFER_SCHEMA.into(),
-            closure,
-            member_digests,
-        })
-        .map_err(corrupt)?,
-        None => closure,
+    let plan = Plan {
+        points: points.to_owned(),
+        objects: objects.try_clone().map_err(corrupt)?,
+        layers,
+        manifest: Manifest {
+            schema: SCHEMA.into(),
+            backup_id: selection.backup_id.clone(),
+            bundle_digest: bundle.into(),
+            state_reader_id: selection.state_reader_id.clone(),
+            captures,
+            generations: selection.generation_ids.clone(),
+            blocks: BTreeMap::new(),
+            block_digests: BTreeMap::new(),
+            members: BTreeMap::new(),
+        },
+        require_member_digests: selection.require_member_digests,
     };
-    if raw.len() > MAX_MANIFEST {
-        return Err(Fault::new(
-            "E_RESOURCE_LIMIT",
-            "backup closure manifest exceeds its supported size",
-        ));
+    Ok((plan, pins))
+}
+
+fn changed() -> Fault {
+    Fault::new(
+        "E_IDEMPOTENCY_CONFLICT",
+        "backup scope changed or its roots were released",
+    )
+}
+
+fn attempt(id: &str) -> String {
+    crate::managed::key(id, PREPARE_KIND, 0)
+}
+
+pub(crate) fn has_pending_pin(
+    catalog: &Catalog,
+    operation: &str,
+    resource_id: &str,
+) -> Result<bool> {
+    Ok(catalog.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM root_refs WHERE owner_kind=? AND resource_id=?
+                       AND created_by_operation=? AND state='active')",
+        params![PENDING_PIN, resource_id, operation],
+        |row| row.get(0),
+    )?)
+}
+
+impl Actor {
+    pub(crate) fn active(&self) -> bool {
+        self.pending.is_some()
     }
-    let file = manifest_file(&raw)?;
+
+    pub(crate) fn reap(&mut self, catalog: &mut Catalog) {
+        let Some(result) = self.pending.as_ref().and_then(|pending| pending.job.poll()) else {
+            return;
+        };
+        let pending = self.pending.take().unwrap();
+        let result = result.and_then(|prepared| publish(catalog, &pending, prepared));
+        let result = if result.is_err() {
+            let cleanup = (|| {
+                let tx = catalog
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let cancelled = tx.execute(
+                    "UPDATE operations SET phase='ABORTED',revision=revision+1
+                     WHERE operation_id=? AND phase='NEW' AND decision='ABORT'",
+                    [&pending.operation],
+                )?;
+                bulk_work::drop_pins(&tx, PENDING_PIN, &pending.id)?;
+                tx.commit()?;
+                if cancelled != 0 {
+                    return Err(changed());
+                }
+                Ok(())
+            })();
+            cleanup.and(result)
+        } else {
+            result
+        };
+        self.last = Some(Completed {
+            operation: pending.operation,
+            identity: pending.identity,
+            result,
+        });
+    }
+
+    fn take_result(&mut self, op: &str, identity: &str) -> Option<Result<(Value, File)>> {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|item| item.operation == op && item.identity == identity)
+        {
+            return self.last.take().map(|item| item.result);
+        }
+        None
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        catalog: &mut Catalog,
+        points: &Path,
+        objects: &File,
+        request: &Request,
+    ) -> Result<(Value, File)> {
+        let bundle = bundle(catalog, request)?;
+        let selection: Selection = request.payload()?;
+        let requested = selection.capture_ids.len() + selection.generation_ids.len();
+        if !valid_id(&selection.backup_id)
+            || requested > MAX_CLOSURE
+            || requested == 0
+            || selection
+                .capture_ids
+                .iter()
+                .chain(&selection.generation_ids)
+                .any(|id| !valid_id(id))
+        {
+            return Err(invalid("invalid native backup selection"));
+        }
+        let id = &selection.backup_id;
+        let inputs = serde_json::to_string(&selection).map_err(corrupt)?;
+        let identity = digest(inputs.as_bytes());
+        let op = attempt(id);
+        if let Some((old_bundle, old_input, raw, phase)) = catalog.db.query_row(
+            "SELECT bundle_digest,selection_json,manifest_json,phase FROM native_backup_exports WHERE backup_id=?",
+            [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)),
+        ).optional()? {
+            if old_bundle != bundle || old_input != inputs || phase != "pinned" {
+                return Err(changed());
+            }
+            if let Some(result) = self.take_result(&op, &identity) {
+                return result;
+            }
+            return Ok((json!({"backup_id":id,"manifest_digest":digest(raw.as_bytes())}), manifest_file(&raw)?));
+        }
+        check_attempt(catalog, &op, bundle, &identity)?;
+        if let Some(result) = self.take_result(&op, &identity) {
+            return result;
+        }
+        if let Some(pending) = &self.pending {
+            if pending.operation != op {
+                return Err(bulk_work::busy());
+            }
+            if pending.identity != identity {
+                return Err(changed());
+            }
+            return Err(bulk_work::deferred());
+        }
+        // A committed backup can be replayed during recovery. Admission of a
+        // new job requires current Worker authority and pins every ancestor.
+        catalog.ready()?;
+        let executable = catalog.bundle(bundle)?;
+        let executable = executable
+            .strip_prefix("sha256:")
+            .ok_or_else(|| invalid("invalid registered executable digest"))?;
+        let handshake =
+            smolvm_runtime_protocol::handshake(selection.bundle_manifest.clone(), executable)
+                .map_err(corrupt)?;
+        if handshake.bundle_digest != bundle
+            || handshake.state_reader_id != selection.state_reader_id
+        {
+            return Err(invalid(
+                "backup requires the reader from the registered RuntimeBundle",
+            ));
+        }
+        let (plan, pins) = plan(catalog, points, objects, bundle, &selection, &op)?;
+        let tx = catalog
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO operations VALUES(?,?,?,'deep',?,?,0,NULL,'NEW','NONE',1)",
+            params![op, PREPARE_KIND, identity, id, bundle],
+        )?;
+        bulk_work::hold_immutable(&tx, PENDING_PIN, id, &op, &pins)?;
+        tx.commit()?;
+        let job = Job::start("backup-closure", move |cancel| plan.execute(cancel))?;
+        self.pending = Some(Pending {
+            operation: op,
+            id: selection.backup_id,
+            bundle: bundle.into(),
+            inputs,
+            identity,
+            pins,
+            job,
+        });
+        Err(bulk_work::deferred())
+    }
+
+    pub(crate) fn release(&mut self, catalog: &mut Catalog, request: &Request) -> Result<Value> {
+        let bundle = bundle(catalog, request)?;
+        let selection: Locate = request.payload()?;
+        if !valid_id(&selection.backup_id) || selection.member.is_some() {
+            return Err(invalid("invalid native backup release"));
+        }
+        let id = &selection.backup_id;
+        let op = attempt(id);
+        let attempt = match catalog.operation(&op) {
+            Ok(attempt) => Some(attempt),
+            Err(error) if error.code == "E_NOT_FOUND" => None,
+            Err(error) => return Err(error),
+        };
+        let owns_attempt = attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.kind == PREPARE_KIND && attempt.bundle_digest == bundle);
+        if owns_attempt && attempt.is_some_and(|attempt| attempt.phase == "NEW") {
+            let tx = catalog
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE operations SET decision='ABORT',revision=revision+1
+                 WHERE operation_id=? AND phase='NEW' AND decision='NONE'",
+                [&op],
+            )?;
+            // Older Workers also recognize a released backup ID after a
+            // restart in the middle of cancellation.
+            tx.execute(
+                "INSERT OR IGNORE INTO native_backup_exports VALUES(?,?,'{}','{}','released')",
+                params![id, bundle],
+            )?;
+            tx.commit()?;
+            if let Some(pending) = self
+                .pending
+                .as_ref()
+                .filter(|pending| pending.operation == op)
+            {
+                pending.job.cancel();
+                return Err(bulk_work::deferred());
+            }
+        }
+        let tx = catalog
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owns_export: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_backup_exports WHERE backup_id=? AND bundle_digest=?)",
+            params![id, bundle],
+            |row| row.get(0),
+        )?;
+        if !owns_attempt && !owns_export {
+            return Err(Fault::new(
+                "E_NOT_FOUND",
+                "native backup does not belong to this bundle",
+            ));
+        }
+        bulk_work::drop_pins(&tx, PENDING_PIN, id)?;
+        bulk_work::drop_pins(&tx, PIN, id)?;
+        if owns_attempt {
+            tx.execute(
+                "UPDATE operations SET phase='ABORTED',revision=revision+1
+                 WHERE operation_id=? AND phase='NEW' AND decision='ABORT'",
+                [&op],
+            )?;
+        }
+        tx.execute(
+            "UPDATE native_backup_exports SET phase='released' WHERE backup_id=? AND bundle_digest=?",
+            params![id, bundle],
+        )?;
+        tx.commit()?;
+        Ok(json!({"backup_id":id,"phase":"released"}))
+    }
+}
+
+fn publish(catalog: &mut Catalog, pending: &Pending, prepared: Prepared) -> Result<(Value, File)> {
+    catalog.ready()?;
     let tx = catalog
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for id in pins {
-        if tx.execute("INSERT INTO root_refs SELECT 'backup',?,resource_id,'active',1,created_by_operation FROM resources
-            WHERE resource_id=? AND state='available' AND durability='durable' AND immutable=1",params![selection.backup_id,id])? != 1 {
-            return Err(invalid("backup closure lost a resource before pin publication"));
-        }
+    let op = &pending.operation;
+    let id = &pending.id;
+    bulk_work::verify_pins(&tx, PENDING_PIN, id, op, pending.pins.len())?;
+    let applied = tx.execute(
+        "UPDATE operations SET phase='COMPLETED',revision=revision+1
+         WHERE operation_id=? AND kind=? AND bundle_digest=? AND request_digest=?
+           AND phase='NEW' AND decision='NONE'",
+        params![op, PREPARE_KIND, pending.bundle, pending.identity],
+    )?;
+    if applied != 1 {
+        return Err(changed());
     }
+    bulk_work::hold_immutable(&tx, PIN, id, op, &pending.pins)?;
     tx.execute(
         "INSERT INTO native_backup_exports VALUES(?,?,?,?,'pinned')",
-        params![selection.backup_id, bundle, input, raw],
+        params![id, pending.bundle, pending.inputs, prepared.raw],
     )?;
+    bulk_work::drop_pins(&tx, PENDING_PIN, id)?;
     tx.commit()?;
     Ok((
-        json!({"backup_id":selection.backup_id,"manifest_digest":digest(raw.as_bytes())}),
-        file,
+        json!({"backup_id":id,"manifest_digest":prepared.digest}),
+        prepared.file,
     ))
+}
+
+fn check_attempt(catalog: &Catalog, op: &str, bundle: &str, identity: &str) -> Result<()> {
+    match catalog.operation(op) {
+        Ok(old)
+            if old.kind == PREPARE_KIND
+                && old.bundle_digest == bundle
+                && old.request_digest == identity
+                && old.phase == "NEW"
+                && old.decision == "NONE" =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(changed()),
+        Err(error) if error.code == "E_NOT_FOUND" => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn read(
@@ -428,35 +727,6 @@ fn decode_pinned(raw: &str) -> io::Result<Manifest> {
         return Err(io::Error::other("unknown backup transfer schema"));
     }
     Ok(serde_json::from_str(&transfer.closure)?)
-}
-
-pub(crate) fn release(catalog: &mut Catalog, request: &Request) -> Result<Value> {
-    let bundle = bundle(catalog, request)?;
-    let selection: Locate = request.payload()?;
-    if !valid_id(&selection.backup_id) || selection.member.is_some() {
-        return Err(invalid("invalid native backup release"));
-    }
-    let tx = catalog
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let owned: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM native_backup_exports WHERE backup_id=? AND bundle_digest=?)",
-        params![selection.backup_id, bundle],
-        |row| row.get(0),
-    )?;
-    if !owned {
-        return Err(Fault::new(
-            "E_NOT_FOUND",
-            "native backup does not belong to this bundle",
-        ));
-    }
-    tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind='backup' AND owner_id=? AND state='active'",[&selection.backup_id])?;
-    tx.execute(
-        "UPDATE native_backup_exports SET phase='released' WHERE backup_id=?",
-        [&selection.backup_id],
-    )?;
-    tx.commit()?;
-    Ok(json!({"backup_id":selection.backup_id,"phase":"released"}))
 }
 
 pub(crate) fn load(
@@ -529,10 +799,13 @@ pub(crate) fn disk_set(
     Ok(result)
 }
 
-fn hash_file(file: &mut File) -> io::Result<String> {
+fn hash_file(file: &mut File, cancel: Option<&Cancel>) -> io::Result<String> {
     let mut sha = Sha256::new();
     file.rewind()?;
-    io::copy(file, &mut sha)?;
+    match cancel {
+        Some(cancel) => io::copy(&mut cancel.reader(file), &mut sha)?,
+        None => io::copy(file, &mut sha)?,
+    };
     Ok(format!("sha256:{:x}", sha.finalize()))
 }
 
@@ -628,7 +901,7 @@ pub(crate) fn restore(
             ));
         }
         if let Some(expected) = expected {
-            if hash_file(&mut file)? != *expected {
+            if hash_file(&mut file, None)? != *expected {
                 return Err(io::Error::other("immutable block digest changed"));
             }
         }
@@ -718,6 +991,7 @@ mod tests {
             0,
             &mut manifest.members,
             &mut member_digests,
+            &Cancel::default(),
         )
         .unwrap();
         let closure = serde_json::to_string(&manifest).unwrap();

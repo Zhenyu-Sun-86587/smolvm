@@ -1329,6 +1329,7 @@ fn reserve_target_tap(
 fn prepare_target(
     catalog: &mut Catalog,
     objects: &File,
+    imports: &mut crate::disk_closure_import::Actor,
     points: &Path,
     boot: &str,
     input: &Input,
@@ -1381,6 +1382,11 @@ fn prepare_target(
             ));
         }
     } else {
+        if descriptors.is_empty() && imports.copying(&input.ticket().id) {
+            return Err(pending(
+                "waiting for already admitted target closure verification",
+            ));
+        }
         let spec = import_spec(input)?;
         if spec["generation_ids"] != json!(details.generation_ids) || descriptors.len() != 1 {
             return Err(fenced(
@@ -1394,11 +1400,13 @@ fn prepare_target(
         {
             return Err(fenced("transfer retry changed its original closure digest"));
         }
-        catalog.db.execute(
-            "UPDATE machine_migrations SET state='importing',import_json=?
-            WHERE migration_id=? AND decision_json IS NULL",
-            params![encoded, input.ticket().id],
-        )?;
+        if import_state != "importing" {
+            catalog.db.execute(
+                "UPDATE machine_migrations SET state='importing',import_json=?
+                WHERE migration_id=? AND decision_json IS NULL",
+                params![encoded, input.ticket().id],
+            )?;
+        }
         let mut request = input.native(endpoint.execution.clone(), spec.clone());
         request.fd_table = wire
             .fd_table
@@ -1409,30 +1417,37 @@ fn prepare_target(
                 role: fd.role.clone(),
             })
             .collect();
-        if live {
-            let selection = crate::disk_closure_import::MigrationCapture {
-                points,
+        let capture = if live {
+            Some(crate::disk_closure_import::MigrationCapture {
+                points: points.to_owned(),
                 capture_id: hold["capture_id"]
                     .as_str()
-                    .ok_or_else(|| Fault::invalid("missing capture ID"))?,
-                operation_id: &details.capture_operation_id,
+                    .ok_or_else(|| Fault::invalid("missing capture ID"))?
+                    .into(),
+                operation_id: details.capture_operation_id.clone(),
                 manifest_digest: hold["manifest_digest"]
                     .as_str()
-                    .ok_or_else(|| Fault::invalid("missing capture digest"))?,
-                source: &input.ticket().source.execution,
-            };
-            crate::disk_closure_import::import_migration(
-                catalog,
-                objects,
-                &request,
-                descriptors,
-                selection,
-            )?;
+                    .ok_or_else(|| Fault::invalid("missing capture digest"))?
+                    .into(),
+                source: input.ticket().source.execution.clone(),
+            })
         } else {
-            crate::disk_closure_import::import(catalog, objects, &request, descriptors)?;
-        }
+            None
+        };
+        imports.import(
+            catalog,
+            objects,
+            &request,
+            descriptors,
+            Some(crate::disk_closure_import::Migration {
+                import_json: encoded,
+                capture,
+            }),
+        )?;
         catalog.db.execute(
-            "UPDATE machine_migrations SET state='imported' WHERE migration_id=?",
+            // An older Worker may have committed the import before recording
+            // the migration step. The current Worker commits both together.
+            "UPDATE machine_migrations SET state='imported' WHERE migration_id=? AND state='importing'",
             [&input.ticket().id],
         )?;
     }
@@ -2028,7 +2043,7 @@ fn record_decision(catalog: &Catalog, input: &Input, prior: Option<&str>) -> Res
 
 fn release_import(
     catalog: &mut Catalog,
-    objects: &File,
+    imports: &mut crate::disk_closure_import::Actor,
     points: &Path,
     input: &Input,
 ) -> Result<()> {
@@ -2042,7 +2057,7 @@ fn release_import(
             serde_json::from_str(&raw).map_err(|error| Fault::invalid(error.to_string()))?;
         let request = input.native(input.endpoint().execution.clone(), json!({"import_id":spec["import_id"],
             "closure_digest":spec["closure_digest"],"worker_manifest_digest":spec["worker_manifest_digest"]}));
-        if let Err(error) = crate::disk_closure_import::release(catalog, objects, &request) {
+        if let Err(error) = imports.release(catalog, &request, Some(&input.ticket().id)) {
             if error.code != "E_NOT_FOUND" {
                 return Err(error);
             }
@@ -2442,6 +2457,7 @@ impl crate::worker::Worker {
                 prepare_target(
                     &mut self.catalog,
                     &self.objects,
+                    &mut self.closure_imports,
                     self.statepoints.directory(),
                     &self.boot,
                     &input,
@@ -2626,7 +2642,7 @@ impl crate::worker::Worker {
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
                 release_import(
                     &mut self.catalog,
-                    &self.objects,
+                    &mut self.closure_imports,
                     self.statepoints.directory(),
                     &input,
                 )?;
@@ -2733,7 +2749,7 @@ impl crate::worker::Worker {
                 record_decision(&self.catalog, &input, decision.as_deref())?;
                 release_import(
                     &mut self.catalog,
-                    &self.objects,
+                    &mut self.closure_imports,
                     self.statepoints.directory(),
                     &input,
                 )?;
