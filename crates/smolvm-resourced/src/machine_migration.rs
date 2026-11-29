@@ -1372,7 +1372,13 @@ fn prepare_target(
             ))
         }
     }
-    if live && details.profile.as_deref() != Some(cpu_clock_profile(boot)?.as_str()) {
+    // The same request is polled while its private intake is receiving. Check
+    // the KVM profile when admitting it and again before preparing the target.
+    let receiving = wire.fd_table.first().is_some_and(|fd| {
+        fd.role == crate::disk_closure_import::STREAM_ROLE
+            && imports.receiving_stream(&input.ticket().id)
+    });
+    if live && !receiving && details.profile.as_deref() != Some(cpu_clock_profile(boot)?.as_str()) {
         return Err(unsupported("held migration CPU or clock profile changed"));
     }
     reserve(catalog, input)?;

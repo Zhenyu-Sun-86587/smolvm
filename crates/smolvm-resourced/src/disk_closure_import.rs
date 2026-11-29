@@ -15,10 +15,14 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[path = "disk_closure_receive.rs"]
+mod receive;
 
 pub(crate) const KIND: &str = "disk_closure_import";
+pub(crate) const STREAM_ROLE: &str = "migration_closure_stream";
 const PENDING_PIN: &str = "disk_closure_pending";
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -155,11 +159,11 @@ fn verify_bytes(
     bytes: u64,
     digest: &str,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<u64> {
     if source.metadata().map_err(invalid)?.len() != bytes {
         return Err(invalid("disk member length changed"));
     }
-    let mut remaining = bytes;
+    let (mut remaining, mut written) = (bytes, 0);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     while remaining > 0 {
@@ -175,6 +179,7 @@ fn verify_bytes(
                     .map_err(invalid)?;
             } else {
                 output.write_all(chunk).map_err(invalid)?;
+                written += size as u64;
             }
         }
         remaining -= size as u64;
@@ -192,7 +197,7 @@ fn verify_bytes(
             .map_err(invalid)?;
         output.sync_all().map_err(invalid)?;
     }
-    Ok(())
+    Ok(written)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -212,10 +217,39 @@ pub(crate) struct Migration {
 
 #[derive(Default)]
 pub(crate) struct Actor {
+    intake: Option<PathBuf>,
+    receiving: Option<Receiving>,
     copying: Option<Copying>,
     cleaning: Option<Cleaning>,
     copy_failure: Option<(String, Fault)>,
     release_failure: Option<(String, Fault)>,
+}
+
+struct Receiving {
+    id: String,
+    digest: String,
+    bundle: String,
+    state: ReceiveState,
+}
+
+enum ReceiveState {
+    Reading(Job<receive::Received>),
+    Finished(Instant, Result<receive::Received>),
+}
+
+impl Receiving {
+    fn update(&mut self) {
+        if let ReceiveState::Reading(job) = &self.state {
+            if let Some(result) = job.poll() {
+                self.state = ReceiveState::Finished(Instant::now(), result);
+            }
+        }
+    }
+}
+
+struct Archive {
+    directory: File,
+    received: Option<receive::Received>,
 }
 
 struct Copying {
@@ -251,7 +285,7 @@ pub(crate) struct VerifiedStatePoint {
 }
 
 struct Plan {
-    archive: File,
+    archive: Archive,
     objects: File,
     manifest: Manifest,
     existing: Vec<BlockObject>,
@@ -275,6 +309,7 @@ impl Plan {
                 )?;
             }
         }
+        let (mut disk_copy, mut disk_moves) = (0, 0);
         let mut prepared = Vec::new();
         for spec in self.incoming {
             cancel.check().map_err(invalid)?;
@@ -292,15 +327,20 @@ impl Plan {
                 // Re-sync the parent after replay of a pre-catalog publication.
                 self.objects.sync_all().map_err(invalid)?;
                 published
+            } else if let Some(object) = adopt_block(&self.archive, &self.objects, &self.operation, &spec, &name, bytes, digest)? {
+                disk_moves += 1;
+                object
             } else {
-                let file = backup_closure::open_member(&self.archive, &name).map_err(invalid)?;
+                let file = backup_closure::open_member(&self.archive.directory, &name).map_err(invalid)?;
                 blocks::materialize_with(&self.objects, &self.operation, spec, |_, data| {
-                    verify_bytes(file, Some(data), bytes, digest, cancel)
+                    disk_copy += verify_bytes(file, Some(data), bytes, digest, cancel)?;
+                    Ok(())
                 })?
             };
             prepared.push(object);
         }
-        let capture = if let Some(migration) = self.migration {
+        let (mut point_copy, mut point_moved) = (0, false);
+        let capture = if let Some(migration) = &self.migration {
             let disks = self
                 .existing
                 .iter()
@@ -312,18 +352,37 @@ impl Plan {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let verified =
+            let (verified, copied, moved) =
                 publish_capture(&self.archive, &self.manifest, &migration.points, disks, cancel)?;
+            point_copy = copied;
+            point_moved = moved;
             Some((self.manifest, verified))
         } else {
             None
         };
         cancel.check().map_err(invalid)?;
+        if self.migration.is_some() || self.archive.received.is_some() {
+            eprintln!(
+                "resourced migration closure import transport={} receive_write_bytes={} block_copy_write_bytes={} point_copy_write_bytes={} moved_blocks={} moved_point={}",
+                if self.archive.received.is_some() { "stream" } else { "directory" },
+                self.archive.received.as_ref().map_or(0, |received| received.written),
+                disk_copy, point_copy, disk_moves, point_moved,
+            );
+        }
         Ok(Prepared {
             objects: prepared,
             capture,
         })
     }
+}
+
+fn adopt_block(archive: &Archive, objects: &File, operation: &str, spec: &BlockSpec, member: &str, bytes: u64, digest: &str) -> Result<Option<BlockObject>> {
+    let Some(received) = &archive.received else { return Ok(None) };
+    if !received.has_digest(member, bytes, digest) {
+        return Err(invalid("received disk differs from its native closure digest"));
+    }
+    let source = File::open(received.path().join("blocks").join(&spec.resource_id)).map_err(invalid)?;
+    blocks::adopt_received(objects, operation, spec, &source)
 }
 
 fn identity(input: &Import) -> String {
@@ -364,7 +423,7 @@ fn plan(
     input: &Import,
     bundle: &str,
     operation: String,
-    archive: File,
+    archive: Archive,
     manifest: Manifest,
     layers: &[BlockSpec],
     migration: Option<MigrationCapture>,
@@ -405,7 +464,7 @@ fn plan(
             if spec.content_sha256.is_some()
                 && spec.backing_id.is_none()
                 && spec.volume_id.is_none()
-                && backup_closure::open_member(&archive, &format!("blocks/{}/data", spec.resource_id))
+                && backup_closure::open_member(&archive.directory, &format!("blocks/{}/data", spec.resource_id))
                     .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
             {
                 return Err(Fault::new(
@@ -527,8 +586,13 @@ fn publish(
 }
 
 impl Actor {
+    pub(crate) fn with_intake(root: &Path) -> io::Result<Self> {
+        receive::clear_interrupted(root)?;
+        Ok(Self { intake: Some(root.to_owned()), ..Self::default() })
+    }
+
     pub(crate) fn active(&self) -> bool {
-        self.copying.is_some() || self.cleaning.is_some()
+        self.receiving.is_some() || self.copying.is_some() || self.cleaning.is_some()
     }
 
     pub(crate) fn reap(
@@ -536,6 +600,12 @@ impl Actor {
         catalog: &mut Catalog,
         objects: &File,
     ) -> Option<ImportedStatePoint> {
+        if let Some(receiving) = &mut self.receiving {
+            receiving.update();
+            if matches!(&receiving.state, ReceiveState::Finished(at, _) if at.elapsed() >= Duration::from_secs(60)) {
+                self.receiving.take();
+            }
+        }
         let mut verified = None;
         if let Some(result) = self.copying.as_ref().and_then(|copy| copy.job.poll()) {
             let copy = self.copying.take().unwrap();
@@ -576,9 +646,61 @@ impl Actor {
     }
 
     pub(crate) fn copying(&self, id: &str) -> bool {
-        self.copying
+        self.receiving.as_ref().is_some_and(|op| op.id == id) || self.copying
             .as_ref()
             .is_some_and(|copy| copy.input.import_id == id)
+    }
+
+    pub(crate) fn receiving_stream(&self, id: &str) -> bool {
+        self.receiving.as_ref().is_some_and(|op| {
+            op.id == id && matches!(op.state, ReceiveState::Reading(_))
+        })
+    }
+
+    fn archive(&mut self, descriptor: OwnedFd, stream: bool, input: &Import, bundle: &str) -> Result<Archive> {
+        if let Some(receiving) = &mut self.receiving {
+            if receiving.id != input.import_id || !stream {
+                return Err(bulk_work::busy());
+            }
+            if receiving.bundle != bundle || receiving.digest != identity(input) {
+                return Err(conflict("in-flight receive scope changed"));
+            }
+            receiving.update();
+            if matches!(receiving.state, ReceiveState::Reading(_)) {
+                return Err(bulk_work::deferred());
+            }
+            let Some(Receiving { state: ReceiveState::Finished(_, result), .. }) = self.receiving.take() else {
+                unreachable!("the receiver just completed");
+            };
+            let received = result?;
+            let directory = File::open(received.path()).map_err(invalid)?;
+            return Ok(Archive { directory, received: Some(received) });
+        }
+        if stream {
+            let root = self.intake.clone().ok_or_else(|| {
+                Fault::new("E_CAPABILITY_UNSUPPORTED", "migration intake unavailable")
+            })?;
+            let socket = receive::socket(descriptor)?;
+            let native_digest = input.worker_manifest_digest.clone();
+            self.receiving = Some(Receiving {
+                id: input.import_id.clone(),
+                digest: identity(input),
+                bundle: bundle.to_owned(),
+                state: ReceiveState::Reading(Job::start_with_timeout("receive-migration", Duration::from_secs(3600), move |cancel| {
+                    receive::receive(&root, socket, &native_digest, cancel)
+                })?),
+            });
+            return Err(bulk_work::deferred());
+        }
+        let directory = File::from(descriptor);
+        let flags = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
+            || !directory.metadata().map_err(invalid)?.is_dir()
+        {
+            return Err(Fault::invalid("disk closure requires a readable directory descriptor"));
+        }
+        Ok(Archive { directory, received: None })
     }
 
     pub(crate) fn import(
@@ -601,20 +723,11 @@ impl Actor {
             || request.fd_table.len() != 1
             || descriptors.len() != 1
             || request.fd_table[0].resource_id != input.import_id
-            || request.fd_table[0].role != "closure_directory"
+            || (request.fd_table[0].role != "closure_directory"
+                && !(migration.is_some() && request.fd_table[0].role == STREAM_ROLE))
         {
             return Err(Fault::invalid(
                 "invalid disk closure import scope or descriptor",
-            ));
-        }
-        let archive = File::from(descriptors.into_iter().next().unwrap());
-        let flags = unsafe { libc::fcntl(archive.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
-            || !archive.metadata().map_err(invalid)?.is_dir()
-        {
-            return Err(Fault::invalid(
-                "disk closure requires a readable directory descriptor",
             ));
         }
         verify_migration(catalog, &input.import_id, migration.as_ref())?;
@@ -667,13 +780,18 @@ impl Actor {
                 "import requires the original Bundle and reader",
             ));
         }
+        let stream = request.fd_table[0].role == STREAM_ROLE;
+        let archive = self.archive(descriptors.into_iter().next().unwrap(), stream, &input, bundle)?;
         let (manifest, _) = backup_closure::load(
-            &archive,
+            &archive.directory,
             &input.worker_manifest_digest,
             bundle,
             &input.state_reader_id,
         )
         .map_err(invalid)?;
+        if let Some(received) = &archive.received {
+            received.check_manifest(&manifest)?;
+        }
         let capture = migration
             .as_ref()
             .and_then(|migration| migration.capture.as_ref());
@@ -730,24 +848,27 @@ impl Actor {
 }
 
 fn publish_capture(
-    directory: &File,
+    archive: &Archive,
     manifest: &Manifest,
     points: &std::path::Path,
     disks: BTreeMap<String, File>,
     cancel: &Cancel,
-) -> Result<VerifiedStatePoint> {
+) -> Result<(VerifiedStatePoint, u64, bool)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
     let prefix = format!("statepoints/{representation}/");
     let stage = tempfile::Builder::new().prefix(".migrate-point-").tempdir_in(points).map_err(invalid)?;
     let destination = points.join(representation);
-    if !destination.exists() {
+    let existing = destination.exists();
+    let moved = if existing { false } else { stage_received_point(archive, &prefix, manifest, stage.path(), representation)? };
+    let mut copied = 0;
+    if !existing && !moved {
         for (member, bytes) in manifest.members.iter().filter(|(name, _)| !name.starts_with("blocks/")) {
             cancel.check().map_err(invalid)?;
             let path = member.strip_prefix(&prefix).ok_or_else(|| invalid("unexpected migration StatePoint member"))?;
             // The backup member reader validates every relative component and
             // refuses symlinks. Check it before creating the destination path.
-            let source = backup_closure::open_member(directory, member).map_err(invalid)?;
+            let source = backup_closure::open_member(&archive.directory, member).map_err(invalid)?;
             let target = stage.path().join(representation).join(path);
             fs::create_dir_all(target.parent().ok_or_else(|| invalid("missing StatePoint member directory"))?).map_err(invalid)?;
             let output = OpenOptions::new().write(true).create_new(true).mode(0o400).open(target).map_err(invalid)?;
@@ -760,10 +881,10 @@ fn publish_capture(
             if io::copy(&mut source, &mut &output).map_err(invalid)? != *bytes {
                 return Err(invalid("StatePoint member changed during transfer"));
             }
+            copied += *bytes;
             output.sync_all().map_err(invalid)?;
         }
     }
-    let existing = destination.exists();
     let root = if existing { points } else { stage.path() };
     let stored = statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
         .map_err(invalid)?;
@@ -802,7 +923,27 @@ fn publish_capture(
         fs::rename(from, &destination).map_err(invalid)?;
         File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;
     }
-    Ok(VerifiedStatePoint { manifest: stored, manifest_digest, checkpoint, ram, disks: stamps })
+    Ok((VerifiedStatePoint { manifest: stored, manifest_digest, checkpoint, ram, disks: stamps }, copied, moved))
+}
+
+fn stage_received_point(archive: &Archive, prefix: &str, manifest: &Manifest, stage: &Path, representation: &str) -> Result<bool> {
+    let Some(received) = &archive.received else { return Ok(false) };
+    for (member, bytes) in manifest.members.iter().filter(|(name, _)| !name.starts_with("blocks/")) {
+        if !member.starts_with(prefix)
+            || backup_closure::open_member(&archive.directory, member).and_then(|file| file.metadata()).map_err(invalid)?.len() != *bytes
+        {
+            return Err(invalid("received StatePoint differs from its native member list"));
+        }
+    }
+    let parent = received.path().join("statepoints");
+    match fs::rename(parent.join(representation), stage.join(representation)) {
+        Ok(()) => {
+            File::open(parent).and_then(|dir| dir.sync_all()).map_err(invalid)?;
+            Ok(true)
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => Ok(false),
+        Err(error) => Err(invalid(error)),
+    }
 }
 
 impl Actor {
@@ -819,6 +960,22 @@ impl Actor {
             || !valid_digest(&input.worker_manifest_digest)
         {
             return Err(Fault::invalid("invalid disk closure release scope"));
+        }
+        if let Some(receiving) = self.receiving.as_mut().filter(|op| op.id == input.import_id) {
+            if receiving.bundle != bundle
+                || receiving.digest != attempt_digest(&input.closure_digest, &input.worker_manifest_digest)
+                || migration_id != Some(input.import_id.as_str())
+            {
+                return Err(conflict("release differs from the active migration receive"));
+            }
+            receiving.update();
+            if let ReceiveState::Reading(job) = &receiving.state {
+                job.cancel();
+                return Err(bulk_work::deferred());
+            }
+            // Drop any completed stage before acknowledging abort. No catalog
+            // pins or block publication have been admitted during this receive.
+            self.receiving.take();
         }
         let op = crate::managed::key(&input.import_id, KIND, 0);
         let record = catalog.operation(&op)?;

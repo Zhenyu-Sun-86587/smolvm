@@ -2926,6 +2926,8 @@ fn serve(
     private_dir(&objects)?;
     let statepoints = state.join("statepoints");
     private_dir(&statepoints)?;
+    let migration_intake = state.join("migration-receive");
+    private_dir(&migration_intake)?;
     let network_namespaces = state.join("network-namespaces");
     private_dir(&network_namespaces)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
@@ -2960,7 +2962,7 @@ fn serve(
         resize: Default::default(),
         bucket: crate::bucket_online::Actor::new(),
         backup_closures: Default::default(),
-        closure_imports: Default::default(),
+        closure_imports: crate::disk_closure_import::Actor::with_intake(&migration_intake)?,
     };
     worker.network.overlay().configure_catalog(&worker.catalog)?;
     worker

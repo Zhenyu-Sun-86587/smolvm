@@ -154,8 +154,16 @@ impl<T: Send + 'static> Job<T> {
         name: &str,
         work: impl FnOnce(&Cancel) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_timeout(name, MAX_AGE, work)
+    }
+
+    pub(crate) fn start_with_timeout(
+        name: &str,
+        timeout: Duration,
+        work: impl FnOnce(&Cancel) -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
         let (sender, result) = mpsc::sync_channel(1);
-        let cancel = Cancel::default();
+        let cancel = Cancel { deadline: Some(Instant::now() + timeout), ..Cancel::default() };
         let task_cancel = cancel.clone();
         std::thread::Builder::new()
             .name(name.into())

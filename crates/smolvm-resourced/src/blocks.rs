@@ -506,28 +506,52 @@ pub(crate) fn materialize_with(
             .open(dir_path.join("data"))
             .map_err(io_fault)?;
         initialize(&spec, &data)?;
-        let object = BlockObject {
-            backing_identity: backing_identity::recorded(&data).map_err(io_fault)?,
-            format: spec.format().into(),
-            spec,
-            verified_identity: None,
-        };
-        drop(data);
-        let marker = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir_path.join("descriptor.json"))
-            .map_err(io_fault)?;
-        let mut marker = marker;
-        serde_json::to_writer(&mut marker, &object).map_err(|e| io_fault(e.into()))?;
-        marker.write_all(b"\n").map_err(io_fault)?;
-        marker.sync_all().map_err(io_fault)?;
-        dir.sync_all().map_err(io_fault)?;
-        publish_directory(root, &staging, &object.spec.resource_id).map_err(io_fault)?;
-        Ok(object)
+        finish_object(root, &staging, &dir, &data, spec)
     }
+}
+
+/// Adopt a verified file from the Worker's own private migration intake.
+pub(crate) fn adopt_received(
+    root: &File,
+    operation_id: &str,
+    spec: &BlockSpec,
+    source: &File,
+) -> Result<Option<BlockObject>> {
+    if spec.mutable() {
+        return Err(Fault::invalid("only immutable received blocks may be adopted"));
+    }
+    let staging = staging_name(operation_id, &spec.resource_id);
+    let dir = staged_directory(root, &staging)?;
+    match std::fs::rename(fd_path(source).join("data"), fd_path(&dir).join("data")) {
+        Ok(()) => (),
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => return Ok(None),
+        Err(error) => return Err(io_fault(error)),
+    }
+    source.sync_all().map_err(io_fault)?;
+    let data = crate::worker::openat(&dir, "data", libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_fault)?;
+    finish_object(root, &staging, &dir, &data, spec.clone()).map(Some)
+}
+
+fn finish_object(root: &File, staging: &str, dir: &File, data: &File, spec: BlockSpec) -> Result<BlockObject> {
+    let object = BlockObject {
+        backing_identity: backing_identity::recorded(data).map_err(io_fault)?,
+        format: spec.format().into(),
+        spec,
+        verified_identity: None,
+    };
+    let mut marker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(fd_path(dir).join("descriptor.json"))
+        .map_err(io_fault)?;
+    serde_json::to_writer(&mut marker, &object).map_err(|e| io_fault(e.into()))?;
+    marker.write_all(b"\n").map_err(io_fault)?;
+    marker.sync_all().map_err(io_fault)?;
+    dir.sync_all().map_err(io_fault)?;
+    publish_directory(root, staging, &object.spec.resource_id).map_err(io_fault)?;
+    Ok(object)
 }
 
 pub(crate) fn discard_staged(root: &File, op: &str, spec: &BlockSpec) -> Result<()> {

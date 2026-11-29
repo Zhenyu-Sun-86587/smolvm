@@ -1,0 +1,281 @@
+//! Local transport from the Node to a Worker-owned migration staging directory.
+
+use crate::backup_closure::Manifest;
+use crate::bulk_work::Cancel;
+use crate::ipc::{Fault, Result, valid_digest};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, Type};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const HEADER_LIMIT: usize = 32 << 20;
+const MEMBER_LIMIT: u64 = 5 << 40;
+const PREFIX: &str = ".receive-";
+
+fn invalid(error: impl ToString) -> Fault {
+    Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string())
+}
+
+pub(super) fn clear_interrupted(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.file_name().to_string_lossy().starts_with(PREFIX) {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Member {
+    name: String,
+    bytes: u64,
+    digest: String,
+}
+
+pub(super) struct Received {
+    stage: tempfile::TempDir,
+    members: BTreeMap<String, Member>,
+    pub(super) written: u64,
+}
+
+impl Received {
+    pub(super) fn path(&self) -> &Path {
+        self.stage.path()
+    }
+
+    pub(super) fn check_manifest(&self, manifest: &Manifest) -> Result<()> {
+        for (name, member) in &self.members {
+            if name != "closure.json" && manifest.members.get(name) != Some(&member.bytes) {
+                return Err(invalid("stream member differs from the native closure"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_digest(&self, name: &str, bytes: u64, digest: &str) -> bool {
+        self.members
+            .get(name)
+            .is_some_and(|member| member.bytes == bytes && member.digest == digest)
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    let count = name.split('/').count();
+    (1..=8).contains(&count)
+        && name.split('/').all(|part| {
+            (1..=255).contains(&part.len())
+                && !matches!(part, "." | "..")
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        })
+}
+
+struct Stream<'a> {
+    socket: UnixStream,
+    cancel: &'a Cancel,
+}
+
+impl Read for Stream<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let until = Instant::now() + Duration::from_secs(45);
+        loop {
+            self.cancel.check()?;
+            match self.socket.read(out) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) && Instant::now() < until => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+pub(super) fn socket(descriptor: OwnedFd) -> Result<UnixStream> {
+    let socket = Socket::from(descriptor);
+    if socket.domain().map_err(invalid)? != Domain::UNIX
+        || socket.r#type().map_err(invalid)? != Type::STREAM
+        || !socket.peer_addr().map_err(invalid)?.is_unix()
+    {
+        return Err(invalid("migration input requires a connected Unix stream"));
+    }
+    let stream = UnixStream::from(OwnedFd::from(socket));
+    stream.set_nonblocking(false).map_err(invalid)?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(invalid)?;
+    Ok(stream)
+}
+
+pub(super) fn receive(
+    root: &Path,
+    socket: UnixStream,
+    native_digest: &str,
+    cancel: &Cancel,
+) -> Result<Received> {
+    let mut stream = Stream { socket, cancel };
+    let mut prefix = [0; 4];
+    stream.read_exact(&mut prefix).map_err(invalid)?;
+    let header_size = u32::from_be_bytes(prefix) as usize;
+    if header_size == 0 || header_size > HEADER_LIMIT {
+        return Err(invalid("invalid migration stream header length"));
+    }
+    let mut header = vec![0; header_size];
+    stream.read_exact(&mut header).map_err(invalid)?;
+    let members: Vec<Member> = serde_json::from_slice(&header).map_err(invalid)?;
+    if !members.windows(2).all(|pair| pair[0].name < pair[1].name)
+        || members
+            .iter()
+            .any(|m| !valid_name(&m.name) || m.bytes > MEMBER_LIMIT || !valid_digest(&m.digest))
+        || !members
+            .iter()
+            .any(|m| m.name == "closure.json" && m.digest == native_digest && m.bytes <= 16 << 20)
+    {
+        return Err(invalid(
+            "migration stream member scope differs from the request",
+        ));
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .tempdir_in(root)
+        .map_err(invalid)?;
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 256 << 10];
+    for member in &members {
+        let target = stage.path().join(&member.name);
+        let parent = target
+            .parent()
+            .ok_or_else(|| invalid("missing member parent"))?;
+        fs::create_dir_all(parent).map_err(invalid)?;
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(target)
+            .map_err(invalid)?;
+        let (mut remaining, mut digest) = (member.bytes, Sha256::new());
+        let sparse = member.name.starts_with("blocks/");
+        while remaining > 0 {
+            let length = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..length];
+            stream.read_exact(chunk).map_err(invalid)?;
+            digest.update(&*chunk);
+            if sparse && chunk.iter().all(|byte| *byte == 0) {
+                out.seek(SeekFrom::Current(length as i64))
+                    .map_err(invalid)?;
+            } else {
+                out.write_all(chunk).map_err(invalid)?;
+                written = written
+                    .checked_add(length as u64)
+                    .ok_or_else(|| invalid("stream size overflow"))?;
+            }
+            remaining -= length as u64;
+        }
+        if format!("sha256:{:x}", digest.finalize()) != member.digest {
+            return Err(invalid("migration stream member digest differs"));
+        }
+        if sparse {
+            out.set_len(member.bytes).map_err(invalid)?;
+        }
+        out.sync_all().map_err(invalid)?;
+    }
+    let mut end = [0];
+    stream.read_exact(&mut end).map_err(invalid)?;
+    if end != [0xa5] || stream.read(&mut end).map_err(invalid)? != 0 {
+        return Err(invalid("migration stream completion marker differs"));
+    }
+    Ok(Received {
+        stage,
+        members: members
+            .into_iter()
+            .map(|member| (member.name.clone(), member))
+            .collect(),
+        written,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::os::unix::fs::MetadataExt;
+
+    fn stage(root: &Path, disk: &[u8], end: &[u8]) -> Result<Received> {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let native = b"closure manifest";
+        let native_digest = format!("sha256:{:x}", Sha256::digest(native));
+        let header = serde_json::to_vec(&serde_json::json!([
+            {"name":"blocks/root/data","bytes":512,"digest":format!("sha256:{:x}", Sha256::digest([0;512]))},
+            {"name":"closure.json","bytes":native.len(),"digest":native_digest},
+        ])).unwrap();
+        writer
+            .write_all(&(header.len() as u32).to_be_bytes())
+            .unwrap();
+        writer.write_all(&header).unwrap();
+        writer.write_all(disk).unwrap();
+        writer.write_all(native).unwrap();
+        writer.write_all(end).unwrap();
+        drop(writer);
+        receive(root, reader, &native_digest, &Cancel::default())
+    }
+
+    #[test]
+    fn verified_sparse_block_moves_to_one_immutable_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let received = stage(root.path(), &[0; 512], &[0xa5]).unwrap();
+        assert_eq!(received.written, b"closure manifest".len() as u64);
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        let objects = File::open(objects).unwrap();
+        let source = received.path().join("blocks/root");
+        let inode = fs::metadata(source.join("data")).unwrap().ino();
+        let spec = crate::blocks::BlockSpec {
+            resource_id: "root".into(),
+            capacity_bytes: 512,
+            volume_id: None,
+            backing_id: None,
+            content_sha256: Some(format!("sha256:{:x}", Sha256::digest([0; 512]))),
+            sealed: false,
+        };
+        let object = crate::blocks::adopt_received(
+            &objects,
+            "transfer",
+            &spec,
+            &File::open(&source).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let final_file = crate::blocks::open_object(&objects, &object, false).unwrap();
+        let final_info = final_file.metadata().unwrap();
+        assert_eq!(
+            (final_info.ino(), final_info.nlink(), final_info.len()),
+            (inode, 1, 512)
+        );
+        assert!(!source.join("data").exists());
+    }
+
+    #[test]
+    fn incomplete_or_corrupt_stream_leaves_no_private_stage() {
+        let root = tempfile::tempdir().unwrap();
+        for (disk, end) in [
+            ([0; 512], &[][..]),
+            ([0; 512], &[0xa5, 0][..]),
+            ([1; 512], &[0xa5][..]),
+        ] {
+            let fault = stage(root.path(), &disk, end).err().unwrap();
+            assert_eq!(fault.code, "E_BACKUP_CLOSURE_INVALID");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+    }
+}
