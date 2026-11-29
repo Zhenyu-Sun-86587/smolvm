@@ -111,6 +111,8 @@ mod statepoint_store;
 #[cfg(target_os = "linux")]
 mod statepoints;
 #[cfg(target_os = "linux")]
+mod verified_digests;
+#[cfg(target_os = "linux")]
 mod worker;
 
 #[cfg(target_os = "linux")]

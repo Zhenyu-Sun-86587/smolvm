@@ -121,9 +121,36 @@ fn upgrades_both_version_30_capture_journals_without_losing_their_rows() {
             assert_eq!(journal.1.as_deref(), relay.then_some("access-old"));
             assert_eq!(journal.2, i64::from(cow));
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_backings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 41);
+            assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_digests", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
         }
     }
+}
+
+#[test]
+fn upgrades_version_41_catalog_to_42_with_empty_verified_block_digests() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("catalog.sqlite");
+    let old = Catalog::open(&path, "boot", "initial").unwrap();
+    old.db
+        .execute_batch("DROP TABLE verified_block_digests; PRAGMA user_version=41;")
+        .unwrap();
+    drop(old);
+    let upgraded = Catalog::open(&path, "boot", "after-upgrade").unwrap();
+    assert_eq!(
+        upgraded
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        upgraded
+            .db
+            .query_row("SELECT count(*) FROM verified_block_digests", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

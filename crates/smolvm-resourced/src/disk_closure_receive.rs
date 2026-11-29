@@ -3,6 +3,7 @@
 use crate::backup_closure::Manifest;
 use crate::bulk_work::Cancel;
 use crate::ipc::{Fault, Result, valid_digest};
+use crate::statepoint_store::{self, DiskStamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Socket, Type};
@@ -43,7 +44,7 @@ struct Member {
 
 pub(super) struct Received {
     stage: tempfile::TempDir,
-    members: BTreeMap<String, Member>,
+    members: BTreeMap<String, (Member, DiskStamp)>,
     pub(super) written: u64,
 }
 
@@ -53,7 +54,7 @@ impl Received {
     }
 
     pub(super) fn check_manifest(&self, manifest: &Manifest) -> Result<()> {
-        for (name, member) in &self.members {
+        for (name, (member, _)) in &self.members {
             if name != "closure.json" && manifest.members.get(name) != Some(&member.bytes) {
                 return Err(invalid("stream member differs from the native closure"));
             }
@@ -61,10 +62,11 @@ impl Received {
         Ok(())
     }
 
-    pub(super) fn has_digest(&self, name: &str, bytes: u64, digest: &str) -> bool {
+    pub(super) fn verified_stamp(&self, name: &str, bytes: u64, digest: &str) -> Option<&DiskStamp> {
         self.members
             .get(name)
-            .is_some_and(|member| member.bytes == bytes && member.digest == digest)
+            .filter(|(member, _)| member.bytes == bytes && member.digest == digest)
+            .map(|(_, stamp)| stamp)
     }
 }
 
@@ -152,6 +154,7 @@ pub(super) fn receive(
         .map_err(invalid)?;
     let mut written = 0u64;
     let mut buffer = vec![0u8; 256 << 10];
+    let mut stamps = Vec::with_capacity(members.len());
     for member in &members {
         let target = stage.path().join(&member.name);
         let parent = target
@@ -189,6 +192,7 @@ pub(super) fn receive(
             out.set_len(member.bytes).map_err(invalid)?;
         }
         out.sync_all().map_err(invalid)?;
+        stamps.push(statepoint_store::file_stamp(&out).map_err(invalid)?);
     }
     let mut end = [0];
     stream.read_exact(&mut end).map_err(invalid)?;
@@ -199,7 +203,8 @@ pub(super) fn receive(
         stage,
         members: members
             .into_iter()
-            .map(|member| (member.name.clone(), member))
+            .zip(stamps)
+            .map(|(member, stamp)| (member.name.clone(), (member, stamp)))
             .collect(),
         written,
     })
@@ -240,23 +245,31 @@ mod tests {
         let objects = File::open(objects).unwrap();
         let source = received.path().join("blocks/root");
         let inode = fs::metadata(source.join("data")).unwrap().ino();
+        let digest = format!("sha256:{:x}", Sha256::digest([0; 512]));
         let spec = crate::blocks::BlockSpec {
             resource_id: "root".into(),
             capacity_bytes: 512,
             volume_id: None,
             backing_id: None,
-            content_sha256: Some(format!("sha256:{:x}", Sha256::digest([0; 512]))),
+            content_sha256: Some(digest.clone()),
             sealed: false,
         };
-        let object = crate::blocks::adopt_received(
+        let stamp = received.verified_stamp("blocks/root/data", 512, &digest);
+        assert!(stamp.is_some());
+        let (object, adopted_stamp) = crate::blocks::adopt_received(
             &objects,
             "transfer",
             &spec,
             &File::open(&source).unwrap(),
+            stamp,
         )
         .unwrap()
         .unwrap();
         let final_file = crate::blocks::open_object(&objects, &object, false).unwrap();
+        assert_eq!(
+            adopted_stamp,
+            Some(statepoint_store::file_stamp(&final_file).unwrap())
+        );
         let final_info = final_file.metadata().unwrap();
         assert_eq!(
             (final_info.ino(), final_info.nlink(), final_info.len()),

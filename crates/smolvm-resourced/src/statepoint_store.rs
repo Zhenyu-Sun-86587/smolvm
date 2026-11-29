@@ -2,14 +2,16 @@
 
 use crate::catalog::Execution;
 use crate::statepoint_capture::{Capture, Device, Export, KernelCapture, MAX_CHECKPOINT_BYTES};
+use crate::verified_digests::VerifiedDigest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smolvm_checkpoint::{Writer, format::PackManifest, store::{self, ChunkedFile}};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Instant;
 
 const MANIFEST: &str = "CaptureManifest.json";
 const CHECKPOINT: &str = "checkpoint.bin";
@@ -154,28 +156,41 @@ impl Manifest {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    changed: (i64, i64),
-    modified: (i64, i64),
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) bytes: u64,
+    pub(crate) changed: (i64, i64),
+    pub(crate) modified: (i64, i64),
+}
+
+#[derive(Debug)]
+pub(crate) struct ComputedDiskDigest {
+    pub resource_id: String,
+    pub bytes: u64,
+    pub digest: String,
+    pub stamp: DiskStamp,
+}
+
+pub(crate) fn file_stamp(file: &File) -> io::Result<DiskStamp> {
+    let meta = file.metadata()?;
+    Ok(DiskStamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        bytes: meta.len(),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+    })
 }
 
 pub(crate) fn disk_stamps(
     disks: &BTreeMap<String, File>,
 ) -> io::Result<BTreeMap<String, DiskStamp>> {
-    disks.iter().map(|(id, file)| {
-        let meta = file.metadata()?;
-        Ok((id.clone(), DiskStamp {
-            device: meta.dev(),
-            inode: meta.ino(),
-            bytes: meta.len(),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-        }))
-    }).collect()
+    disks
+        .iter()
+        .map(|(id, file)| Ok((id.clone(), file_stamp(file)?)))
+        .collect()
 }
 
 fn digest(data: &[u8]) -> String {
@@ -186,32 +201,96 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn disk_digests(
+fn can_reuse_verified_disk(file: &File, proof: &VerifiedDigest) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o7777 != 0o400
+        || meta.nlink() != 1
+        || meta.len() != proof.bytes
+    {
+        return Ok(false);
+    }
+    Ok(file_stamp(file)? == proof.stamp)
+}
+
+fn hash_file_streaming(
+    file: &mut File,
+    cancel: Option<&crate::bulk_work::Cancel>,
+) -> io::Result<(u64, String)> {
+    file.rewind()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 256 << 10];
+    let mut bytes = 0u64;
+    loop {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes = bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| invalid("captured disk length overflow"))?;
+    }
+    Ok((bytes, format!("sha256:{:x}", hasher.finalize())))
+}
+
+fn disk_digests_verified(
     disks: BTreeMap<String, File>,
     flush: bool,
     cancel: Option<&crate::bulk_work::Cancel>,
-) -> io::Result<Vec<DiskAsset>> {
-    disks
-        .into_iter()
-        .map(|(resource_id, mut file)| {
-            if flush {
-                file.sync_all()?;
+    verified: &BTreeMap<String, VerifiedDigest>,
+    stage: &str,
+) -> io::Result<(Vec<DiskAsset>, Vec<ComputedDiskDigest>)> {
+    let start = Instant::now();
+    let mut assets = Vec::with_capacity(disks.len());
+    let mut computed = Vec::new();
+    let (mut hashed_count, mut hashed_bytes, mut reused_count, mut reused_bytes) =
+        (0usize, 0u64, 0usize, 0u64);
+    for (resource_id, mut file) in disks {
+        if flush {
+            file.sync_all()?;
+        }
+        if let Some(proof) = verified.get(&resource_id) {
+            if can_reuse_verified_disk(&file, proof)? {
+                reused_count += 1;
+                reused_bytes = reused_bytes.saturating_add(proof.bytes);
+                assets.push(DiskAsset {
+                    resource_id,
+                    bytes: proof.bytes,
+                    digest: proof.digest.clone(),
+                });
+                continue;
             }
-            let mut digest = Sha256::new();
-            let bytes = match cancel {
-                Some(cancel) => io::copy(&mut cancel.reader(&mut file), &mut digest)?,
-                None => io::copy(&mut file, &mut digest)?,
-            };
-            if bytes != file.metadata()?.len() {
-                return Err(invalid("captured disk length changed"));
-            }
-            Ok(DiskAsset {
-                resource_id,
-                bytes,
-                digest: format!("sha256:{:x}", digest.finalize()),
-            })
-        })
-        .collect()
+        }
+        let before = file_stamp(&file)?;
+        let (bytes, digest) = hash_file_streaming(&mut file, cancel)?;
+        let after = file_stamp(&file)?;
+        if bytes != after.bytes || before != after {
+            return Err(invalid("captured disk length or metadata changed"));
+        }
+        hashed_count += 1;
+        hashed_bytes = hashed_bytes.saturating_add(bytes);
+        computed.push(ComputedDiskDigest {
+            resource_id: resource_id.clone(),
+            bytes,
+            digest: digest.clone(),
+            stamp: after,
+        });
+        assets.push(DiskAsset {
+            resource_id,
+            bytes,
+            digest,
+        });
+    }
+    eprintln!(
+        "resourced disk_digests stage={stage} hashed_count={hashed_count} hashed_bytes={hashed_bytes} reused_count={reused_count} reused_bytes={reused_bytes} duration_us={}",
+        start.elapsed().as_micros(),
+    );
+    Ok((assets, computed))
 }
 
 struct RamReader<'a> {
@@ -264,9 +343,10 @@ pub(crate) fn write_native(
     commit_id: String,
     capture: Capture,
     disks: BTreeMap<String, File>,
+    verified: &BTreeMap<String, VerifiedDigest>,
     mountinfo: Option<Vec<u8>>,
-) -> io::Result<Manifest> {
-    write(
+) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
+    write_verified(
         directory,
         point,
         required_bundle,
@@ -274,10 +354,12 @@ pub(crate) fn write_native(
         &capture.checkpoint,
         &mut RamReader::new(&capture),
         disks,
+        verified,
         mountinfo,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn write(
     directory: &Path,
     point: Point,
@@ -288,6 +370,32 @@ pub(crate) fn write(
     disks: BTreeMap<String, File>,
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<Manifest> {
+    let (manifest, _) = write_verified(
+        directory,
+        point,
+        required_bundle,
+        commit_id,
+        checkpoint,
+        ram,
+        disks,
+        &BTreeMap::new(),
+        mountinfo,
+    )?;
+    Ok(manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_verified(
+    directory: &Path,
+    point: Point,
+    required_bundle: String,
+    commit_id: String,
+    checkpoint: &[u8],
+    ram: &mut impl Read,
+    disks: BTreeMap<String, File>,
+    verified: &BTreeMap<String, VerifiedDigest>,
+    mountinfo: Option<Vec<u8>>,
+) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
     point.validate_checkpoint(checkpoint)?;
     let staging = tempfile::Builder::new()
         .prefix(".statepoint-")
@@ -315,13 +423,14 @@ pub(crate) fn write(
     );
     writer.finish(staging.path(), index_manifest, vec![cpu, ram])?;
     drop(writer);
+    let (disk_assets, computed) = disk_digests_verified(disks, true, None, verified, "export")?;
     let manifest = Manifest {
         schema: "CaptureManifest/1".into(),
         closure_digest: digest(&serde_json::to_vec(&point)?),
         chunk_index_digest: store::index_digest(staging.path())?,
         encoding: "smolvm-checkpoint-zstd-sha256-v1".into(),
         durability: "durable".into(),
-        disk_assets: disk_digests(disks, true, None)?,
+        disk_assets,
         statepoint: point,
         required_bundle,
         commit_id,
@@ -341,7 +450,7 @@ pub(crate) fn write(
         staging.path(),
         &directory.join(&manifest.statepoint.representation_id),
     )?;
-    Ok(manifest)
+    Ok((manifest, computed))
 }
 
 pub(crate) fn read(
@@ -374,6 +483,7 @@ pub(crate) fn read(
     Ok(manifest)
 }
 
+#[cfg(test)]
 pub(crate) fn materialize(
     directory: &Path,
     manifest: &Manifest,
@@ -419,17 +529,36 @@ pub(crate) fn materialize_in(
     disks: BTreeMap<String, File>,
     scratch_dir: &Path,
 ) -> io::Result<(File, File)> {
-    materialize_in_with_cancel(directory, manifest, disks, scratch_dir, None)
+    let (checkpoint, memory, _) = materialize_in_with_cancel(
+        directory,
+        manifest,
+        disks,
+        scratch_dir,
+        None,
+        &BTreeMap::new(),
+        "materialize",
+    )?;
+    Ok((checkpoint, memory))
 }
 
-pub(crate) fn materialize_in_cancelled(
+pub(crate) fn materialize_in_verified(
     directory: &Path,
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
     scratch_dir: &Path,
     cancel: &crate::bulk_work::Cancel,
-) -> io::Result<(File, File)> {
-    materialize_in_with_cancel(directory, manifest, disks, scratch_dir, Some(cancel))
+    verified: &BTreeMap<String, VerifiedDigest>,
+    stage: &str,
+) -> io::Result<(File, File, Vec<ComputedDiskDigest>)> {
+    materialize_in_with_cancel(
+        directory,
+        manifest,
+        disks,
+        scratch_dir,
+        Some(cancel),
+        verified,
+        stage,
+    )
 }
 
 fn materialize_in_with_cancel(
@@ -438,8 +567,11 @@ fn materialize_in_with_cancel(
     disks: BTreeMap<String, File>,
     scratch_dir: &Path,
     cancel: Option<&crate::bulk_work::Cancel>,
-) -> io::Result<(File, File)> {
-    if disk_digests(disks, false, cancel)? != manifest.disk_assets {
+    verified: &BTreeMap<String, VerifiedDigest>,
+    stage: &str,
+) -> io::Result<(File, File, Vec<ComputedDiskDigest>)> {
+    let (assets, computed) = disk_digests_verified(disks, false, cancel, verified, stage)?;
+    if assets != manifest.disk_assets {
         return Err(invalid("StatePoint disk generation length or hash changed"));
     }
     let artifact = directory.join(&manifest.statepoint.representation_id);
@@ -466,7 +598,7 @@ fn materialize_in_with_cancel(
             "materialized checkpoint or RAM layout differs from StatePoint",
         ));
     }
-    Ok((File::open(output.join(CHECKPOINT))?, memory))
+    Ok((File::open(output.join(CHECKPOINT))?, memory, computed))
 }
 
 /// An interrupted publication can replay only once every dependency is read
@@ -477,7 +609,15 @@ pub(crate) fn verify_replay(
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
 ) -> io::Result<()> {
-    let _ = materialize(directory, manifest, disks)?;
+    let _ = materialize_in_with_cancel(
+        directory,
+        manifest,
+        disks,
+        directory,
+        None,
+        &BTreeMap::new(),
+        "replay",
+    )?;
     fs::File::open(directory)?.sync_all()
 }
 
@@ -586,7 +726,11 @@ mod tests {
 
         if let Some(proof) = proof {
             use rusqlite::{params, Connection};
-            let catalog = Catalog { db: Connection::open_in_memory().unwrap(), capture_wakeup: false };
+            let catalog = Catalog {
+                db: Connection::open_in_memory().unwrap(),
+                capture_wakeup: false,
+                verified_digests: Default::default(),
+            };
             catalog.db.execute_batch(
                 "CREATE TABLE managed_blocks(resource_id TEXT PRIMARY KEY, backing_identity TEXT);
                  CREATE TABLE resources(resource_id TEXT PRIMARY KEY, immutable INTEGER, state TEXT);"
@@ -614,5 +758,115 @@ mod tests {
             blocks::open_object(&root, &object, false).unwrap();
         }
         assert_eq!(committed, manifest.digest().unwrap());
+    }
+
+    #[test]
+    fn verified_disk_digest_reuses_exact_stamp_and_falls_back_on_tamper() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk_path = temp.path().join("disk.raw");
+        let data = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&disk_path)
+            .unwrap();
+        data.write_all_at(&[0x42u8; 4096], 0).unwrap();
+        data.set_permissions(fs::Permissions::from_mode(0o400)).unwrap();
+        data.sync_all().unwrap();
+        let stamp = file_stamp(&data).unwrap();
+        let expected_digest = digest(&[0x42u8; 4096]);
+
+        let checkpoint = b"checkpoint";
+        let point = Point {
+            schema: "StatePoint/1".into(),
+            capture_id: "point-reuse".into(),
+            representation_id: "artifact-reuse".into(),
+            incarnation_id: "source".into(),
+            execution_epoch: 1,
+            source_ram_digest: digest(b"ram-layout"),
+            checkpoint_digest: digest(checkpoint),
+            checkpoint_bytes: checkpoint.len() as u64,
+            capture_anchor: "anchor".into(),
+            helper_digest: digest(b"helper"),
+            regions: vec![Region { gpa: 0, length: 4096 }],
+            devices: Vec::new(),
+            disk_generations: vec!["disk".into()],
+        };
+        let verified = BTreeMap::from([(
+            "disk".to_string(),
+            VerifiedDigest {
+                resource_id: "disk".into(),
+                bytes: 4096,
+                digest: expected_digest.clone(),
+                stamp: stamp.clone(),
+            },
+        )]);
+
+        // Export reuses verified digest -> computed (hashed) list is empty.
+        let ro = File::open(&disk_path).unwrap();
+        let (manifest, computed) = write_verified(
+            temp.path(),
+            point.clone(),
+            digest(b"bundle"),
+            "commit".into(),
+            checkpoint,
+            &mut io::repeat(0),
+            BTreeMap::from([("disk".to_string(), ro)]),
+            &verified,
+            None,
+        )
+        .unwrap();
+        assert!(computed.is_empty());
+        assert_eq!(manifest.disk_assets[0].digest, expected_digest);
+
+        // Materialize reuses verified digest -> computed list is empty.
+        let ro = File::open(&disk_path).unwrap();
+        let (_, _, mat_computed) = materialize_in_verified(
+            temp.path(),
+            &manifest,
+            BTreeMap::from([("disk".to_string(), ro)]),
+            temp.path(),
+            &crate::bulk_work::Cancel::default(),
+            &verified,
+            "import",
+        )
+        .unwrap();
+        assert!(mat_computed.is_empty());
+
+        // Missing proof -> falls back to full SHA-256 and returns computed entry.
+        let ro = File::open(&disk_path).unwrap();
+        let (_, _, fallback_computed) = materialize_in_verified(
+            temp.path(),
+            &manifest,
+            BTreeMap::from([("disk".to_string(), ro)]),
+            temp.path(),
+            &crate::bulk_work::Cancel::default(),
+            &BTreeMap::new(),
+            "restore",
+        )
+        .unwrap();
+        assert_eq!(fallback_computed.len(), 1);
+        assert_eq!(fallback_computed[0].digest, expected_digest);
+
+        // Tamper in-place (chmod 600 -> write -> chmod 400): stamp changes even
+        // though the caller passes the stale VerifiedDigest -> falls back to
+        // full SHA-256 and rejects with InvalidData.
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let rw = OpenOptions::new().read(true).write(true).open(&disk_path).unwrap();
+        rw.write_all_at(b"corrupt", 0).unwrap();
+        drop(rw);
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let ro = File::open(&disk_path).unwrap();
+        let err = materialize_in_verified(
+            temp.path(),
+            &manifest,
+            BTreeMap::from([("disk".to_string(), ro)]),
+            temp.path(),
+            &crate::bulk_work::Cancel::default(),
+            &verified,
+            "import",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

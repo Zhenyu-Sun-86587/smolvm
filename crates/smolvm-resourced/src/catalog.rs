@@ -168,6 +168,7 @@ pub struct WriterSet {
 pub struct Catalog {
     pub(crate) db: Connection,
     pub(crate) capture_wakeup: bool,
+    pub(crate) verified_digests: crate::verified_digests::Cache,
 }
 
 fn conflict(code: &'static str, message: &str) -> Fault {
@@ -328,7 +329,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=41 => {
+            1..=42 => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -466,12 +467,17 @@ impl Catalog {
         tx.execute_batch(include_str!("schema_migration_network.sql"))?;
         tx.execute_batch(include_str!("schema_migration_volume_returns.sql"))?;
         tx.execute_batch(include_str!("schema_migration_prewarm.sql"))?;
+        tx.execute_batch(include_str!("schema_verified_block_digests.sql"))?;
         if version < 37 {
             tx.execute_batch(include_str!("schema_boot_environment.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 41)?;
+        tx.pragma_update(None, "user_version", 42)?;
         tx.commit()?;
-        Ok(Self { db, capture_wakeup: true })
+        Ok(Self {
+            db,
+            capture_wakeup: true,
+            verified_digests: Default::default(),
+        })
     }
 
     pub fn health(&self) -> Result<Value> {
@@ -1374,7 +1380,9 @@ impl Catalog {
             "UPDATE resources SET state='deleting',revision=revision+1 WHERE resource_id=?",
             [id],
         )?;
+        tx.execute("DELETE FROM verified_block_digests WHERE resource_id=?", [id])?;
         tx.commit()?;
+        self.verified_digests.remove(id);
         self.resource(id)
     }
 
@@ -1403,9 +1411,11 @@ impl Catalog {
             "UPDATE resources SET state='deleted',revision=revision+1 WHERE resource_id=?",
             [id],
         )?;
+        tx.execute("DELETE FROM verified_block_digests WHERE resource_id=?", [id])?;
         tx.execute("DELETE FROM resource_edges WHERE owner_resource_id=?", [id])?;
         tx.execute("UPDATE fd_transfers SET state='collected' WHERE resource_id=? AND state='committed'", [id])?;
         tx.commit()?;
+        self.verified_digests.remove(id);
         self.resource(id)
     }
 

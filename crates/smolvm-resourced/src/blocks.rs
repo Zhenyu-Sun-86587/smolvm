@@ -469,7 +469,24 @@ pub fn create(
     }
 
     let object = materialize(root, &operation.operation_id, spec, source, parent.as_ref())?;
-    catalog.commit_block(&operation.operation_id, &object)
+    let resource = catalog.commit_block(&operation.operation_id, &object)?;
+    if importing {
+        if let Some(digest) = object.spec.content_sha256.as_deref() {
+            if let Ok(file) = open_object(root, &object, false) {
+                let _ = crate::verified_digests::record(
+                    catalog,
+                    root,
+                    &object,
+                    &file,
+                    &operation.bundle_digest,
+                    object.spec.capacity_bytes,
+                    digest,
+                    true,
+                );
+            }
+        }
+    }
+    Ok(resource)
 }
 
 pub(crate) fn materialize(
@@ -516,10 +533,28 @@ pub(crate) fn adopt_received(
     operation_id: &str,
     spec: &BlockSpec,
     source: &File,
-) -> Result<Option<BlockObject>> {
+    expected_stamp: Option<&crate::statepoint_store::DiskStamp>,
+) -> Result<Option<(BlockObject, Option<crate::statepoint_store::DiskStamp>)>> {
     if spec.mutable() {
         return Err(Fault::invalid("only immutable received blocks may be adopted"));
     }
+    let pre_verified = expected_stamp.and_then(|expected| {
+        let before = crate::worker::openat(source, "data", libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+        let meta = before.metadata().ok()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o400
+            || meta.nlink() != 1
+        {
+            return None;
+        }
+        let live = crate::statepoint_store::file_stamp(&before).ok()?;
+        if &live != expected {
+            return None;
+        }
+        let durable = backing_identity::durable(&before).ok()?;
+        Some((live, durable))
+    });
     let staging = staging_name(operation_id, &spec.resource_id);
     let dir = staged_directory(root, &staging)?;
     match std::fs::rename(fd_path(source).join("data"), fd_path(&dir).join("data")) {
@@ -529,7 +564,33 @@ pub(crate) fn adopt_received(
     }
     source.sync_all().map_err(io_fault)?;
     let data = crate::worker::openat(&dir, "data", libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_fault)?;
-    finish_object(root, &staging, &dir, &data, spec.clone()).map(Some)
+    let post_stamp = pre_verified.and_then(|(before, before_durable)| {
+        let meta = data.metadata().ok()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o400
+            || meta.nlink() != 1
+            || !backing_identity::same_mount(root, &data, &meta).ok()?
+        {
+            return None;
+        }
+        let after = crate::statepoint_store::file_stamp(&data).ok()?;
+        let after_durable = backing_identity::durable(&data).ok()?;
+        // rename(2) updates ctime, while device, inode, size, mtime, and durable
+        // kernel handle must stay identical to the pre-rename verified file.
+        if after.device == before.device
+            && after.inode == before.inode
+            && after.bytes == before.bytes
+            && after.modified == before.modified
+            && after_durable == before_durable
+        {
+            Some(after)
+        } else {
+            None
+        }
+    });
+    let object = finish_object(root, &staging, &dir, &data, spec.clone())?;
+    Ok(Some((object, post_stamp)))
 }
 
 fn finish_object(root: &File, staging: &str, dir: &File, data: &File, spec: BlockSpec) -> Result<BlockObject> {

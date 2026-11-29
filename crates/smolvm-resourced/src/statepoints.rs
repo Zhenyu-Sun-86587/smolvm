@@ -69,7 +69,12 @@ pub(crate) struct Prepared {
 }
 
 type Materialized = (String, File, File);
-type VerifiedRestore = (Materialized, Vec<VerifiedBacking>);
+type ExportOutcome = (Manifest, Vec<statepoint_store::ComputedDiskDigest>);
+type VerifiedRestore = (
+    Materialized,
+    Vec<VerifiedBacking>,
+    Vec<statepoint_store::ComputedDiskDigest>,
+);
 
 struct RestoreJob {
     thread: JoinHandle<io::Result<VerifiedRestore>>,
@@ -84,7 +89,7 @@ struct ImportedRestore {
 
 pub(crate) struct StatePoints {
     directory: PathBuf,
-    exports: HashMap<String, JoinHandle<io::Result<Manifest>>>,
+    exports: HashMap<String, JoinHandle<io::Result<ExportOutcome>>>,
     restores: HashMap<String, RestoreJob>,
     prepared: Option<(String, Materialized)>,
     imported: Option<ImportedRestore>,
@@ -261,7 +266,8 @@ impl StatePoints {
         let capture = statepoint_capture::acquire(&endpoint, &export)?;
         let disks =
             statepoint_capture::disk_roots(catalog, objects, &operation, source, &export, &capture.devices)?;
-        let opened = statepoint_capture::open_disks(catalog, objects, &disks)?;
+        let (opened, verified_disks) =
+            statepoint_capture::open_disks_verified(catalog, objects, &disks, &operation.bundle_digest)?;
         let point = Point::new(source, &export, &capture, disks);
         let record = match prior {
             Some(prior) if prior.point == point => {
@@ -287,7 +293,16 @@ impl StatePoints {
         let job = thread::Builder::new()
             .name("statepoint-export".into())
             .spawn(move || {
-                statepoint_store::write_native(&directory, point, bundle, commit_id, capture, opened, mounts)
+                statepoint_store::write_native(
+                    &directory,
+                    point,
+                    bundle,
+                    commit_id,
+                    capture,
+                    opened,
+                    &verified_disks,
+                    mounts,
+                )
             })
             .map_err(host_io)?;
         self.exports.insert(export.capture_id, job);
@@ -349,7 +364,12 @@ impl StatePoints {
         if let Some(endpoint) = endpoint {
             endpoint.command(&format!("CAPTURE_KERNEL_IMPORTED {} {}", export.session, export.hold_token))?;
         }
-        let opened = statepoint_capture::open_disks(catalog, objects, &record.point.disk_generations)?;
+        let (opened, verified_disks) = statepoint_capture::open_disks_verified(
+            catalog,
+            objects,
+            &record.point.disk_generations,
+            &operation.bundle_digest,
+        )?;
         let (receipt, mut ram) = kernel_mm_anchor::open_export(catalog, &operation.operation_id, &export.capture_id)?;
         if receipt.layout_digest != record.point.source_ram_digest {
             return Err(integrity(io::Error::other("kernel CoW StatePoint layout changed")));
@@ -358,8 +378,17 @@ impl StatePoints {
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let job = thread::Builder::new().name("statepoint-export".into()).spawn(move || {
-            statepoint_store::write(&directory, point, operation.bundle_digest, operation.operation_id,
-                &checkpoint, &mut ram, opened, mounts)
+            statepoint_store::write_verified(
+                &directory,
+                point,
+                operation.bundle_digest,
+                operation.operation_id,
+                &checkpoint,
+                &mut ram,
+                opened,
+                &verified_disks,
+                mounts,
+            )
         }).map_err(host_io)?;
         self.exports.insert(export.capture_id, job);
         Ok(record)
@@ -394,12 +423,12 @@ impl StatePoints {
             return Ok(record);
         }
         let capture_id = &record.export.capture_id;
-        let manifest = if let Some(job) = self.exports.get(capture_id) {
+        let (manifest, computed) = if let Some(job) = self.exports.get(capture_id) {
             if !job.is_finished() {
                 return Ok(record);
             }
             match self.exports.remove(capture_id).unwrap().join() {
-                Ok(Ok(manifest)) => manifest,
+                Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
                     return catalog.statepoint_export_failure(&record, &error.to_string());
                 }
@@ -424,7 +453,7 @@ impl StatePoints {
                     )?;
                     statepoint_store::verify_replay(&self.directory, &manifest, disks)
                         .map_err(integrity)?;
-                    manifest
+                    (manifest, Vec::new())
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     crate::kernel_mm_anchor::require_volatile_export(catalog, capture_id)?;
@@ -434,7 +463,19 @@ impl StatePoints {
             }
         };
         let digest = manifest.digest().map_err(host_io)?;
-        catalog.publish_statepoint(&record, &manifest, &digest)
+        let published = catalog.publish_statepoint(&record, &manifest, &digest)?;
+        for item in &computed {
+            crate::verified_digests::record_if_unchanged(
+                catalog,
+                objects,
+                &item.resource_id,
+                &operation.bundle_digest,
+                &item.stamp,
+                item.bytes,
+                &item.digest,
+            );
+        }
+        Ok(published)
     }
 
     pub fn complete_exports(
@@ -565,7 +606,7 @@ impl StatePoints {
             if !job.thread.is_finished() {
                 return Ok(json!({"phase":"preparing", "capture_id":input.capture_id}));
             }
-            let (materialized, proofs) = self
+            let (materialized, proofs, computed) = self
                 .restores
                 .remove(&input.capture_id)
                 .unwrap()
@@ -574,6 +615,17 @@ impl StatePoints {
                 .map_err(|_| Fault::new("E_HOST_IO", "StatePoint materialization worker exited"))?
                 .map_err(integrity)?;
             catalog.commit_verified_backings(&proofs).map_err(statepoint_backing_fault)?;
+            for item in &computed {
+                crate::verified_digests::record_if_unchanged(
+                    catalog,
+                    objects,
+                    &item.resource_id,
+                    &source.bundle_digest,
+                    &item.stamp,
+                    item.bytes,
+                    &item.digest,
+                );
+            }
             self.prepared = Some((input.capture_id, materialized));
             return Ok(ready);
         }
@@ -606,8 +658,8 @@ impl StatePoints {
             return Err(limits());
         }
         let directory = self.directory.clone();
-        let (disks, proofs) = statepoint_capture::open_restore_disks(
-            catalog, objects, &record.point.disk_generations,
+        let (disks, proofs, verified_disks) = statepoint_capture::open_restore_disks(
+            catalog, objects, &record.point.disk_generations, &source.bundle_digest,
         ).map_err(statepoint_backing_fault)?;
         let cancel = Cancel::without_deadline();
         let task_cancel = cancel.clone();
@@ -628,15 +680,15 @@ impl StatePoints {
                     ));
                 }
                 let start = Instant::now();
-                let (checkpoint, ram) = statepoint_store::materialize_in_cancelled(
-                    &directory, &manifest, disks, &directory, &task_cancel,
+                let (checkpoint, ram, computed) = statepoint_store::materialize_in_verified(
+                    &directory, &manifest, disks, &directory, &task_cancel, &verified_disks, "restore",
                 )?;
                 eprintln!(
                     "resourced statepoint materialized capture={} stage=restore duration_us={} disk_bytes={} ram_bytes={}",
                     record.point.capture_id, start.elapsed().as_micros(), manifest.disk_hash_bytes(),
                     record.point.memory_bytes()?,
                 );
-                Ok(((digest, checkpoint, ram), proofs))
+                Ok(((digest, checkpoint, ram), proofs, computed))
             })
             .map_err(host_io)?;
         self.restores.insert(input.capture_id.clone(), RestoreJob { thread, cancel });

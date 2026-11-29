@@ -6,6 +6,7 @@ use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
 use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
 use crate::statepoint_store::{self, DiskStamp};
+use crate::verified_digests::{self, VerifiedDigest};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -268,6 +269,7 @@ struct Cleaning {
 
 struct Prepared {
     objects: Vec<BlockObject>,
+    verified_to_record: Vec<VerifiedDigest>,
     capture: Option<(Manifest, VerifiedStatePoint)>,
 }
 
@@ -289,6 +291,7 @@ struct Plan {
     objects: File,
     manifest: Manifest,
     existing: Vec<BlockObject>,
+    verified_existing: BTreeMap<String, VerifiedDigest>,
     incoming: Vec<BlockSpec>,
     operation: String,
     migration: Option<MigrationCapture>,
@@ -296,17 +299,51 @@ struct Plan {
 
 impl Plan {
     fn execute(self, cancel: &Cancel) -> Result<Prepared> {
+        let mut verified_to_record = Vec::new();
+        let mut verified_for_capture = self.verified_existing.clone();
         if self.migration.is_none() {
+            let (mut hashed_count, mut hashed_bytes, mut reused_count, mut reused_bytes) =
+                (0usize, 0u64, 0usize, 0u64);
             for object in &self.existing {
                 cancel.check().map_err(invalid)?;
                 let id = &object.spec.resource_id;
-                verify_bytes(
-                    blocks::open_object(&self.objects, object, false)?,
-                    None,
-                    self.manifest.members[&format!("blocks/{id}/data")],
-                    &self.manifest.block_digests[id],
-                    cancel,
-                )?;
+                let bytes = self.manifest.members[&format!("blocks/{id}/data")];
+                let digest = &self.manifest.block_digests[id];
+                let file = blocks::open_object(&self.objects, object, false)?;
+                let reused = self
+                    .verified_existing
+                    .get(id)
+                    .is_some_and(|proof| {
+                        proof.bytes == bytes
+                            && proof.digest == *digest
+                            && statepoint_store::file_stamp(&file)
+                                .is_ok_and(|live| live == proof.stamp)
+                    });
+                if reused {
+                    reused_count += 1;
+                    reused_bytes = reused_bytes.saturating_add(bytes);
+                    continue;
+                }
+                let before = statepoint_store::file_stamp(&file).map_err(invalid)?;
+                verify_bytes(file, None, bytes, digest, cancel)?;
+                let reopened = blocks::open_object(&self.objects, object, false)?;
+                let after = statepoint_store::file_stamp(&reopened).map_err(invalid)?;
+                if before != after {
+                    return Err(invalid("existing disk changed during verification"));
+                }
+                hashed_count += 1;
+                hashed_bytes = hashed_bytes.saturating_add(bytes);
+                verified_to_record.push(VerifiedDigest {
+                    resource_id: id.clone(),
+                    bytes,
+                    digest: digest.clone(),
+                    stamp: after,
+                });
+            }
+            if !self.existing.is_empty() {
+                eprintln!(
+                    "resourced existing_block_digests hashed_count={hashed_count} hashed_bytes={hashed_bytes} reused_count={reused_count} reused_bytes={reused_bytes}",
+                );
             }
         }
         let (mut disk_copy, mut disk_moves) = (0, 0);
@@ -316,27 +353,45 @@ impl Plan {
             let name = format!("blocks/{}/data", spec.resource_id);
             let bytes = self.manifest.members[&name];
             let digest = &self.manifest.block_digests[&spec.resource_id];
-            let object = if let Some(published) = blocks::read_published(&self.objects, &spec)? {
-                verify_bytes(
-                    blocks::open_object(&self.objects, &published, false)?,
-                    None,
-                    bytes,
-                    digest,
-                    cancel,
-                )?;
+            let (object, verified_stamp) = if let Some(published) = blocks::read_published(&self.objects, &spec)? {
+                let file = blocks::open_object(&self.objects, &published, false)?;
+                let before = statepoint_store::file_stamp(&file).map_err(invalid)?;
+                verify_bytes(file, None, bytes, digest, cancel)?;
                 // Re-sync the parent after replay of a pre-catalog publication.
                 self.objects.sync_all().map_err(invalid)?;
-                published
-            } else if let Some(object) = adopt_block(&self.archive, &self.objects, &self.operation, &spec, &name, bytes, digest)? {
+                let reopened = blocks::open_object(&self.objects, &published, false)?;
+                let after = statepoint_store::file_stamp(&reopened).map_err(invalid)?;
+                (published, (before == after).then_some(after))
+            } else if let Some((object, post_stamp)) = adopt_block(&self.archive, &self.objects, &self.operation, &spec, &name, bytes, digest)? {
                 disk_moves += 1;
-                object
+                let stamp = post_stamp.filter(|expected| {
+                    blocks::open_object(&self.objects, &object, false)
+                        .ok()
+                        .and_then(|file| statepoint_store::file_stamp(&file).ok())
+                        .is_some_and(|live| live == *expected)
+                });
+                (object, stamp)
             } else {
                 let file = backup_closure::open_member(&self.archive.directory, &name).map_err(invalid)?;
-                blocks::materialize_with(&self.objects, &self.operation, spec, |_, data| {
+                let object = blocks::materialize_with(&self.objects, &self.operation, spec, |_, data| {
                     disk_copy += verify_bytes(file, Some(data), bytes, digest, cancel)?;
                     Ok(())
-                })?
+                })?;
+                let stamp = blocks::open_object(&self.objects, &object, false)
+                    .ok()
+                    .and_then(|file| statepoint_store::file_stamp(&file).ok());
+                (object, stamp)
             };
+            if let Some(stamp) = verified_stamp {
+                let proof = VerifiedDigest {
+                    resource_id: object.spec.resource_id.clone(),
+                    bytes,
+                    digest: digest.clone(),
+                    stamp,
+                };
+                verified_for_capture.insert(object.spec.resource_id.clone(), proof.clone());
+                verified_to_record.push(proof);
+            }
             prepared.push(object);
         }
         let (mut point_copy, mut point_moved) = (0, false);
@@ -352,8 +407,22 @@ impl Plan {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let (verified, copied, moved) =
-                publish_capture(&self.archive, &self.manifest, &migration.points, disks, cancel)?;
+            let (verified, copied, moved, computed) = publish_capture(
+                &self.archive,
+                &self.manifest,
+                &migration.points,
+                disks,
+                &verified_for_capture,
+                cancel,
+            )?;
+            for item in computed {
+                verified_to_record.push(VerifiedDigest {
+                    resource_id: item.resource_id,
+                    bytes: item.bytes,
+                    digest: item.digest,
+                    stamp: item.stamp,
+                });
+            }
             point_copy = copied;
             point_moved = moved;
             Some((self.manifest, verified))
@@ -371,18 +440,27 @@ impl Plan {
         }
         Ok(Prepared {
             objects: prepared,
+            verified_to_record,
             capture,
         })
     }
 }
 
-fn adopt_block(archive: &Archive, objects: &File, operation: &str, spec: &BlockSpec, member: &str, bytes: u64, digest: &str) -> Result<Option<BlockObject>> {
+fn adopt_block(
+    archive: &Archive,
+    objects: &File,
+    operation: &str,
+    spec: &BlockSpec,
+    member: &str,
+    bytes: u64,
+    digest: &str,
+) -> Result<Option<(BlockObject, Option<DiskStamp>)>> {
     let Some(received) = &archive.received else { return Ok(None) };
-    if !received.has_digest(member, bytes, digest) {
+    let Some(expected_stamp) = received.verified_stamp(member, bytes, digest) else {
         return Err(invalid("received disk differs from its native closure digest"));
-    }
+    };
     let source = File::open(received.path().join("blocks").join(&spec.resource_id)).map_err(invalid)?;
-    blocks::adopt_received(objects, operation, spec, &source)
+    blocks::adopt_received(objects, operation, spec, &source, Some(expected_stamp))
 }
 
 fn identity(input: &Import) -> String {
@@ -474,6 +552,14 @@ fn plan(
             }
         }
     }
+    let mut verified_existing = BTreeMap::new();
+    for object in &existing {
+        if let Ok(file) = blocks::open_object(objects, object, false) {
+            if let Some(proof) = verified_digests::lookup(catalog, objects, object, &file, bundle)? {
+                verified_existing.insert(object.spec.resource_id.clone(), proof);
+            }
+        }
+    }
     let objects = objects.try_clone().map_err(invalid)?;
     let tx = catalog
         .db
@@ -505,6 +591,7 @@ fn plan(
         objects,
         manifest,
         existing,
+        verified_existing,
         incoming,
         operation,
         migration,
@@ -513,6 +600,7 @@ fn plan(
 
 fn publish(
     catalog: &mut Catalog,
+    objects: &File,
     copy: &Copying,
     op: &str,
     prepared: Prepared,
@@ -579,6 +667,17 @@ fn publish(
     }
     bulk_work::drop_pins(&tx, PENDING_PIN, &input.import_id)?;
     tx.commit()?;
+    for proof in &prepared.verified_to_record {
+        verified_digests::record_if_unchanged(
+            catalog,
+            objects,
+            &proof.resource_id,
+            &copy.bundle,
+            &proof.stamp,
+            proof.bytes,
+            &proof.digest,
+        );
+    }
     Ok(prepared.capture.map(|(_, verified)| ImportedStatePoint {
         migration_id: input.import_id.clone(),
         verified,
@@ -611,7 +710,7 @@ impl Actor {
             let copy = self.copying.take().unwrap();
             let id = &copy.input.import_id;
             let op = crate::managed::key(id, KIND, 0);
-            match result.and_then(|prepared| publish(catalog, &copy, &op, prepared)) {
+            match result.and_then(|prepared| publish(catalog, objects, &copy, &op, prepared)) {
                 Ok(published) => verified = published,
                 Err(fault) => {
                     let cleanup = (|| {
@@ -852,8 +951,9 @@ fn publish_capture(
     manifest: &Manifest,
     points: &std::path::Path,
     disks: BTreeMap<String, File>,
+    verified_disks: &BTreeMap<String, VerifiedDigest>,
     cancel: &Cancel,
-) -> Result<(VerifiedStatePoint, u64, bool)> {
+) -> Result<(VerifiedStatePoint, u64, bool, Vec<statepoint_store::ComputedDiskDigest>)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
     let prefix = format!("statepoints/{representation}/");
@@ -905,9 +1005,16 @@ fn publish_capture(
         file.try_clone().map(|fd| (id.clone(), fd))
     }).collect::<io::Result<_>>().map_err(invalid)?;
     let start = Instant::now();
-    let (checkpoint, ram) =
-        statepoint_store::materialize_in_cancelled(root, &stored, inputs, stage.path(), cancel)
-            .map_err(invalid)?;
+    let (checkpoint, ram, computed) = statepoint_store::materialize_in_verified(
+        root,
+        &stored,
+        inputs,
+        stage.path(),
+        cancel,
+        verified_disks,
+        "import",
+    )
+    .map_err(invalid)?;
     if statepoint_store::disk_stamps(&disks).map_err(invalid)? != stamps {
         return Err(invalid("immutable StatePoint disk changed during import verification"));
     }
@@ -923,7 +1030,12 @@ fn publish_capture(
         fs::rename(from, &destination).map_err(invalid)?;
         File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;
     }
-    Ok((VerifiedStatePoint { manifest: stored, manifest_digest, checkpoint, ram, disks: stamps }, copied, moved))
+    Ok((
+        VerifiedStatePoint { manifest: stored, manifest_digest, checkpoint, ram, disks: stamps },
+        copied,
+        moved,
+        computed,
+    ))
 }
 
 fn stage_received_point(archive: &Archive, prefix: &str, manifest: &Manifest, stage: &Path, representation: &str) -> Result<bool> {

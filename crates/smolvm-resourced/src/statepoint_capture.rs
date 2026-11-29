@@ -446,24 +446,70 @@ pub(crate) fn open_disks(
     Ok(available)
 }
 
+pub(crate) fn open_disks_verified(
+    catalog: &Catalog,
+    objects: &File,
+    roots: &[String],
+    bundle_digest: &str,
+) -> Result<(
+    BTreeMap<String, File>,
+    BTreeMap<String, crate::verified_digests::VerifiedDigest>,
+)> {
+    let mut available = BTreeMap::new();
+    let mut verified = BTreeMap::new();
+    for root in roots {
+        for layer in catalog.block_closure(root)? {
+            let id = layer.spec.resource_id.clone();
+            if let std::collections::btree_map::Entry::Vacant(entry) = available.entry(id.clone()) {
+                let file = crate::blocks::open_object(objects, &layer, false)?;
+                if let Some(proof) =
+                    crate::verified_digests::lookup(catalog, objects, &layer, &file, bundle_digest)?
+                {
+                    verified.insert(id, proof);
+                }
+                entry.insert(file);
+            }
+        }
+    }
+    Ok((available, verified))
+}
+
 pub(crate) fn open_restore_disks(
     catalog: &Catalog,
     objects: &File,
     roots: &[String],
-) -> Result<(BTreeMap<String, File>, Vec<crate::blocks::VerifiedBacking>)> {
+    bundle_digest: &str,
+) -> Result<(
+    BTreeMap<String, File>,
+    Vec<crate::blocks::VerifiedBacking>,
+    BTreeMap<String, crate::verified_digests::VerifiedDigest>,
+)> {
     let mut available = BTreeMap::new();
     let mut proofs = Vec::new();
+    let mut verified = BTreeMap::new();
     for root in roots {
         for layer in catalog.block_closure(root)? {
             let id = layer.spec.resource_id.clone();
-            if let std::collections::btree_map::Entry::Vacant(entry) = available.entry(id) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = available.entry(id.clone()) {
                 let (file, proof) = crate::blocks::open_for_statepoint_verification(objects, &layer)?;
+                // Historical unverified legacy inode layers must always execute full SHA-256.
+                if proof.is_none() {
+                    if let Some(digest_proof) = crate::verified_digests::lookup(
+                        catalog,
+                        objects,
+                        &layer,
+                        &file,
+                        bundle_digest,
+                    )? {
+                        verified.insert(id, digest_proof);
+                    }
+                }
                 entry.insert(file);
                 proofs.extend(proof);
             }
         }
     }
-    Ok((available, proofs))
+    Ok((available, proofs, verified))
 }
 
 #[cfg(test)]

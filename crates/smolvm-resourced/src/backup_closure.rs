@@ -235,6 +235,7 @@ struct Plan {
     objects: File,
     manifest: Manifest,
     layers: Vec<BlockObject>,
+    verified_layers: BTreeMap<String, crate::verified_digests::VerifiedDigest>,
     require_member_digests: bool,
 }
 
@@ -285,8 +286,12 @@ impl Plan {
                     ));
                 }
                 digest.clone()
-            } else if let Some(digest) = &layer.spec.content_sha256 {
-                digest.clone()
+            } else if let Some(proof) = self.verified_layers.get(&id).filter(|proof| {
+                proof.bytes == bytes
+                    && statepoint_store::file_stamp(&file)
+                        .is_ok_and(|live| live == proof.stamp)
+            }) {
+                proof.digest.clone()
             } else {
                 hash_file(&mut file, Some(cancel)).map_err(corrupt)?
             };
@@ -355,12 +360,20 @@ fn plan(
         });
     }
     let mut layers = Vec::new();
+    let mut verified_layers = BTreeMap::new();
     for root in roots {
         for layer in catalog.block_closure(&root)? {
             if layer.spec.mutable() {
                 return Err(invalid("backup closure contains a live block object"));
             }
             if pins.insert(layer.spec.resource_id.clone()) {
+                if let Ok(file) = blocks::open_object(objects, &layer, false) {
+                    if let Some(proof) =
+                        crate::verified_digests::lookup(catalog, objects, &layer, &file, bundle)?
+                    {
+                        verified_layers.insert(layer.spec.resource_id.clone(), proof);
+                    }
+                }
                 layers.push(layer);
             }
         }
@@ -369,6 +382,7 @@ fn plan(
         points: points.to_owned(),
         objects: objects.try_clone().map_err(corrupt)?,
         layers,
+        verified_layers,
         manifest: Manifest {
             schema: SCHEMA.into(),
             backup_id: selection.backup_id.clone(),

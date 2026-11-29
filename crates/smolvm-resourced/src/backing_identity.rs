@@ -35,7 +35,7 @@ pub(crate) fn same_mount(root: &File, file: &File, meta: &Metadata) -> io::Resul
     Ok(root == file)
 }
 
-fn mount_id(file: &File) -> io::Result<Option<u64>> {
+pub(crate) fn mount_id(file: &File) -> io::Result<Option<u64>> {
     let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
     let status = unsafe {
         libc::statx(
