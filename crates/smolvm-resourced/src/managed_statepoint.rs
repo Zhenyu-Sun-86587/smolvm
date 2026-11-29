@@ -161,7 +161,7 @@ impl Job {
     }
 }
 
-pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str)->Result<Vec<Request>> {
+pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str)->Result<(Vec<Request>, bool)> {
     let jobs={
         let mut stmt=c.db.prepare("SELECT b.operation_id,b.stage,b.capture_id,b.session,b.token,b.original,b.restore_capture_id,b.volume_restore_policy,
           b.selected_memory_fork_backend='kernel_cow'
@@ -172,10 +172,13 @@ pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:
         rows
     };
     let mut stops=Vec::new();
+    let mut active = false;
     for job in jobs {
         match job.step(c,points,objects,boot) {
             Ok(Some(stop))=>stops.push(stop),
-            Ok(None)=>(),
+            // A durable hold can intentionally last through a migration transfer
+            // or a Bucket commit. The fast lane still reaps in-flight exports.
+            Ok(None) => active |= !matches!(job.stage.as_str(), "durable_hold" | "checkpoint_export"),
             Err(error)=>{
                 c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",params![error.message,job.id,error.message])?;
                 if job.kernel && (error.code == "E_CAPTURE_LOST" || job.stage == "exporting"
@@ -211,5 +214,5 @@ pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:
             }
         }
     }
-    Ok(stops)
+    Ok((stops, active))
 }

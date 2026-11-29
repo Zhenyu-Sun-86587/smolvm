@@ -1643,6 +1643,7 @@ impl Worker {
                 let operation =
                     self.catalog
                         .finish(request, outcome.abort, outcome.expected_revision)?;
+                self.catalog.capture_wakeup |= operation.kind == "restore_target";
                 self.permits
                     .retain(|_, permit| permit.operation != operation.operation_id);
                 Ok(json!(operation))
@@ -2486,7 +2487,7 @@ impl Worker {
         Ok(())
     }
 
-    fn reconcile_statepoints(&mut self) -> Result<()> {
+    fn reconcile_statepoints(&mut self) -> Result<bool> {
         for record in self
             .statepoints
             .complete_exports(&mut self.catalog, &self.objects)?
@@ -2501,6 +2502,7 @@ impl Worker {
                 r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
+        let cancelling = !cancellations.is_empty();
         for (id,capture,original,reason,kernel) in cancellations {
             let op=self.catalog.operation(&id)?;
             let request=crate::managed_statepoint::request(&op,json!({"capture_id":capture}));
@@ -2516,13 +2518,18 @@ impl Worker {
                 Err(_) => {}
             }
         }
-        let stops=crate::managed_statepoint::tick(&mut self.catalog,&mut self.statepoints,&self.objects,&self.boot)?;
+        let (stops, active) = crate::managed_statepoint::tick(
+            &mut self.catalog, &mut self.statepoints, &self.objects, &self.boot,
+        )?;
+        let stopping = !stops.is_empty();
         for stop in stops {
             if let Err(error)=self.stop_statepoint(&stop) {
                 self.catalog.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",rusqlite::params![error.message,stop.operation_id,error.message])?;
             }
         }
-        for record in self.catalog.pending_statepoint_stops()? {
+        let pending_stops = self.catalog.pending_statepoint_stops()?;
+        let awaiting_stop = !pending_stops.is_empty();
+        for record in pending_stops {
             if let Err(fault) = self.drive_statepoint_stop(record) {
                 eprintln!(
                     "resourced StatePoint recovery: {} {}",
@@ -2530,7 +2537,7 @@ impl Worker {
                 );
             }
         }
-        Ok(())
+        Ok(cancelling || active || stopping || awaiting_stop || self.statepoints.has_pending_exports())
     }
 
     fn open_backing(&self, resource: &str) -> Result<(File, String)> {
@@ -2956,7 +2963,11 @@ fn serve(
         fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))?;
     }
     socket.listen(32)?;
-    let mut next_stop_check = Instant::now() + Duration::from_secs(1);
+    let maintenance_interval = Duration::from_secs(1);
+    let capture_interval = Duration::from_millis(40);
+    let mut capture_delay = capture_interval;
+    let mut next_stop_check = Instant::now() + maintenance_interval;
+    let mut next_capture_check = Instant::now();
     let mut next_bulk_check = Instant::now();
     let mut deferred = Vec::<DeferredReply>::new();
     loop {
@@ -3002,10 +3013,6 @@ fn serve(
             if let Err(e)=worker.lifecycle.tick(&mut worker.catalog,&worker.boot) {
                 eprintln!("resourced lifecycle controller: {} {}",e.code,e.message);
             }
-            worker
-                .forks
-                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &worker.boot)
-                .map_err(|e| io::Error::other(e.message))?;
             if let Err(error) = worker.bucket.tick(&mut worker.catalog, &worker.objects, &worker.boot, worker.admin_uid) {
                 eprintln!("resourced Bucket storage: {}", error.message);
             }
@@ -3021,29 +3028,50 @@ fn serve(
             if let Err(error) = crate::managed_retirement::reconcile(&mut worker.catalog, &worker.objects) {
                 eprintln!("resourced instance retirement: {error}");
             }
-            worker
-                .reconcile_statepoints()
-                .map_err(|fault| io::Error::other(fault.message))?;
             if let Err(error) = worker.collect_unused_fork_ram() {
                 eprintln!("resourced fork RAM collection: {error}");
             }
             if let Err(error) = worker.resume_gc() {
                 eprintln!("resourced resource collection: {error}");
             }
-            next_stop_check = Instant::now() + Duration::from_secs(1);
+            next_stop_check = Instant::now() + maintenance_interval;
+        }
+        let capture_wakeup = std::mem::take(&mut worker.catalog.capture_wakeup);
+        if capture_wakeup || Instant::now() >= next_capture_check {
+            let changes = worker.catalog.db.total_changes();
+            let forks_active = worker
+                .forks
+                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &worker.boot)
+                .map_err(|fault| io::Error::other(fault.message))?;
+            let points_active = worker
+                .reconcile_statepoints()
+                .map_err(|fault| io::Error::other(fault.message))?;
+            // An external dependency may wait for much longer than a local
+            // stage. Back off stagnant work and wake quickly after progress.
+            capture_delay = if capture_wakeup || worker.catalog.db.total_changes() != changes {
+                capture_interval
+            } else {
+                (capture_delay * 2).min(Duration::from_millis(240))
+            };
+            next_capture_check = if forks_active || points_active {
+                Instant::now() + capture_delay
+            } else {
+                next_stop_check
+            };
         }
         let mut pending = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
+        let maintenance_due = next_stop_check.min(next_capture_check);
         let deadline = if worker.backup_closures.active()
             || worker.closure_imports.active()
             || !deferred.is_empty()
         {
-            next_stop_check.min(next_bulk_check)
+            maintenance_due.min(next_bulk_check)
         } else {
-            next_stop_check
+            maintenance_due
         };
         let wait = deadline
             .saturating_duration_since(Instant::now())

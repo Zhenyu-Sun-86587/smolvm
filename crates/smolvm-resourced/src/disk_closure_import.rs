@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -247,16 +247,18 @@ struct Plan {
 
 impl Plan {
     fn execute(self, cancel: &Cancel) -> Result<Prepared> {
-        for object in self.existing {
-            cancel.check().map_err(invalid)?;
-            let id = &object.spec.resource_id;
-            verify_bytes(
-                blocks::open_object(&self.objects, &object, false)?,
-                None,
-                self.manifest.members[&format!("blocks/{id}/data")],
-                &self.manifest.block_digests[id],
-                cancel,
-            )?;
+        if self.migration.is_none() {
+            for object in &self.existing {
+                cancel.check().map_err(invalid)?;
+                let id = &object.spec.resource_id;
+                verify_bytes(
+                    blocks::open_object(&self.objects, object, false)?,
+                    None,
+                    self.manifest.members[&format!("blocks/{id}/data")],
+                    &self.manifest.block_digests[id],
+                    cancel,
+                )?;
+            }
         }
         let mut prepared = Vec::new();
         for spec in self.incoming {
@@ -284,7 +286,18 @@ impl Plan {
             prepared.push(object);
         }
         let capture = if let Some(migration) = self.migration {
-            publish_capture(&self.archive, &self.manifest, &migration.points, cancel)?;
+            let disks = self
+                .existing
+                .iter()
+                .chain(&prepared)
+                .map(|object| {
+                    Ok((
+                        object.spec.resource_id.clone(),
+                        blocks::open_object(&self.objects, object, false)?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            publish_capture(&self.archive, &self.manifest, &migration.points, disks, cancel)?;
             Some(self.manifest)
         } else {
             None
@@ -366,6 +379,24 @@ fn plan(
                 Err(error) => return Err(error),
             }
             incoming.push(spec.clone());
+        }
+    }
+    // A StatePoint import can omit an advertised immutable template root
+    // from the stage. If that root disappeared before the pending pins were
+    // installed, let the Controller retry the same closure with all bytes.
+    if migration.is_some() {
+        for spec in &incoming {
+            if spec.content_sha256.is_some()
+                && spec.backing_id.is_none()
+                && spec.volume_id.is_none()
+                && backup_closure::open_member(&archive, &format!("blocks/{}/data", spec.resource_id))
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(Fault::new(
+                    "E_MIGRATION_TEMPLATE_ROOT_UNAVAILABLE",
+                    "the staged closure omitted a template root that is no longer local",
+                ));
+            }
         }
     }
     let objects = objects.try_clone().map_err(invalid)?;
@@ -669,6 +700,7 @@ fn publish_capture(
     directory: &File,
     manifest: &Manifest,
     points: &std::path::Path,
+    disks: BTreeMap<String, File>,
     cancel: &Cancel,
 ) -> Result<()> {
     let item = &manifest.captures[0];
@@ -706,8 +738,14 @@ fn publish_capture(
     if stored.digest().map_err(invalid)? != item.manifest_digest {
         return Err(invalid("imported capture does not match the final StatePoint digest"));
     }
-    let disks = backup_closure::disk_set(directory, &manifest.blocks, &manifest.generations)
-        .map_err(invalid)?;
+    let closure_disks = manifest.block_digests.iter().map(|(id, digest)| {
+        (id.as_str(), digest.as_str(), manifest.members[&format!("blocks/{id}/data")])
+    });
+    if !stored.disk_hashes().eq(closure_disks) {
+        return Err(invalid("StatePoint disk digests differ from the migration closure"));
+    }
+    // Verify both manifests in one pass over the immutable objects that
+    // will back the launch, including any omitted during transport.
     crate::statepoint_store::materialize_in_cancelled(root, &stored, disks, stage.path(), cancel)
         .map_err(invalid)?;
     cancel.check().map_err(invalid)?;

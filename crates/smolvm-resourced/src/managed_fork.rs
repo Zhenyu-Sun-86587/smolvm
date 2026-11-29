@@ -402,7 +402,7 @@ pub(crate) fn submit(
         memory_mib: template.machine.memory_mib.into(),
         storage_bytes: storage,
     };
-    c.begin_with(r,kind,|tx|{
+    let operation = c.begin_with(r,kind,|tx|{
         if !fork && selected == "kernel_cow" {
             admission::require_kernel_capture_space(tx, capacity.memory_mib)?;
         } else if !fork {
@@ -443,7 +443,9 @@ pub(crate) fn submit(
             return Err(last_refusal.unwrap_or_else(|| invalid("fork has no admissible children")));
         }
         Ok(())
-    })
+    })?;
+    c.capture_wakeup = true;
+    Ok(operation)
 }
 
 #[derive(Deserialize)]
@@ -518,6 +520,7 @@ pub(crate) fn retry(c: &mut Catalog, r: &Request, control: Control) -> Result<Op
     tx.execute("UPDATE managed_fork_batches SET stage='children',error=NULL,cancel_requested=0 WHERE operation_id=? AND source_released=1",[id])?;
     tx.execute("UPDATE operations SET phase='NEW',revision=revision+1 WHERE operation_id=?",[id])?;
     tx.commit()?;
+    c.capture_wakeup = true;
     c.operation(id)
 }
 
@@ -543,6 +546,7 @@ pub(crate) fn cancel(c: &mut Catalog, r: &Request, control: Control) -> Result<O
          AND NOT EXISTS(SELECT 1 FROM target_activations a WHERE a.operation_id=ch.operation_id AND a.decision='commit')", [id])?;
     tx.execute("UPDATE operations SET revision=revision+1 WHERE operation_id=?",[id])?;
     tx.commit()?;
+    c.capture_wakeup = true;
     c.operation(id)
 }
 
@@ -1021,7 +1025,7 @@ fn record_pivot_reply(
 }
 
 impl Actor {
-    pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str) -> Result<()> {
+    pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str) -> Result<bool> {
         while let Ok((id, action, result)) = self.rx.try_recv() {
             self.active.remove(&id);
             record_pivot_reply(c, &id, action, result)?;
@@ -1056,16 +1060,19 @@ impl Actor {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             result
         };
+        let mut active = false;
         for job in jobs {
-            if let Err(e) = self.step(c, objects, escrow, boot, &job) {
-                if job.stage == "kernel_abandon" {
-                    eprintln!("resourced Kernel CoW source return {}: {}", job.id, e.message);
-                    continue;
-                }
-                c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",params![e.message,job.id,e.message])?;
+            let Err(e) = self.step(c, objects, escrow, boot, &job) else {
+                active = true;
+                continue;
+            };
+            if job.stage == "kernel_abandon" {
+                eprintln!("resourced Kernel CoW source return {}: {}", job.id, e.message);
+                continue;
             }
+            c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",params![e.message,job.id,e.message])?;
         }
-        Ok(())
+        Ok(active)
     }
     fn step(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str, j: &Job) -> Result<()> {
         if j.stage == "children" {

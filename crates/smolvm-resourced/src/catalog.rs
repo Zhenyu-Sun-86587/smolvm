@@ -167,6 +167,7 @@ pub struct WriterSet {
 
 pub struct Catalog {
     pub(crate) db: Connection,
+    pub(crate) capture_wakeup: bool,
 }
 
 fn conflict(code: &'static str, message: &str) -> Fault {
@@ -469,7 +470,7 @@ impl Catalog {
         }
         tx.pragma_update(None, "user_version", 40)?;
         tx.commit()?;
-        Ok(Self { db })
+        Ok(Self { db, capture_wakeup: true })
     }
 
     pub fn health(&self) -> Result<Value> {
@@ -490,7 +491,8 @@ impl Catalog {
         Ok(json!({"state":if recovering {"recovering"} else {"ready"},
             "host_boot_id":boot, "broker_session_id":session, "vm_slice":slice, "executable_sha256":executable_sha256,
             "writer_authority_supported":true, "writer_authority_mode":"managed_block_full_sync",
-            "fd_transfer_supported":true, "fd_transfer_mode":"sealed_memfd"}))
+            "fd_transfer_supported":true, "fd_transfer_mode":"sealed_memfd",
+            "migration_template_root_reuse":true}))
     }
 
     pub fn ready(&self) -> Result<()> {

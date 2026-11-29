@@ -379,6 +379,10 @@ impl StatePoints {
         self.exports.contains_key(capture_id)
     }
 
+    pub(crate) fn has_pending_exports(&self) -> bool {
+        !self.exports.is_empty()
+    }
+
     pub(crate) fn abort_orphaned_kernel_exports(&mut self, catalog: &mut Catalog) -> Result<()> {
         let captures = {
             let mut query = catalog.db.prepare(

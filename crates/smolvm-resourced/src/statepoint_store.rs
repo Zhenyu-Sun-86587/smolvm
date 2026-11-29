@@ -554,7 +554,7 @@ mod tests {
 
         if let Some(proof) = proof {
             use rusqlite::{params, Connection};
-            let catalog = Catalog { db: Connection::open_in_memory().unwrap() };
+            let catalog = Catalog { db: Connection::open_in_memory().unwrap(), capture_wakeup: false };
             catalog.db.execute_batch(
                 "CREATE TABLE managed_blocks(resource_id TEXT PRIMARY KEY, backing_identity TEXT);
                  CREATE TABLE resources(resource_id TEXT PRIMARY KEY, immutable INTEGER, state TEXT);"
