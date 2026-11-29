@@ -18,9 +18,8 @@
 //!
 //! The lease IS the bound socket: binding `<dir>/<k>.sock` claims subnet
 //! `100.96.k.0/30` for as long as the socket accepts connections. A crashed
-//! VM leaves a stale path behind; the next allocator probes it with a
-//! connect, and reclaims it when nothing answers. No lease file, no daemon,
-//! nothing to garbage-collect but a dead socket path.
+//! VM leaves a stale path behind. An exclusive lock on the registry directory
+//! serializes reclaiming that path, binding and releasing the lease.
 //!
 //! Wire format between peers: `[4-byte big-endian length][raw IP packet]`,
 //! the same framing discipline as the libkrun frame stream.
@@ -32,6 +31,8 @@ use std::path::{Path, PathBuf};
 use {
     crate::queues::NetworkFrameQueues,
     std::collections::HashMap,
+    std::fs::{self, File},
+    std::os::unix::fs::{FileTypeExt, MetadataExt},
     std::os::unix::net::{UnixListener, UnixStream},
     std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
     std::sync::Arc,
@@ -64,29 +65,34 @@ pub struct FabricLease {
     pub socket_path: PathBuf,
     /// The bound listener peers connect to. Holding it holds the lease.
     pub listener: UnixListener,
+    socket_identity: (u64, u64),
 }
 
 /// Claim the lowest free /30 in the network rooted at `dir`.
 ///
-/// Binding the subnet's socket is the atomic claim. A path that exists but
-/// refuses connections is a dead member's leftover and is reclaimed.
+/// Reclaim only socket paths that definitively refuse connections.
 #[cfg(unix)]
 pub fn allocate_lease(dir: &Path) -> io::Result<FabricLease> {
-    std::fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir)?;
+    let _registry = lock_registry(dir)?;
     for index in 1..=u8::MAX {
         let socket_path = dir.join(format!("{index}.sock"));
         let listener = match UnixListener::bind(&socket_path) {
             Ok(listener) => listener,
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-                if UnixStream::connect(&socket_path).is_ok() {
-                    continue; // live member
+                match UnixStream::connect(&socket_path) {
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                        let _ = socket_identity(&socket_path)?;
+                        fs::remove_file(&socket_path)?;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
                 }
-                // Dead member's leftover: reclaim, but lose the race politely
-                // (another allocator may grab it between unlink and bind).
-                let _ = std::fs::remove_file(&socket_path);
                 match UnixListener::bind(&socket_path) {
                     Ok(listener) => listener,
-                    Err(_) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+                    Err(err) => return Err(err),
                 }
             }
             Err(err) => return Err(err),
@@ -96,6 +102,7 @@ pub fn allocate_lease(dir: &Path) -> io::Result<FabricLease> {
             guest_ip: Ipv4Addr::new(FABRIC_OCTETS[0], FABRIC_OCTETS[1], index, 2),
             gateway_ip: Ipv4Addr::new(FABRIC_OCTETS[0], FABRIC_OCTETS[1], index, 1),
             dir: dir.to_path_buf(),
+            socket_identity: socket_identity(&socket_path)?,
             socket_path,
             listener,
         });
@@ -107,9 +114,29 @@ pub fn allocate_lease(dir: &Path) -> io::Result<FabricLease> {
 }
 
 #[cfg(unix)]
+fn lock_registry(dir: &Path) -> io::Result<File> {
+    let registry = File::open(dir)?;
+    registry.lock()?;
+    Ok(registry)
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "fabric path is already in use"));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
 impl Drop for FabricLease {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Ok(_registry) = lock_registry(&self.dir) {
+            if socket_identity(&self.socket_path).is_ok_and(|identity| identity == self.socket_identity) {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        }
     }
 }
 
@@ -484,6 +511,32 @@ mod tests {
         assert!(peer_socket_path(tmp.path(), 1).exists());
         let lease = allocate_lease(tmp.path()).unwrap();
         assert_eq!(lease.index, 1);
+    }
+
+    #[test]
+    fn simultaneous_allocators_reclaim_one_stale_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(UnixListener::bind(peer_socket_path(tmp.path(), 1)).unwrap());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| allocate_lease(tmp.path()).unwrap());
+            let second = scope.spawn(|| allocate_lease(tmp.path()).unwrap());
+            let first = first.join().unwrap();
+            let second = second.join().unwrap();
+            assert_ne!(first.index, second.index);
+            assert!(UnixStream::connect(&first.socket_path).is_ok());
+            assert!(UnixStream::connect(&second.socket_path).is_ok());
+        });
+    }
+
+    #[test]
+    fn release_preserves_a_replacement_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = allocate_lease(tmp.path()).unwrap();
+        let path = old.socket_path.clone();
+        fs::remove_file(&path).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+        drop(old);
+        assert!(UnixStream::connect(replacement.local_addr().unwrap().as_pathname().unwrap()).is_ok());
     }
 
     #[test]

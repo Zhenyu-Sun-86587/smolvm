@@ -18,3 +18,6 @@ pool, so two networks can hand out the same address.
 
 `--network` implies `--net`, needs the virtio-net backend (TSI is refused) and
 cannot be combined with `--guest-subnet`.
+
+When upgrading from a build that predates lease locking, stop every member
+of the named network before starting members with the upgraded build.
