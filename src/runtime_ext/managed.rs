@@ -5,14 +5,14 @@ use crate::{deep_state, process, systemd_scope, Error, Result};
 use smolvm_resourced::managed::Plan;
 use smolvm_resourced::native_client::{Client, ExecutionRef};
 use smolvm_resourced::network_client::WorkerNetworkScope;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,38 +36,78 @@ struct Boot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<smolvm_resourced::boot_environment::Delivery>,
 }
+
+const MAX_MANAGED_LAUNCHES: usize = 8;
+const LAUNCH_SCAN_INTERVAL: Duration = Duration::from_millis(600);
+
+#[derive(Default)]
+struct LaunchSlots {
+    active: HashSet<String>,
+    retry_after: HashMap<String, Instant>,
+}
+
+impl LaunchSlots {
+    fn try_start(&mut self, id: &str, now: Instant) -> bool {
+        self.active.len() < MAX_MANAGED_LAUNCHES
+            && !self.retry_after.get(id).is_some_and(|until| *until > now)
+            && self.active.insert(id.to_owned())
+    }
+
+    fn complete(&mut self, id: String, now: Instant) {
+        self.active.remove(&id);
+        // A failed or no-effect drive may still be listed as pending.
+        // Make its slot available to other work without immediately retrying it.
+        self.retry_after.insert(id, now + LAUNCH_SCAN_INTERVAL);
+    }
+}
+
 static DISPATCH: Once = Once::new();
 pub(super) fn dispatch(socket: PathBuf) {
-    DISPATCH.call_once(move||{
-        thread::Builder::new().name("managed-launches".into()).spawn(move||{
-            let running=Arc::new(Mutex::new(HashSet::new()));
-            loop {
-                boot_environment::reap();
-                if let Ok(serve)=deep_state::require_instance() {
-                    if let Ok(client)=super::launch::verified_client(&socket) {
-                        if let Ok(plans)=client.managed_pending(&serve) {
-                            for plan in plans {
-                                let id=plan.launch.operation_id.clone();
-                                let mut active=running.lock().unwrap();
-                                if active.len()>=8 || !active.insert(id.clone()) {continue}
-                                drop(active);
-                                let running=Arc::clone(&running);
-                                let socket=socket.clone();
-                                let bundle=client.bundle.to_string();
-                                thread::spawn(move||{
-                                    let client=Client{socket:&socket,bundle:&bundle};
-                                    if let Err(e)=drive(&client,&plan) {
-                                        tracing::warn!(operation_id=%id,error=%e,"Managed launch reconciliation");
+    DISPATCH.call_once(move || {
+        thread::Builder::new()
+            .name("managed-launches".into())
+            .spawn(move || {
+                let slots = Arc::new(Mutex::new(LaunchSlots::default()));
+                let (wake, completed) = mpsc::sync_channel(1);
+                loop {
+                    boot_environment::reap();
+                    if let Ok(serve) = deep_state::require_instance() {
+                        if let Ok(client) = super::launch::verified_client(&socket) {
+                            if let Ok(plans) = client.managed_pending(&serve) {
+                                let now = Instant::now();
+                                slots.lock().unwrap().retry_after.retain(|_, until| *until > now);
+                                for plan in plans {
+                                    let id = plan.launch.operation_id.clone();
+                                    let mut open = slots.lock().unwrap();
+                                    if open.active.len() >= MAX_MANAGED_LAUNCHES {
+                                        break;
                                     }
-                                    running.lock().unwrap().remove(&id);
-                                });
+                                    if !open.try_start(&id, now) {
+                                        continue;
+                                    }
+                                    drop(open);
+                                    let slots = Arc::clone(&slots);
+                                    let socket = socket.clone();
+                                    let bundle = client.bundle.to_string();
+                                    let wake = wake.clone();
+                                    thread::spawn(move || {
+                                        let client = Client { socket: &socket, bundle: &bundle };
+                                        if let Err(error) = drive(&client, &plan) {
+                                            tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
+                                        }
+                                        slots.lock().unwrap().complete(id, Instant::now());
+                                        let _ = wake.try_send(());
+                                    });
+                                }
                             }
                         }
                     }
+                    // Several completions may coalesce into one catalog scan.
+                    // The timeout covers new launches and Worker reconnects.
+                    let _ = completed.recv_timeout(LAUNCH_SCAN_INTERVAL);
                 }
-                thread::sleep(Duration::from_millis(600));
-            }
-        }).expect("managed launch dispatcher");
+            })
+            .expect("managed launch dispatcher");
     });
 }
 
@@ -551,4 +591,29 @@ pub fn boot() -> Result<()> {
 fn create_context(k: &KrunFunctions) -> Result<u32> {
     let ctx = unsafe { (k.create_ctx)() };
     u32::try_from(ctx).map_err(|_| failed(format!("create VMM returned {ctx}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_releases_a_slot_without_restarting_the_same_pending_launch() {
+        let start = Instant::now();
+        let mut slots = LaunchSlots::default();
+        assert!(slots.try_start("finishes", start));
+        for index in 1..MAX_MANAGED_LAUNCHES {
+            assert!(slots.try_start(&format!("running-{index}"), start));
+        }
+
+        assert!(!slots.try_start("queued", start));
+        slots.complete("finishes".into(), start);
+        assert!(!slots.try_start("finishes", start));
+        assert!(slots.try_start("queued", start));
+        assert_eq!(slots.active.len(), MAX_MANAGED_LAUNCHES);
+
+        let retry_at = start + LAUNCH_SCAN_INTERVAL;
+        slots.complete("queued".into(), retry_at);
+        assert!(slots.try_start("finishes", retry_at));
+    }
 }

@@ -2639,6 +2639,7 @@ impl crate::worker::Worker {
                 }) {
                     return Err(pending("waiting for cancelled target StatePoint preparation to exit"));
                 }
+                self.statepoints.discard_imported_restore(&input.ticket().id);
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
                 release_import(
                     &mut self.catalog,
@@ -2747,6 +2748,7 @@ impl crate::worker::Worker {
                     input.request.ready.as_ref(),
                 )?;
                 record_decision(&self.catalog, &input, decision.as_deref())?;
+                self.statepoints.discard_imported_restore(&input.ticket().id);
                 release_import(
                     &mut self.catalog,
                     &mut self.closure_imports,

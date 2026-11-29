@@ -8,7 +8,7 @@ use smolvm_checkpoint::{Writer, format::PackManifest, store::{self, ChunkedFile}
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const MANIFEST: &str = "CaptureManifest.json";
@@ -148,6 +148,34 @@ impl Manifest {
             .iter()
             .map(|disk| (disk.resource_id.as_str(), disk.digest.as_str(), disk.bytes))
     }
+
+    pub(crate) fn disk_hash_bytes(&self) -> u64 {
+        self.disk_assets.iter().fold(0, |total, disk| total.saturating_add(disk.bytes))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+}
+
+pub(crate) fn disk_stamps(
+    disks: &BTreeMap<String, File>,
+) -> io::Result<BTreeMap<String, DiskStamp>> {
+    disks.iter().map(|(id, file)| {
+        let meta = file.metadata()?;
+        Ok((id.clone(), DiskStamp {
+            device: meta.dev(),
+            inode: meta.ino(),
+            bytes: meta.len(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        }))
+    }).collect()
 }
 
 fn digest(data: &[u8]) -> String {
@@ -543,7 +571,11 @@ mod tests {
         assert_eq!(committed, manifest.digest().unwrap());
         let (file, proof) = blocks::open_for_statepoint_verification(&root, &object).unwrap();
         assert_eq!(proof.is_some(), durable.is_some());
+        let before = disk_stamps(&disk(file.try_clone().unwrap())).unwrap();
         data.write_all_at(b"changed", 0).unwrap();
+        let alternate_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        data.set_times(fs::FileTimes::new().set_modified(alternate_time)).unwrap();
+        assert!(disk_stamps(&disk(file.try_clone().unwrap())).unwrap() != before);
         assert_eq!(
             materialize(temp.path(), &manifest, disk(file)).unwrap_err().kind(),
             io::ErrorKind::InvalidData

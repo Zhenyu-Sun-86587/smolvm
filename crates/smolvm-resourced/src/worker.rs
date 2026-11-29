@@ -1258,6 +1258,7 @@ impl Worker {
                 if request.method=="StopCommit" {self.stop_statepoint(request)} else {self.abort_statepoint(request)}
             },
             "ProgressManagedForkTarget" => {
+                const IMMEDIATE_ACTIVATION_BUDGET: Duration = Duration::from_millis(20);
                 let execution = self.scoped_execution(request)?;
                 self.verify_live_execution(&execution)?;
                 let op = self.catalog.active_operation(request)?;
@@ -1268,6 +1269,7 @@ impl Worker {
                 if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
                     return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
                 }
+                let start = Instant::now();
                 let record = activation_runtime::receipt(&self.catalog, &execution, request)?;
                 let outcome = match record.phase.as_str() {
                     "offered" => {
@@ -1285,18 +1287,6 @@ impl Worker {
                             ),
                         )?
                     }
-                    "identity_ready" if crate::network_transfer::awaiting_owner(&self.catalog, &op.operation_id)?
-                        || crate::machine_migration::requires_owner(&self.catalog,&op.operation_id)? => record,
-                    "identity_ready" => self.activation.commit(
-                        &self.catalog,
-                        &self.network,
-                        &execution,
-                        &request.derived(
-                            "CommitActivation",
-                            json!({"expected_revision":record.revision}),
-                        ),
-                        || self.verify_live_execution(&execution),
-                    )?,
                     "applying" | "policy_armed" | "committing" => self.activation.poll(
                         &self.catalog,
                         &self.network,
@@ -1304,13 +1294,37 @@ impl Worker {
                         request,
                         || self.verify_live_execution(&execution),
                     )?,
-                    "released" | "failed_held" => record,
+                    "identity_ready" | "released" | "failed_held" => record,
                     _ => {
                         return Err(Fault::new(
                             "E_FENCE_UNPROVEN",
                             "target has no releasable scoped authority",
                         ))
                     }
+                };
+                // A durable identity-ready receipt can authorize the next
+                // local step immediately. Applying and releasing still wait
+                // for the measured VMM, and migration waits for its owner CAS.
+                let outcome = if outcome.phase == "identity_ready"
+                    && start.elapsed() < IMMEDIATE_ACTIVATION_BUDGET
+                    && !crate::network_transfer::awaiting_owner(&self.catalog, &op.operation_id)?
+                    && !crate::machine_migration::requires_owner(&self.catalog, &op.operation_id)?
+                {
+                    if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
+                        return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
+                    }
+                    self.activation.commit(
+                        &self.catalog,
+                        &self.network,
+                        &execution,
+                        &request.derived(
+                            "CommitActivation",
+                            json!({"expected_revision":outcome.revision}),
+                        ),
+                        || self.verify_live_execution(&execution),
+                    )?
+                } else {
+                    outcome
                 };
                 Ok(json!({"phase":outcome.phase,"execution":execution}))
             }
@@ -2979,9 +2993,12 @@ fn serve(
             // Complete admitted work independently of the client socket.
             // A failed, disconnected or stale reply cannot hold either lane.
             worker.backup_closures.reap(&mut worker.catalog);
-            worker
+            if let Some(point) = worker
                 .closure_imports
-                .reap(&mut worker.catalog, &worker.objects);
+                .reap(&mut worker.catalog, &worker.objects)
+            {
+                worker.statepoints.remember_imported_restore(point);
+            }
             deferred.retain(|reply| match reply.progress(&mut worker) {
                 Ok(pending) => pending,
                 Err(error) => {
@@ -2992,6 +3009,7 @@ fn serve(
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
         if Instant::now() >= next_stop_check {
+            worker.statepoints.expire_unissued_import();
             if let Err(error) = worker.reconcile_capture_source_exits() {
                 eprintln!("resourced capture source recovery: {error}");
             }

@@ -1,7 +1,9 @@
 //! Native durable state publication and restore preparation on the Worker.
 
 use crate::blocks::{self, VerifiedBacking};
+use crate::bulk_work::Cancel;
 use crate::catalog::{Catalog, Execution, Operation};
+use crate::disk_closure_import::{self, ImportedStatePoint};
 use crate::escrow_catalog::LeaseRecord;
 use crate::ipc::{Fault, FdEntry, Request, Result, valid_id};
 use crate::kernel_mm_anchor;
@@ -19,6 +21,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,11 +71,23 @@ pub(crate) struct Prepared {
 type Materialized = (String, File, File);
 type VerifiedRestore = (Materialized, Vec<VerifiedBacking>);
 
+struct RestoreJob {
+    thread: JoinHandle<io::Result<VerifiedRestore>>,
+    cancel: Cancel,
+}
+
+struct ImportedRestore {
+    point: ImportedStatePoint,
+    verified_at: Instant,
+    issued_to: Option<String>,
+}
+
 pub(crate) struct StatePoints {
     directory: PathBuf,
     exports: HashMap<String, JoinHandle<io::Result<Manifest>>>,
-    restores: HashMap<String, JoinHandle<io::Result<VerifiedRestore>>>,
+    restores: HashMap<String, RestoreJob>,
     prepared: Option<(String, Materialized)>,
+    imported: Option<ImportedRestore>,
 }
 
 fn conflict(detail: &str) -> Fault {
@@ -115,7 +130,65 @@ impl StatePoints {
             exports: HashMap::new(),
             restores: HashMap::new(),
             prepared: None,
+            imported: None,
         }
+    }
+
+    pub(crate) fn remember_imported_restore(&mut self, point: ImportedStatePoint) {
+        // Keep at most one process-local import. Once issued, Serve may
+        // already be starting its VMM and must still be able to acquire it.
+        if self.imported.as_ref().is_none_or(|prior| prior.issued_to.is_none()) {
+            self.imported = Some(ImportedRestore { point, verified_at: Instant::now(), issued_to: None });
+        }
+    }
+
+    pub(crate) fn expire_unissued_import(&mut self) {
+        if self.imported.as_ref().is_some_and(|prior| {
+            prior.issued_to.is_none() && prior.verified_at.elapsed() >= Duration::from_secs(60)
+        }) {
+            self.imported = None;
+        }
+    }
+
+    pub(crate) fn discard_imported_restore(&mut self, migration_id: &str) {
+        if self.imported.as_ref().is_some_and(|p| p.point.migration_id == migration_id) {
+            self.imported = None;
+        }
+    }
+
+    fn verified_import(
+        &self,
+        catalog: &Catalog,
+        operation_id: &str,
+        record: &Record,
+        source: &Operation,
+    ) -> Result<Option<&ImportedRestore>> {
+        let Some(imported) = &self.imported else { return Ok(None) };
+        let verified = &imported.point.verified;
+        if verified.manifest.statepoint != record.point
+            || verified.manifest.commit_id != source.operation_id
+            || verified.manifest.required_bundle != source.bundle_digest
+            || record.manifest_digest.as_ref() != Some(&verified.manifest_digest)
+        {
+            return Ok(None);
+        }
+        let migration_id = &imported.point.migration_id;
+        let import_operation = crate::managed::key(migration_id, disk_closure_import::KIND, 0);
+        let pinned: bool = catalog.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM machine_migrations m
+                JOIN managed_state_restores r ON r.operation_id=m.native_operation_id
+                JOIN operations o ON o.operation_id=r.operation_id
+                JOIN root_refs p ON p.owner_id=m.migration_id
+                WHERE m.migration_id=? AND m.side='target' AND m.state IN ('imported','prepared','active')
+                  AND p.owner_kind=? AND p.created_by_operation=? AND p.resource_id=? AND p.state='active'
+                  AND o.operation_id=? AND o.phase='NEW' AND r.capture_id=?)",
+            rusqlite::params![
+                migration_id, disk_closure_import::KIND, import_operation,
+                record.point.representation_id, operation_id, record.point.capture_id,
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(pinned.then_some(imported))
     }
 
     pub fn begin(
@@ -412,7 +485,7 @@ impl StatePoints {
         catalog.ready()?;
         let input: Release = request.payload()?;
         let record = catalog.require_statepoint(&input.capture_id)?;
-        if self.restores.get(&input.capture_id).is_some_and(|job| !job.is_finished()) {
+        if self.restores.get(&input.capture_id).is_some_and(|job| !job.thread.is_finished()) {
             return Err(Fault::new("E_RESOURCE_PINNED", "StatePoint is being materialized"));
         }
         crate::statepoint_catalog::release_root(
@@ -427,8 +500,11 @@ impl StatePoints {
     }
 
     pub(crate) fn discard_restore_preparation(&mut self, capture_id: &str) -> bool {
-        if self.restores.get(capture_id).is_some_and(|job| !job.is_finished()) {
-            return false;
+        if let Some(job) = self.restores.get(capture_id) {
+            job.cancel.cancel();
+            if !job.thread.is_finished() {
+                return false;
+            }
         }
         self.restores.remove(capture_id);
         if self.prepared.as_ref().is_some_and(|(id, _)| id == capture_id) {
@@ -476,13 +552,14 @@ impl StatePoints {
         let ready = json!({"phase":"prepared", "capture_id":input.capture_id, "manifest_digest":record.manifest_digest,
             "volume_restore_policy":input.volume_restore_policy.as_str(),"exact_heads":exact_heads});
         if let Some(job) = self.restores.get(&input.capture_id) {
-            if !job.is_finished() {
+            if !job.thread.is_finished() {
                 return Ok(json!({"phase":"preparing", "capture_id":input.capture_id}));
             }
             let (materialized, proofs) = self
                 .restores
                 .remove(&input.capture_id)
                 .unwrap()
+                .thread
                 .join()
                 .map_err(|_| Fault::new("E_HOST_IO", "StatePoint materialization worker exited"))?
                 .map_err(integrity)?;
@@ -495,6 +572,26 @@ impl StatePoints {
         }) {
             return Ok(ready);
         }
+        if let Some(operation_id) = request.operation_id.as_deref() {
+            if let Some(imported) = self.verified_import(catalog, operation_id, &record, &source)? {
+                let disks = statepoint_capture::open_disks(catalog, objects, &record.point.disk_generations);
+                if disks.is_ok_and(|disks| {
+                    statepoint_store::disk_stamps(&disks)
+                        .is_ok_and(|stamps| stamps == imported.point.verified.disks)
+                }) {
+                    let imported = self.imported.as_mut().unwrap();
+                    if imported.issued_to.is_none() {
+                        eprintln!(
+                            "resourced statepoint reused capture={} migration={} operation={operation_id}",
+                            input.capture_id, imported.point.migration_id,
+                        );
+                        imported.issued_to = Some(operation_id.to_owned());
+                    }
+                    return Ok(ready);
+                }
+                self.imported = None;
+            }
+        }
         if !self.restores.is_empty() {
             return Err(limits());
         }
@@ -502,7 +599,9 @@ impl StatePoints {
         let (disks, proofs) = statepoint_capture::open_restore_disks(
             catalog, objects, &record.point.disk_generations,
         ).map_err(statepoint_backing_fault)?;
-        let job = thread::Builder::new()
+        let cancel = Cancel::without_deadline();
+        let task_cancel = cancel.clone();
+        let thread = thread::Builder::new()
             .name("statepoint-restore".into())
             .spawn(move || {
                 let manifest = statepoint_store::read(
@@ -518,12 +617,19 @@ impl StatePoints {
                         "StatePoint manifest differs from the committed catalog digest",
                     ));
                 }
-                let (checkpoint, ram) =
-                    statepoint_store::materialize(&directory, &manifest, disks)?;
+                let start = Instant::now();
+                let (checkpoint, ram) = statepoint_store::materialize_in_cancelled(
+                    &directory, &manifest, disks, &directory, &task_cancel,
+                )?;
+                eprintln!(
+                    "resourced statepoint materialized capture={} stage=restore duration_us={} disk_bytes={} ram_bytes={}",
+                    record.point.capture_id, start.elapsed().as_micros(), manifest.disk_hash_bytes(),
+                    record.point.memory_bytes()?,
+                );
                 Ok(((digest, checkpoint, ram), proofs))
             })
             .map_err(host_io)?;
-        self.restores.insert(input.capture_id.clone(), job);
+        self.restores.insert(input.capture_id.clone(), RestoreJob { thread, cancel });
         Ok(json!({"phase":"preparing", "capture_id":input.capture_id}))
     }
 
@@ -590,16 +696,22 @@ impl StatePoints {
                 ));
             }
         }
-        let (_, (digest, checkpoint, ram)) = self
-            .prepared
-            .as_ref()
-            .filter(|(id, _)| *id == input.capture_id)
-            .ok_or_else(|| {
-                Fault::new(
-                    "E_RESOURCE_UNAVAILABLE",
-                    "verified StatePoint restore preparation is missing",
-                )
-            })?;
+        let imported = self.verified_import(catalog, &operation.operation_id, &point, &source)?
+            .filter(|p| p.issued_to.as_ref() == Some(&operation.operation_id));
+        let (digest, checkpoint, ram) = match imported {
+            Some(p) => {
+                let verified = &p.point.verified;
+                (&verified.manifest_digest, &verified.checkpoint, &verified.ram)
+            }
+            None => {
+                let (_, (digest, checkpoint, ram)) = self.prepared.as_ref()
+                    .filter(|(id, _)| *id == input.capture_id)
+                    .ok_or_else(|| Fault::new(
+                        "E_RESOURCE_UNAVAILABLE", "verified StatePoint restore preparation is missing",
+                    ))?;
+                (digest, checkpoint, ram)
+            }
+        };
         if point.manifest_digest.as_ref() != Some(digest) {
             return Err(Fault::new(
                 "E_STATEPOINT_CORRUPT",
@@ -607,16 +719,19 @@ impl StatePoints {
             ));
         }
         let resource = &point.point.representation_id;
-        let mut disk_identities = HashMap::new();
-        for root in &point.point.disk_generations {
-            for layer in catalog.block_closure(root)? {
-                let file = crate::blocks::open_object(objects, &layer, false).map_err(statepoint_backing_fault)?;
-                let (dev, ino) = crate::backing_identity::live(&file).map_err(host_io)?;
-                // The target compares this proof to the read-only FDs in its
-                // current execution. The durable catalog identity stays local.
-                disk_identities.insert(layer.spec.resource_id, format!("inode:{dev}:{ino}"));
+        let disks = statepoint_capture::open_disks(catalog, objects, &point.point.disk_generations)
+            .map_err(statepoint_backing_fault)?;
+        if let Some(imported) = imported {
+            if statepoint_store::disk_stamps(&disks).map_err(host_io)? != imported.point.verified.disks {
+                return Err(Fault::new("E_STATEPOINT_CORRUPT",
+                    "an imported StatePoint disk changed before restore attachment"));
             }
         }
+        // The target compares this proof to its attached read-only FDs.
+        let disk_identities = disks.into_iter().map(|(id, file)| {
+            let (dev, ino) = crate::backing_identity::live(&file).map_err(host_io)?;
+            Ok((id, format!("inode:{dev}:{ino}")))
+        }).collect::<Result<HashMap<_, _>>>()?;
         let lease = catalog.acquire_lease(&LeaseRecord {
             lease_id: input.lease_id,
             resource_id: resource.clone(),
@@ -688,6 +803,12 @@ impl StatePoints {
         {
             self.prepared = None;
         }
+        if self.imported.as_ref().is_some_and(|p|
+            p.issued_to.as_ref() == Some(&lease.operation_id)
+            && Some(&p.point.verified.manifest.statepoint.capture_id) == unused.as_ref()
+        ) {
+            self.imported = None;
+        }
         Ok(())
     }
 
@@ -728,20 +849,21 @@ mod tests {
     fn cancelled_restore_releases_only_its_finished_preparation() {
         let mut points = StatePoints::new(PathBuf::new());
         let (allow_finish, running) = mpsc::channel();
-        points.restores.insert(
-            "cancelled".into(),
-            thread::spawn(move || {
-                running.recv().unwrap();
-                Err(io::Error::other("discarded test materializer"))
-            }),
-        );
+        let cancel = Cancel::default();
+        let task_cancel = cancel.clone();
+        points.restores.insert("cancelled".into(), RestoreJob { cancel, thread: thread::spawn(move || {
+            running.recv().unwrap();
+            task_cancel.check()?;
+            panic!("discard did not cancel the materializer");
+        })});
         points.prepared = Some((
             "unrelated".into(),
             ("digest".into(), tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap()),
         ));
         assert!(!points.discard_restore_preparation("cancelled"));
         allow_finish.send(()).unwrap();
-        while !points.restores["cancelled"].is_finished() {
+        assert!(points.restores["cancelled"].cancel.check().is_err());
+        while !points.restores["cancelled"].thread.is_finished() {
             thread::yield_now();
         }
         assert!(points.discard_restore_preparation("cancelled"));

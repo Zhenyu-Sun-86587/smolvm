@@ -5,6 +5,7 @@ use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
 use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
+use crate::statepoint_store::{self, DiskStamp};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::time::Instant;
 
 pub(crate) const KIND: &str = "disk_closure_import";
 const PENDING_PIN: &str = "disk_closure_pending";
@@ -232,7 +234,20 @@ struct Cleaning {
 
 struct Prepared {
     objects: Vec<BlockObject>,
-    capture: Option<Manifest>,
+    capture: Option<(Manifest, VerifiedStatePoint)>,
+}
+
+pub(crate) struct ImportedStatePoint {
+    pub migration_id: String,
+    pub verified: VerifiedStatePoint,
+}
+
+pub(crate) struct VerifiedStatePoint {
+    pub manifest: statepoint_store::Manifest,
+    pub manifest_digest: String,
+    pub checkpoint: File,
+    pub ram: File,
+    pub disks: BTreeMap<String, DiskStamp>,
 }
 
 struct Plan {
@@ -297,8 +312,9 @@ impl Plan {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            publish_capture(&self.archive, &self.manifest, &migration.points, disks, cancel)?;
-            Some(self.manifest)
+            let verified =
+                publish_capture(&self.archive, &self.manifest, &migration.points, disks, cancel)?;
+            Some((self.manifest, verified))
         } else {
             None
         };
@@ -436,7 +452,12 @@ fn plan(
     })
 }
 
-fn publish(catalog: &mut Catalog, copy: &Copying, op: &str, prepared: Prepared) -> Result<Value> {
+fn publish(
+    catalog: &mut Catalog,
+    copy: &Copying,
+    op: &str,
+    prepared: Prepared,
+) -> Result<Option<ImportedStatePoint>> {
     let input = &copy.input;
     catalog.ready()?;
     verify_migration(catalog, &input.import_id, copy.migration.as_ref())?;
@@ -470,7 +491,7 @@ fn publish(catalog: &mut Catalog, copy: &Copying, op: &str, prepared: Prepared) 
         blocks::publish_block_record(&tx, op, object)?;
     }
     bulk_work::hold_immutable(&tx, KIND, &input.import_id, op, &input.generation_ids)?;
-    if let Some(manifest) = &prepared.capture {
+    if let Some((manifest, _)) = &prepared.capture {
         let capture = &manifest.captures[0];
         crate::backup_import::capture(&tx, manifest, capture)?;
         // The captured frame is a migration staging root, owned by this attempt.
@@ -499,7 +520,10 @@ fn publish(catalog: &mut Catalog, copy: &Copying, op: &str, prepared: Prepared) 
     }
     bulk_work::drop_pins(&tx, PENDING_PIN, &input.import_id)?;
     tx.commit()?;
-    Ok(imported(input))
+    Ok(prepared.capture.map(|(_, verified)| ImportedStatePoint {
+        migration_id: input.import_id.clone(),
+        verified,
+    }))
 }
 
 impl Actor {
@@ -507,21 +531,29 @@ impl Actor {
         self.copying.is_some() || self.cleaning.is_some()
     }
 
-    pub(crate) fn reap(&mut self, catalog: &mut Catalog, objects: &File) {
+    pub(crate) fn reap(
+        &mut self,
+        catalog: &mut Catalog,
+        objects: &File,
+    ) -> Option<ImportedStatePoint> {
+        let mut verified = None;
         if let Some(result) = self.copying.as_ref().and_then(|copy| copy.job.poll()) {
             let copy = self.copying.take().unwrap();
             let id = &copy.input.import_id;
             let op = crate::managed::key(id, KIND, 0);
-            if let Err(fault) = result.and_then(|prepared| publish(catalog, &copy, &op, prepared)) {
-                let cleanup = (|| {
-                    let tx = catalog
-                        .db
-                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    bulk_work::drop_pins(&tx, PENDING_PIN, id)?;
-                    tx.commit()?;
-                    Ok(())
-                })();
-                self.copy_failure = Some((op, cleanup.err().unwrap_or(fault)));
+            match result.and_then(|prepared| publish(catalog, &copy, &op, prepared)) {
+                Ok(published) => verified = published,
+                Err(fault) => {
+                    let cleanup = (|| {
+                        let tx = catalog
+                            .db
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        bulk_work::drop_pins(&tx, PENDING_PIN, id)?;
+                        tx.commit()?;
+                        Ok(())
+                    })();
+                    self.copy_failure = Some((op, cleanup.err().unwrap_or(fault)));
+                }
             }
         }
         if self.copying.is_none() {
@@ -540,6 +572,7 @@ impl Actor {
                 }
             }
         }
+        verified
     }
 
     pub(crate) fn copying(&self, id: &str) -> bool {
@@ -702,7 +735,7 @@ fn publish_capture(
     points: &std::path::Path,
     disks: BTreeMap<String, File>,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<VerifiedStatePoint> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
     let prefix = format!("statepoints/{representation}/");
@@ -732,10 +765,10 @@ fn publish_capture(
     }
     let existing = destination.exists();
     let root = if existing { points } else { stage.path() };
-    let stored =
-        crate::statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
-            .map_err(invalid)?;
-    if stored.digest().map_err(invalid)? != item.manifest_digest {
+    let stored = statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
+        .map_err(invalid)?;
+    let manifest_digest = stored.digest().map_err(invalid)?;
+    if manifest_digest != item.manifest_digest {
         return Err(invalid("imported capture does not match the final StatePoint digest"));
     }
     let closure_disks = manifest.block_digests.iter().map(|(id, digest)| {
@@ -746,8 +779,22 @@ fn publish_capture(
     }
     // Verify both manifests in one pass over the immutable objects that
     // will back the launch, including any omitted during transport.
-    crate::statepoint_store::materialize_in_cancelled(root, &stored, disks, stage.path(), cancel)
-        .map_err(invalid)?;
+    let stamps = statepoint_store::disk_stamps(&disks).map_err(invalid)?;
+    let inputs = disks.iter().map(|(id, file)| {
+        file.try_clone().map(|fd| (id.clone(), fd))
+    }).collect::<io::Result<_>>().map_err(invalid)?;
+    let start = Instant::now();
+    let (checkpoint, ram) =
+        statepoint_store::materialize_in_cancelled(root, &stored, inputs, stage.path(), cancel)
+            .map_err(invalid)?;
+    if statepoint_store::disk_stamps(&disks).map_err(invalid)? != stamps {
+        return Err(invalid("immutable StatePoint disk changed during import verification"));
+    }
+    eprintln!(
+        "resourced statepoint materialized capture={} stage=import duration_us={} disk_bytes={} ram_bytes={}",
+        item.point.capture_id, start.elapsed().as_micros(),
+        stored.disk_hash_bytes(), item.point.memory_bytes().map_err(invalid)?,
+    );
     cancel.check().map_err(invalid)?;
     if !existing {
         let from = stage.path().join(representation);
@@ -755,7 +802,7 @@ fn publish_capture(
         fs::rename(from, &destination).map_err(invalid)?;
         File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;
     }
-    Ok(())
+    Ok(VerifiedStatePoint { manifest: stored, manifest_digest, checkpoint, ram, disks: stamps })
 }
 
 impl Actor {
@@ -988,7 +1035,7 @@ mod tests {
 
         let mut actor = Actor::default();
         let run = |actor: &mut Actor, catalog: &mut Catalog| loop {
-            actor.reap(catalog, &objects);
+            assert!(actor.reap(catalog, &objects).is_none());
             match actor.import(catalog, &objects, &envelope, open_stage(), None) {
                 Err(error) if error.code == bulk_work::DEFERRED => {
                     std::thread::sleep(std::time::Duration::from_millis(1));

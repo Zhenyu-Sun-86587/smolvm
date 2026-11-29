@@ -89,25 +89,33 @@ pub(crate) fn drop_pins(tx: &Transaction<'_>, kind: &str, owner: &str) -> Result
 #[derive(Clone)]
 pub(crate) struct Cancel {
     flag: Arc<AtomicBool>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 impl Default for Cancel {
     fn default() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + MAX_AGE,
+            deadline: Some(Instant::now() + MAX_AGE),
         }
     }
 }
 
 impl Cancel {
+    pub(crate) fn without_deadline() -> Self {
+        Self { flag: Arc::new(AtomicBool::new(false)), deadline: None }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn check(&self) -> io::Result<()> {
         if self.flag.load(Ordering::Relaxed) {
             // Read::read_exact and io::copy retry Interrupted automatically.
             return Err(io::Error::other("local bulk operation cancelled"));
         }
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "local bulk operation expired",
@@ -170,6 +178,6 @@ impl<T: Send + 'static> Job<T> {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancel.flag.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
