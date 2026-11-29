@@ -330,7 +330,10 @@ pub(crate) fn submit(
     let selected = requested.select(fork, native, kernel)?;
     let (session, token, anchor) = if inv.source_disposition == "STANDBY" {
         let (standby_session, standby_token, anchor) = standby_scope(c, incarnation)?;
-        if selected == "kernel_cow" {
+        // Keep the Guest parked under its original token while assigning a
+        // fresh capture transaction to each Fork. Older VMMs accept only the
+        // original combined scope for Native capture.
+        if selected == "kernel_cow" || (fork && inv.separate_native_standby_scope == Some(true)) {
             let last = inv.last_session.max(standby_session);
             (crate::native_operations::next_session(c, incarnation, last)?, nonce()?, anchor)
         } else {
@@ -1180,15 +1183,18 @@ impl Actor {
             }
             "holding" => {
                 let started = Instant::now();
-                let command = if !j.kernel_cow {
+                let mut command = if j.kernel_cow {
+                    format!("CAPTURE_KERNEL_PREPARE {scope}")
+                } else {
                     format!("CAPTURE_PREPARE {scope} parked")
-                } else if j.original == "STANDBY" {
+                };
+                if j.original == "STANDBY" {
                     let (session, token, anchor) = standby_scope(c, &j.inc)?;
                     j.check_anchor(&anchor)?;
-                    format!("CAPTURE_KERNEL_PREPARE {scope} {session} {token}")
-                } else {
-                    format!("CAPTURE_KERNEL_PREPARE {scope}")
-                };
+                    if j.kernel_cow || j.session != session {
+                        command.push_str(&format!(" {session} {token}"));
+                    }
+                }
                 let status = match ep.command(&command) {
                     Err(fault) if fault.code == "E_NATIVE_REFUSED" && (j.credential_relay_hold.is_some()
                         || fault.message.starts_with("ENOTSUP") || fault.message.starts_with("EIO held capture:")) => {
