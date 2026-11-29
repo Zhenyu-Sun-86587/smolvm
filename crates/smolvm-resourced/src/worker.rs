@@ -668,12 +668,14 @@ impl Worker {
                 }
                 crate::disk_backup::apply(&mut self.catalog, &self.objects, request)
             }
-            "PrepareSavedFiles" | "ReadSavedFiles" => {
+            "PrepareSavedFiles" | "ReadSavedFiles" | "CancelSavedFiles" => {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
                     return Err(Fault::new("E_PERMISSION_DENIED", "saved files require the Worker administrator"));
                 }
                 if request.method == "PrepareSavedFiles" {
                     crate::saved_files::prepare(&self.catalog, &self.objects, self.statepoints.directory(), request)
+                } else if request.method == "CancelSavedFiles" {
+                    crate::saved_files::cancel(&self.catalog, request)
                 } else {
                     let (result, file) = crate::saved_files::read(&self.catalog, request)?;
                     let id = result["capture_id"].as_str().ok_or_else(|| Fault::invalid("missing saved capture ID"))?;

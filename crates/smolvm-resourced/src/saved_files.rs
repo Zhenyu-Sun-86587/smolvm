@@ -1,5 +1,6 @@
 //! Read a fixed durable capture without acquiring its Guest execution.
 
+mod budget;
 mod filesystem;
 
 use crate::{
@@ -21,7 +22,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -176,6 +177,7 @@ struct Job {
     bundle: String,
     capture: String,
     started: Instant,
+    control: Arc<budget::Control>,
     task: JoinHandle<Result<File>>,
 }
 
@@ -230,7 +232,8 @@ pub(crate) fn prepare(
         .lock()
         .map_err(|_| unavailable("saved reader queue unavailable"))?;
     jobs.retain(|_, job| {
-        !job.task.is_finished() || job.started.elapsed() < Duration::from_secs(120)
+        !job.task.is_finished()
+            || !job.control.is_cancelled() && job.started.elapsed() < Duration::from_secs(120)
     });
     if jobs.len() >= 2 || jobs.contains_key(&input.job_id) {
         return Err(Fault::new(
@@ -312,9 +315,18 @@ pub(crate) fn prepare(
     }
     let job_id = input.job_id.clone();
     let capture = input.capture_id.clone();
+    let scratch = points.parent().ok_or_else(|| unavailable("invalid Worker StatePoint directory"))?
+        .join("saved-files-scratch");
+    let scratch = budget::Scratch::new(scratch)?;
+    let control = Arc::new(budget::Control::new());
+    let job_control = control.clone();
     let task = thread::Builder::new()
         .name("saved-file-reader".to_owned())
-        .spawn(move || filesystem::serve(input, path, cursor, mounts, disks))
+        .spawn(move || {
+            let result = filesystem::serve(input, path, cursor, mounts, disks, scratch, &job_control);
+            job_control.check()?;
+            result
+        })
         .map_err(host)?;
     jobs.insert(
         job_id.clone(),
@@ -322,6 +334,7 @@ pub(crate) fn prepare(
             bundle: bundle.into(),
             capture,
             started: Instant::now(),
+            control,
             task,
         },
     );
@@ -358,4 +371,30 @@ pub(crate) fn read(catalog: &Catalog, request: &Request) -> Result<(Value, File)
         .map_err(|_| unavailable("saved reader failed"))??;
     let bytes = file.metadata().map_err(host)?.len();
     Ok((json!({"capture_id":job.capture,"bytes":bytes}), file))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cancel {
+    job_id: String,
+    capture_id: String,
+}
+
+pub(crate) fn cancel(catalog: &Catalog, request: &Request) -> Result<Value> {
+    let bundle = bundle(catalog, request)?;
+    let input: Cancel = request.payload()?;
+    if !valid_id(&input.job_id) || !valid_id(&input.capture_id) {
+        return Err(Fault::invalid("invalid saved reader cancellation identity"));
+    }
+    let mut jobs = jobs().lock().map_err(|_| unavailable("saved reader queue unavailable"))?;
+    if let Some(job) = jobs.get(&input.job_id) {
+        if job.bundle != bundle || job.capture != input.capture_id {
+            return Err(Fault::new("E_NOT_FOUND", "saved file request does not exist"));
+        }
+        job.control.cancel();
+        if job.task.is_finished() {
+            jobs.remove(&input.job_id);
+        }
+    }
+    Ok(json!({"job_id":input.job_id}))
 }

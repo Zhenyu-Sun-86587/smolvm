@@ -1,3 +1,4 @@
+use super::budget::{scratch_error, Control, Scratch};
 use super::{host, topology, unavailable, Disk, Input, Operation, MAX_TRANSFER, STANDARD};
 use crate::ipc::{Fault, Result};
 use base64::Engine;
@@ -17,12 +18,16 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
-struct Namespace {
+struct Namespace<'a> {
     work: tempfile::TempDir,
+    scratch: Scratch,
+    control: &'a Control,
     disks: BTreeMap<usize, Disk>,
     mounted: BTreeMap<usize, PathBuf>,
     mounts: BTreeMap<Vec<u8>, Mount>,
@@ -76,8 +81,8 @@ fn path_error(error: io::Error) -> Fault {
     }
 }
 
-impl Namespace {
-    fn new(mounts: Vec<topology::Mount>, disks: BTreeMap<usize, Disk>) -> Result<Self> {
+impl<'a> Namespace<'a> {
+    fn new(mounts: Vec<topology::Mount>, disks: BTreeMap<usize, Disk>, scratch: Scratch, control: &'a Control) -> Result<Self> {
         let root = mounts
             .iter()
             .rev()
@@ -103,8 +108,10 @@ impl Namespace {
         Ok(Self {
             work: tempfile::Builder::new()
                 .prefix("smolvm-saved-files-")
-                .tempdir()
-                .map_err(host)?,
+                .tempdir_in(&scratch.root)
+                .map_err(scratch_error)?,
+            scratch,
+            control,
             mounts,
             disks,
             mounted: BTreeMap::new(),
@@ -143,6 +150,7 @@ impl Namespace {
     }
 
     fn physical(&mut self, path: &[u8], owner: &[u8]) -> Result<PathBuf> {
+        self.control.check()?;
         let mount = &self.mounts[owner];
         let slot = mount.slot.ok_or_else(|| {
             unavailable(format!(
@@ -155,7 +163,7 @@ impl Namespace {
             let location = self.work.path().join(format!("mounted-{slot}"));
             let image = self.work.path().join(format!("image-{slot}"));
             let disk = &self.disks[&slot];
-            mount_disk(disk, &image, &location)?;
+            mount_disk(disk, &image, &location, &self.scratch, self.control)?;
             self.mounted.insert(slot, location);
         }
         let mut disk_path = self.mounted[&slot].clone();
@@ -247,7 +255,7 @@ impl Namespace {
     }
 }
 
-impl Drop for Namespace {
+impl Drop for Namespace<'_> {
     fn drop(&mut self) {
         for mount in self.mounted.values() {
             if let Ok(path) = CString::new(mount.as_os_str().as_bytes()) {
@@ -285,29 +293,18 @@ fn command(program: &str, args: &[&OsStr]) -> io::Result<Output> {
         .env_clear()
         .output()
 }
-fn mount_disk(disk: &Disk, image: &Path, target: &Path) -> Result<()> {
+fn mount_disk(disk: &Disk, image: &Path, target: &Path, scratch: &Scratch, control: &Control) -> Result<()> {
+    control.check()?;
+    scratch.reserve(disk.capacity).map_err(scratch_error)?;
     let output = File::options()
         .write(true)
         .create_new(true)
         .open(image)
         .map_err(host)?;
-    flatten(disk, &output)?;
+    flatten(disk, &output, scratch, control)?;
     drop(output);
-    let replay = command(
-        "/usr/sbin/e2fsck",
-        &[
-            OsStr::new("-p"),
-            OsStr::new("-E"),
-            OsStr::new("journal_only"),
-            image.as_os_str(),
-        ],
-    )
-    .map_err(host)?;
-    if !matches!(replay.status.code(), Some(0 | 1)) {
-        return Err(unavailable(
-            "captured ext4 journal could not be replayed in its temporary disk",
-        ));
-    }
+    replay_journal(image, control)?;
+    control.check()?;
     fs::create_dir(target).map_err(host)?;
     let result = command(
         "/usr/sbin/losetup",
@@ -359,7 +356,41 @@ fn mount_disk(disk: &Disk, image: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn flatten(disk: &Disk, output: &File) -> Result<()> {
+fn replay_journal(image: &Path, control: &Control) -> Result<()> {
+    control.check()?;
+    let mut child = Command::new("/usr/sbin/e2fsck")
+        .args(["-p", "-E", "journal_only"])
+        .arg(image)
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(host)?;
+    let until = Instant::now() + Duration::from_secs(45);
+    loop {
+        let status = child.try_wait().map_err(host)?;
+        match status {
+            Some(status) if matches!(status.code(), Some(0 | 1)) => return Ok(()),
+            Some(_) => return Err(unavailable("captured ext4 journal could not be replayed in its temporary disk")),
+            None => {}
+        }
+        let result = control.check().and_then(|_| {
+            if Instant::now() >= until {
+                Err(unavailable("saved ext4 journal replay timed out"))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn flatten(disk: &Disk, output: &File, scratch: &Scratch, control: &Control) -> Result<()> {
     if let [(layer, data)] = &disk.layers[..] {
         if layer.format == "raw"
             && data.metadata().map_err(host)?.len() == disk.capacity
@@ -377,6 +408,7 @@ fn flatten(disk: &Disk, output: &File) -> Result<()> {
     type Storage = Box<dyn DynStorage>;
     let mut prior: Option<(&str, &str, Arc<FormatAccess<Storage>>)> = None;
     for (layer, file) in disk.layers.iter().rev() {
+        control.check()?;
         let storage: Storage =
             Box::new(ImageFile::try_from(file.try_clone().map_err(host)?).map_err(host)?);
         let format = layer.format.as_str();
@@ -418,13 +450,15 @@ fn flatten(disk: &Disk, output: &File) -> Result<()> {
     let mut buffer = vec![0; 1024 * 1024];
     let mut offset = 0;
     while offset < disk.capacity {
+        control.check()?;
         let size = (disk.capacity - offset).min(buffer.len() as u64) as usize;
         let bytes = &mut buffer[..size];
         runtime
             .block_on(read.read(&mut *bytes, offset))
             .map_err(host)?;
         if bytes.iter().any(|&byte| byte != 0) {
-            output.write_all_at(bytes, offset).map_err(host)?;
+            scratch.check_space(bytes.len() as u64).map_err(scratch_error)?;
+            output.write_all_at(bytes, offset).map_err(scratch_error)?;
         }
         offset += size as u64;
     }
@@ -466,7 +500,7 @@ fn names(directory: &Path) -> Result<Vec<OsString>> {
 }
 
 fn list(
-    namespace: &Namespace,
+    namespace: &Namespace<'_>,
     requested: &[u8],
     resolved: &[u8],
     directory: &Path,
@@ -481,6 +515,7 @@ fn list(
     }
     let mut next = std::collections::BTreeSet::new();
     for (index, item) in fs::read_dir(directory).map_err(path_error)?.enumerate() {
+        namespace.control.check()?;
         if index == 262_144 {
             return Err(Fault::new(
                 "E_FILE_TOO_LARGE",
@@ -530,18 +565,22 @@ fn list(
     Ok(())
 }
 
-struct Limited<W> {
+struct Limited<'a, W> {
     output: W,
     remaining: u64,
+    scratch: &'a Scratch,
+    control: &'a Control,
 }
-impl<W: Write> Write for Limited<W> {
+impl<W: Write> Write for Limited<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.control.check_io()?;
         if buf.len() as u64 > self.remaining {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 "saved archive exceeds its byte limit",
             ));
         }
+        self.scratch.reserve(buf.len() as u64)?;
         let wrote = self.output.write(buf)?;
         self.remaining -= wrote as u64;
         Ok(wrote)
@@ -552,14 +591,15 @@ impl<W: Write> Write for Limited<W> {
 }
 
 fn archive_file(
-    namespace: &Namespace,
+    namespace: &Namespace<'_>,
     owner: &[u8],
     logical: &[u8],
     source: &Path,
     relative: &Path,
-    tar: &mut tar::Builder<Limited<&mut File>>,
+    tar: &mut tar::Builder<Limited<'_, &mut File>>,
     count: &mut usize,
 ) -> Result<()> {
+    namespace.control.check()?;
     *count += 1;
     if *count > 100_000 || relative.components().count() > 256 {
         return Err(Fault::new(
@@ -598,7 +638,19 @@ fn archive_error(error: io::Error) -> Fault {
     if error.kind() == io::ErrorKind::FileTooLarge {
         Fault::new("E_FILE_TOO_LARGE", error.to_string())
     } else {
-        host(error)
+        scratch_error(error)
+    }
+}
+
+struct ControlledReader<'a, R> {
+    source: R,
+    control: &'a Control,
+}
+
+impl<R: Read> Read for ControlledReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.control.check_io()?;
+        self.source.read(buffer)
     }
 }
 
@@ -608,11 +660,14 @@ pub(super) fn serve(
     cursor: Vec<u8>,
     mounts: Vec<topology::Mount>,
     disks: BTreeMap<usize, Disk>,
+    scratch: Scratch,
+    control: &Control,
 ) -> Result<File> {
-    let mut ns = Namespace::new(mounts, disks)?;
+    control.check()?;
+    let mut ns = Namespace::new(mounts, disks, scratch, control)?;
     let (scope, mounts) = ns.scope();
     let mut result = json!({"scope":scope,"mounts":mounts,"capture_id":input.capture_id,"bytes":0});
-    let mut body = tempfile::tempfile().map_err(host)?;
+    let mut body = tempfile::tempfile_in(ns.work.path()).map_err(scratch_error)?;
     if input.operation != Operation::Scope {
         namespace()?;
         let follow = input.follow
@@ -680,7 +735,8 @@ pub(super) fn serve(
                 }
                 let mut file = File::open(location).map_err(path_error)?;
                 file.seek(SeekFrom::Start(input.offset)).map_err(host)?;
-                if io::copy(&mut file.take(count), &mut body).map_err(host)? != count {
+                let mut output = Limited { output: &mut body, remaining: count, scratch: &ns.scratch, control };
+                if io::copy(&mut file.take(count), &mut output).map_err(scratch_error)? != count {
                     return Err(unavailable("saved data ended before its range"));
                 }
             }
@@ -694,6 +750,8 @@ pub(super) fn serve(
                 let mut builder = tar::Builder::new(Limited {
                     output: &mut body,
                     remaining: MAX_TRANSFER,
+                    scratch: &ns.scratch,
+                    control,
                 });
                 builder.follow_symlinks(false);
                 archive_file(
@@ -713,7 +771,7 @@ pub(super) fn serve(
     if matches!(input.operation, Operation::Read | Operation::Archive) {
         body.rewind().map_err(host)?;
         let mut hash = Sha256::new();
-        let bytes = io::copy(&mut body, &mut hash).map_err(host)?;
+        let bytes = io::copy(&mut ControlledReader { source: &mut body, control }, &mut hash).map_err(host)?;
         result["bytes"] = json!(bytes);
         result["sha256"] = json!(format!("{:x}", hash.finalize()));
     }
@@ -724,13 +782,14 @@ pub(super) fn serve(
             "saved file metadata exceeds its limit",
         ));
     }
-    let mut frame = tempfile::tempfile().map_err(host)?;
-    frame
-        .write_all(&(data.len() as u32).to_be_bytes())
-        .map_err(host)?;
-    frame.write_all(&data).map_err(host)?;
+    let mut frame = tempfile::tempfile_in(ns.work.path()).map_err(scratch_error)?;
+    let mut output = Limited {
+        output: &mut frame, remaining: MAX_TRANSFER + (4 << 20) + 4, scratch: &ns.scratch, control,
+    };
+    output.write_all(&(data.len() as u32).to_be_bytes()).map_err(scratch_error)?;
+    output.write_all(&data).map_err(scratch_error)?;
     body.rewind().map_err(host)?;
-    io::copy(&mut body, &mut frame).map_err(host)?;
+    io::copy(&mut body, &mut output).map_err(scratch_error)?;
     File::open(format!("/proc/self/fd/{}", frame.as_raw_fd())).map_err(host)
 }
 
@@ -819,6 +878,7 @@ mod tests {
                 follow: false,
             };
             let path = path.to_vec();
+            let scratch = Scratch::new(fixture.path().join("scratch")).unwrap();
             let mut frame = std::thread::spawn(move || {
                 serve(
                     input,
@@ -826,6 +886,8 @@ mod tests {
                     Vec::new(),
                     topology::parse(topology).unwrap(),
                     disks,
+                    scratch,
+                    &Control::new(),
                 )
             })
             .join()
