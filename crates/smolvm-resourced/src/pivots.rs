@@ -286,12 +286,13 @@ pub fn prepare(
             let (_, spec, _) = catalog
                 .block_intent(&head.next_resource_id)?
                 .ok_or_else(missing)?;
-            let object = blocks::materialize(root, id, spec, None, Some(&source[0]))?;
+            let object = blocks::materialize_pivot_candidate(root, id, spec, &source[0])?;
             let file = blocks::open_object(root, &object, true)?;
             crate::worker::ofd_lock(&file)?;
             objects.push(object);
             files.push(file);
         }
+        root.sync_all().map_err(io_fault)?;
         catalog.offer_writer_pivot(id, &objects)?;
         parked.insert(id.clone(), files);
     } else if pivot.state != "offered" {
@@ -911,6 +912,19 @@ pub(crate) fn require_capture_pivot(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn captured_heads(
+    catalog: &Catalog, execution: &Execution, operation: &str, token: &str,
+) -> Result<Vec<VolumeHead>> {
+    let pivot = catalog.writer_pivot(operation)?.ok_or_else(missing)?;
+    pivot.check_scope(execution)?;
+    if pivot.state != "complete" || pivot.plan.hold_token != token {
+        return Err(fence_unproven("the disk cut requires its exact completed writer pivot"));
+    }
+    Ok(pivot.plan.source_heads().map(|(volume, head)| VolumeHead {
+        volume_id: volume.to_owned(), head_resource_id: head.to_owned(),
+    }).collect())
 }
 
 impl Catalog {

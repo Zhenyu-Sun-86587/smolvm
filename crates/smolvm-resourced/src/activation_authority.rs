@@ -24,6 +24,7 @@ pub(crate) struct TargetAuthority {
     vmm: Option<Socket>,
     pending_reply: Cell<bool>,
     binding: [u8; 56],
+    pub(crate) event: crate::capture_wake::Wake,
 }
 
 impl TargetAuthority {
@@ -44,6 +45,7 @@ impl TargetAuthority {
             vmm: Some(vmm),
             pending_reply: Cell::new(false),
             binding,
+            event: crate::capture_wake::Wake::new().map_err(transport)?,
         })
     }
 

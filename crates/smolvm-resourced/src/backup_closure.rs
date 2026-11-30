@@ -243,7 +243,7 @@ impl Plan {
     fn execute(mut self, cancel: &Cancel) -> Result<Prepared> {
         let mut hashes = BTreeMap::new();
         let mut member_digests = self.require_member_digests.then(BTreeMap::new);
-        for capture in &self.manifest.captures {
+        for capture in &mut self.manifest.captures {
             cancel.check().map_err(corrupt)?;
             let state = statepoint_store::read(
                 &self.points,
@@ -255,6 +255,15 @@ impl Plan {
             if state.digest().map_err(corrupt)? != capture.manifest_digest {
                 return Err(invalid("StatePoint digest differs from the catalog"));
             }
+            let portable;
+            let point_store = if state.is_local() {
+                capture.manifest_digest = statepoint_store::portable(&self.points, &state, cancel)
+                    .and_then(|point| point.digest()).map_err(corrupt)?;
+                portable = self.points.join(statepoint_store::PORTABLE_CACHE);
+                &portable
+            } else {
+                &self.points
+            };
             for (disk, digest, bytes) in state.disk_hashes() {
                 if hashes
                     .insert(disk.to_owned(), (digest.to_owned(), bytes))
@@ -264,8 +273,8 @@ impl Plan {
                 }
             }
             enumerate(
-                &self.points,
-                &File::open(&self.points).map_err(corrupt)?,
+                point_store,
+                &File::open(point_store).map_err(corrupt)?,
                 Path::new(&capture.point.representation_id),
                 0,
                 &mut self.manifest.members,
@@ -701,7 +710,11 @@ pub(crate) fn read(
         .get(&member)
         .ok_or_else(|| invalid("member is outside the pinned backup closure"))?;
     let file = if let Some(path) = member.strip_prefix("statepoints/") {
-        open_member(&File::open(points).map_err(corrupt)?, path).map_err(corrupt)?
+        let rep = path.split('/').next().filter(|id| valid_id(id))
+            .ok_or_else(|| invalid("invalid pinned StatePoint representation"))?;
+        let cache = points.join(statepoint_store::PORTABLE_CACHE);
+        let root = if cache.join(rep).is_dir() { cache.as_path() } else { points };
+        open_member(&File::open(root).map_err(corrupt)?, path).map_err(corrupt)?
     } else {
         let id = member
             .strip_prefix("blocks/")
@@ -890,7 +903,7 @@ pub(crate) fn restore(
         );
         let points = path.join("statepoints");
         let point = statepoint_store::read(&points, &capture.point, bundle, &capture.commit_id)?;
-        if point.digest()? != capture.manifest_digest {
+        if point.is_local() || point.digest()? != capture.manifest_digest {
             return Err(io::Error::other(
                 "backup no longer has the original StatePoint manifest digest",
             ));

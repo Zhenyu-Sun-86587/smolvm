@@ -433,6 +433,12 @@ impl KrunFunctions {
                     plan.launch.execution.execution_epoch as u64,
                 ),
             )?;
+            if let Some(event) = &authority.event {
+                type TargetEvent = unsafe extern "C" fn(u32, i32) -> i32;
+                if let Ok(register) = self._handle.get::<TargetEvent>(b"krun_set_guest_target_event_v1\0") {
+                    self.check_managed_restore("target identity event", register(ctx, event.as_raw_fd()))?;
+                }
+            }
             if restore.source_pivot {
                 let configure = self
                     ._handle

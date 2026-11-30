@@ -1007,7 +1007,7 @@ fn publish_capture(
     let stored = statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
         .map_err(invalid)?;
     let manifest_digest = stored.digest().map_err(invalid)?;
-    if manifest_digest != item.manifest_digest {
+    if stored.is_local() || manifest_digest != item.manifest_digest {
         return Err(invalid("imported capture does not match the final StatePoint digest"));
     }
     let closure_disks = manifest.block_digests.iter().map(|(id, digest)| {
@@ -1044,6 +1044,10 @@ fn publish_capture(
     cancel.check().map_err(invalid)?;
     if !existing {
         let from = stage.path().join(representation);
+        if moved {
+            archive.received.as_ref().expect("moved received StatePoint")
+                .sync_adopted_chunks(&prefix, &from, cancel)?;
+        }
         backup_closure::sync_directories(&from).map_err(invalid)?;
         fs::rename(from, &destination).map_err(invalid)?;
         File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;

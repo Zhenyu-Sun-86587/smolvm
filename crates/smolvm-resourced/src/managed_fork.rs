@@ -261,14 +261,15 @@ pub(crate) fn submit(
         return Err(invalid("invalid StatePoint operation parameters"));
     }
     let names = serde_json::to_string(&input.children).map_err(invalid)?;
-    let capture = if fork {key(id,"ram",0)} else if rollback {key(id,"rescue",0)}
+    let capture = if fork {key(id,"ram",0)} else if rollback {key(id,"rollback-source",0)}
         else {input.capture_id.clone().unwrap_or_else(||key(id,"point",0))};
     let target = if rollback {input.capture_id.as_deref()} else {None};
     let mode = if rollback {Some(input.mode.as_deref().unwrap_or("clone_conflicts"))} else {None};
     if let Some(prior) = c.db.query_row(
         "SELECT children,capture_id,restore_capture_id,volume_restore_policy,admission_mode,memory_fork_backend FROM managed_fork_batches WHERE operation_id=?",
         [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)) ).optional()? {
-        if prior.0!=names || prior.1!=capture || prior.2.as_deref()!=target || prior.3.as_deref()!=mode || prior.4!=admission || prior.5!=requested.as_str() {
+        if prior.0!=names || (prior.1!=capture && !(rollback && prior.1==key(id,"rescue",0)))
+            || prior.2.as_deref()!=target || prior.3.as_deref()!=mode || prior.4!=admission || prior.5!=requested.as_str() {
             return Err(Fault::new("E_IDEMPOTENCY_CONFLICT","capture parameters changed"));
         }
         return c.begin(r,kind);
@@ -278,14 +279,15 @@ pub(crate) fn submit(
         "SELECT EXISTS(SELECT 1 FROM managed_fork_batches WHERE capture_id=?)",[&capture],|r|r.get::<_,bool>(0))?) {
         return Err(conflict("capture ID is already allocated"));
     }
-    if let Some(target)=target {
+    let target_root = if let Some(target)=target {
         let record=c.require_statepoint(target)?;
         let original=c.operation(&record.operation_id)?;
         if original.instance_id!=expected.instance_id || original.bundle_digest!=bundle || original.route_id!=route
             || record.phase!="durable" || record.export.purpose!=Purpose::Checkpoint {
             return Err(conflict("rollback requires a durable checkpoint of this instance and bundle"));
         }
-    }
+        Some(record.point.representation_id)
+    } else { None };
     let incarnation = expected
         .incarnation_id
         .as_deref()
@@ -329,7 +331,8 @@ pub(crate) fn submit(
         return Err(Fault::new("E_CAPABILITY_UNSUPPORTED","this source vsock has no verified parked rebind contract"));
     }
     let (native, kernel, _) = memory_fork_backends(&inv, Some(&template.machine), bundle);
-    let selected = requested.select(fork, native, kernel)?;
+    let disk_only = rollback || crate::machine_migration::cold_source_operation(c, id)?;
+    let selected = if disk_only { "native" } else { requested.select(fork, native, kernel)? };
     let (session, token, anchor) = if inv.source_disposition == "STANDBY" {
         let (standby_session, standby_token, anchor) = standby_scope(c, incarnation)?;
         // Keep the Guest parked under its original token while assigning a
@@ -408,9 +411,11 @@ pub(crate) fn submit(
         storage_bytes: storage,
     };
     let operation = c.begin_with(r,kind,|tx|{
-        if !fork && selected == "kernel_cow" {
+        if let Some(root) = &target_root {
+            tx.execute("INSERT INTO root_refs VALUES('rollback_target',?,?,'active',1,?)", params![id,root,id])?;
+        } else if !fork && selected == "kernel_cow" {
             admission::require_kernel_capture_space(tx, capacity.memory_mib)?;
-        } else if !fork {
+        } else if !fork && !disk_only {
             admission::require_capture_space(tx, capacity.memory_mib)?;
         }
         if selected == "kernel_cow" {
@@ -539,7 +544,9 @@ pub(crate) fn cancel(c: &mut Catalog, r: &Request, control: Control) -> Result<O
     let durable=matches!(op.kind.as_str(),"vm_snapshot"|"hibernate"|"vm_rollback");
     if durable {
         let (stage,point):(String,Option<String>)=c.db.query_row("SELECT b.stage,p.phase FROM managed_fork_batches b LEFT JOIN statepoints p USING(capture_id) WHERE b.operation_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        if matches!(point.as_deref(),Some("stop_committed"|"hibernated")) || op.kind=="vm_snapshot" && (point.is_some() || matches!(stage.as_str(),"source_return"|"waking"|"checkpoint_export")) {
+        if matches!(point.as_deref(),Some("stop_committed"|"hibernated"))
+            || matches!(stage.as_str(), "rollback_cut" | "rollback_target" | "rollback_activating")
+            || op.kind=="vm_snapshot" && (point.is_some() || matches!(stage.as_str(),"source_return"|"waking"|"checkpoint_export")) {
             return Err(Fault::new("E_OPERATION_HAS_EFFECTS","the durable capture has passed its cancellation boundary"));
         }
     }
@@ -647,8 +654,8 @@ impl Job {
             escrow.import_native(c, &self.resource, &op, &source, &mut capture)?;
             (capture.checkpoint, capture.helper_digest, roots, disks)
         };
-        crate::activation_catalog::pin_source_tap(c, &self.resource, &source, self.network)?;
         let tx = c.db.unchecked_transaction()?;
+        crate::activation_catalog::pin_source_tap(c, &self.resource, &source, self.network)?;
         for root in roots {
             tx.execute(
                 "INSERT OR IGNORE INTO root_refs VALUES('fork_capture',?,?,'active',1,?)",
@@ -1270,7 +1277,8 @@ impl Actor {
                 }
             }
             "arming" => {
-                if matches!(j.kind.as_str(), "vm_snapshot" | "hibernate" | "vm_rollback") {
+                if matches!(j.kind.as_str(), "vm_snapshot" | "hibernate")
+                    && !crate::machine_migration::cold_source_operation(c, &j.id)? {
                     crate::saved_files::record_mounts(c, &ep, &j.id)?;
                 }
                 let state = j.gate(&ep, "PREPARE", "2500 15000")?;
@@ -1344,6 +1352,8 @@ impl Actor {
                 let started = Instant::now();
                 let mut command = if j.kernel_cow {
                     format!("CAPTURE_KERNEL_PREPARE {scope}")
+                } else if j.kind == "vm_rollback" || crate::machine_migration::cold_source_operation(c, &j.id)? {
+                    format!("CAPTURE_PREPARE {scope} parked-disks")
                 } else {
                     format!("CAPTURE_PREPARE {scope} parked")
                 };
@@ -1447,12 +1457,25 @@ impl Actor {
 /// may release the parent, but only its actor can publish the terminal result.
 pub(crate) fn source_exited(tx:&rusqlite::Transaction<'_>,inc:&str)->Result<()> {
     let mut q=tx.prepare("SELECT b.operation_id,o.kind,b.checkpoint IS NOT NULL AND b.stage!='kernel_abandon',
-        p.phase,b.credential_relay_hold IS NOT NULL FROM managed_fork_batches b JOIN operations o USING(operation_id)
+        p.phase,b.credential_relay_hold IS NOT NULL,b.stage FROM managed_fork_batches b JOIN operations o USING(operation_id)
         LEFT JOIN statepoints p USING(capture_id) WHERE b.source_incarnation=? AND b.source_released=0 AND o.phase='NEW'")?;
-    let jobs=q.query_map([inc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let jobs=q.query_map([inc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?,r.get::<_,String>(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(q);
-    for (id,kind,volatile,phase,preserve_relay) in jobs {
+    for (id,kind,volatile,phase,preserve_relay,stage) in jobs {
         if phase.as_deref()==Some("stop_committed") {continue}
+        if kind == "vm_rollback" && stage == "rollback_cut" {
+            tx.execute("UPDATE managed_fork_batches SET stage='rollback_target',source_released=1,error=NULL
+                WHERE operation_id=? AND stage='rollback_cut'", [&id])?;
+            continue;
+        }
+        if stage == "cold_retiring" {
+            tx.execute("UPDATE managed_fork_batches SET stage='complete',source_released=1,error=NULL
+                WHERE operation_id=? AND stage='cold_retiring'", [&id])?;
+            tx.execute("UPDATE operations SET phase='COMPLETED',revision=revision+1 WHERE operation_id=? AND phase='NEW'", [&id])?;
+            tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind='operation' AND owner_id=? AND state='active'", [&id])?;
+            tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?", [&id])?;
+            continue;
+        }
         let next=match kind.as_str() {
             "independent_fork"|"fork_batch" if volatile && !preserve_relay=>"children",
             "vm_snapshot" if matches!(phase.as_deref(),Some("exporting"|"durable"))=>"checkpoint_export",
@@ -1484,8 +1507,8 @@ pub(crate) fn finish_abort(c:&mut Catalog,id:&str,error:Option<&str>)->Result<()
     tx.commit()?;
     Ok(())
 }
-fn drop_capture_pins(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
-    tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind IN ('fork_capture','kernel_anchor_export') AND owner_id=? AND state='active'", [id])?;
+pub(crate) fn drop_capture_pins(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind IN ('fork_capture','kernel_anchor_export','rollback_target') AND owner_id=? AND state='active'", [id])?;
     Ok(())
 }
 fn release(c: &mut Catalog, j: &Job) -> Result<()> {
@@ -1551,6 +1574,7 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
         Err(error) if error.code == "E_RECOVERING" => pending.clear(),
         Err(error) => return Err(error),
     }
+    let mut launches = Vec::with_capacity(pending.len());
     for (op, name, instance, epoch) in pending {
         let mut machine = base.clone();
         machine.name = name.clone();
@@ -1574,21 +1598,54 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
                 parent.request_digest, j.resource, name
             )))
         );
-        let tx = c.db.transaction()?;
-        tx.execute(
-            "INSERT INTO operations VALUES(?,'restore_target',?,?,?,?,?,NULL,'NEW','NONE',1)",
-            params![op, digest, parent.route_id, instance, parent.bundle_digest, epoch],
-        )?;
-        if tx.execute("INSERT INTO instance_bindings(route_id,instance_id,execution_epoch,active_operation_id)
-             VALUES(?,?,?,?) ON CONFLICT(route_id,instance_id) DO UPDATE SET active_operation_id=excluded.active_operation_id
-             WHERE incarnation_id IS NULL AND active_operation_id IS NULL AND execution_epoch=excluded.execution_epoch",
-             params![parent.route_id,instance,epoch,op])? != 1 {
-            return Err(conflict("child binding changed before dispatch"));
+        let spec = serde_json::to_string(&machine).map_err(invalid)?;
+        let devices = serde_json::to_string(&devices).map_err(invalid)?;
+        launches.push((op, name, instance, epoch, inc, digest, spec, devices));
+    }
+    if !launches.is_empty() {
+        let mut tx = c.db.transaction()?;
+        for (op, name, instance, epoch, inc, digest, spec, devices) in launches {
+            let child = tx.savepoint()?;
+            child.execute(
+                "INSERT INTO operations VALUES(?,'restore_target',?,?,?,?,?,NULL,'NEW','NONE',1)",
+                params![op, digest, parent.route_id, instance, parent.bundle_digest, epoch],
+            )?;
+            let exact_binding = child.execute(
+                "INSERT INTO instance_bindings(route_id,instance_id,execution_epoch,active_operation_id)
+                 VALUES(?,?,?,?) ON CONFLICT(route_id,instance_id) DO UPDATE SET active_operation_id=excluded.active_operation_id
+                 WHERE incarnation_id IS NULL AND active_operation_id IS NULL AND execution_epoch=excluded.execution_epoch",
+                params![parent.route_id, instance, epoch, op],
+            )? == 1;
+            if !exact_binding {
+                child.finish()?;
+                tx.execute(
+                    "UPDATE managed_fork_children SET admission_error='E_STALE_EXECUTION'
+                     WHERE batch_id=? AND operation_id=?",
+                    params![j.id, op],
+                )?;
+                tx.execute(
+                    "UPDATE managed_budget_holds SET state='released'
+                     WHERE operation_id=? AND instance_id=? AND state='reserved'",
+                    params![j.id, instance],
+                )?;
+                continue;
+            }
+            child.execute(
+                "INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,spec_json,devices_json,vcpus,memory_mib)
+                 VALUES(?,?,?,?,?,?,?,?)",
+                params![op, inc, namespace, name, spec, devices, base.cpus, base.memory_mib],
+            )?;
+            child.execute(
+                "UPDATE managed_budget_holds SET operation_id=? WHERE operation_id=? AND instance_id=? AND state='reserved'",
+                params![op, j.id, instance],
+            )?;
+            child.execute(
+                "INSERT OR IGNORE INTO root_refs SELECT 'operation',?,resource_id,'active',1,?
+                 FROM root_refs WHERE owner_kind='fork_capture' AND owner_id=? AND state='active'",
+                params![op, op, j.id],
+            )?;
+            child.commit()?;
         }
-        tx.execute("INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,spec_json,devices_json,vcpus,memory_mib) VALUES(?,?,?,?,?,?,?,?)",
-            params![op,inc,namespace,name,serde_json::to_string(&machine).map_err(invalid)?,serde_json::to_string(&devices).map_err(invalid)?,machine.cpus,machine.memory_mib])?;
-        tx.execute("UPDATE managed_budget_holds SET operation_id=? WHERE operation_id=? AND instance_id=? AND state='reserved'",params![op,j.id,instance])?;
-        tx.execute("INSERT OR IGNORE INTO root_refs SELECT 'operation',?,resource_id,'active',1,? FROM root_refs WHERE owner_kind='fork_capture' AND owner_id=? AND state='active'",params![op,op,j.id])?;
         tx.commit()?;
     }
     let (total, done, failed, retryable): (i64,i64,i64,i64) = c.db.query_row(

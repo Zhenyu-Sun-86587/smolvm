@@ -76,12 +76,14 @@ fn running_access(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Res
 
 pub(super) fn receipt(db: &Connection, instance: &str, id: &str) -> Result<Value> {
     let offset = wall()?.saturating_sub(monotonic()?);
-    Ok(db.query_row("SELECT kind,state,revision,reason,incarnation_id,epoch,semantics,wake_operation,authorization_revision,endpoint_revision,expires_at
-        FROM lifecycle_protections WHERE instance_id=? AND id=?",params![instance,id],|r|
+    Ok(db.query_row("SELECT p.kind,p.state,p.revision,p.reason,p.incarnation_id,p.epoch,p.semantics,p.wake_operation,
+           p.authorization_revision,p.endpoint_revision,p.expires_at,COALESCE(d.stage,'')
+        FROM lifecycle_protections p LEFT JOIN lifecycle_decisions d ON d.id=p.wake_operation
+        WHERE p.instance_id=? AND p.id=?",params![instance,id],|r|
         Ok(json!({"protection_id":id,"instance_id":instance,"kind":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
             "reason":r.get::<_,String>(3)?,"incarnation_id":r.get::<_,Option<String>>(4)?,"execution_epoch":r.get::<_,i64>(5)?,
             "expires_at_unix_ms":r.get::<_,Option<i64>>(10)?.map(|d|d.saturating_add(offset)),"semantics_version":r.get::<_,i64>(6)?,"wake_operation":r.get::<_,Option<String>>(7)?,"authorization_revision":r.get::<_,Option<i64>>(8)?,
-            "endpoint_revision":r.get::<_,Option<i64>>(9)?})))?)
+            "endpoint_revision":r.get::<_,Option<i64>>(9)?,"wake_stage":r.get::<_,String>(11)?})))?)
 }
 
 pub(crate) fn mutate(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> Result<Value> {
@@ -176,12 +178,12 @@ pub(crate) fn mutate(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> 
                     if expected.execution_epoch == 0 && first_launch.is_none() {
                         return Err(conflict("a fresh System binding needs its first launch plan"));
                     }
-                    if policy.permits_wake(trigger) {
-                        "wake"
-                    } else if matches!(trigger, "api_access" | "service_access")
+                    if matches!(trigger, "api_access" | "service_access")
                         && running_access(tx, r.scope()?.0, expected)?
                     {
                         "hold"
+                    } else if policy.permits_wake(trigger) {
+                        "wake"
                     } else {
                         return Err(Fault::new(
                             "E_PERMISSION_DENIED",

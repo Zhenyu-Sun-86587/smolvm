@@ -2,18 +2,19 @@
 use super::boot_environment;
 use crate::agent::KrunFunctions;
 use crate::{deep_state, process, systemd_scope, Error, Result};
+use smolvm_resourced::LaunchEvent;
 use smolvm_resourced::managed::Plan;
 use smolvm_resourced::migration_preparation::Preparation;
-use smolvm_resourced::native_client::{Client, ExecutionRef};
+use smolvm_resourced::native_client::{Client, ExecutionRef, ManagedLaunchWatch};
 use smolvm_resourced::network_client::WorkerNetworkScope;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, Once, mpsc};
+use std::sync::{Arc, Mutex, Once, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,38 +40,40 @@ struct Boot {
 }
 
 const MAX_MANAGED_LAUNCHES: usize = 8;
-const LAUNCH_SCAN_INTERVAL: Duration = Duration::from_millis(600);
+const RETRY_UNAVAILABLE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct LaunchSlots {
     active: HashSet<String>,
-    retry_after: HashMap<String, Instant>,
+    attempted: HashSet<String>,
+    generation: u64,
     waiting_for_slot: bool,
 }
 
 impl LaunchSlots {
-    fn begin_scan(&mut self, now: Instant) {
+    fn begin_scan(&mut self, generation: u64) {
         self.waiting_for_slot = false;
-        self.retry_after.retain(|_, until| *until > now);
+        if self.generation != generation {
+            self.generation = generation;
+            self.attempted.clear();
+        }
     }
 
-    fn try_start(&mut self, id: &str, now: Instant) -> bool {
-        if self.active.contains(id) || self.retry_after.get(id).is_some_and(|until| *until > now) {
+    fn try_start(&mut self, id: &str) -> bool {
+        if self.active.contains(id) || self.attempted.contains(id) {
             return false;
         }
         if self.active.len() >= MAX_MANAGED_LAUNCHES {
             self.waiting_for_slot = true;
             return false;
         }
+        self.attempted.insert(id.to_owned());
         self.active.insert(id.to_owned())
     }
 
-    fn complete(&mut self, id: String, now: Instant) -> bool {
-        self.active.remove(&id);
-        // A failed or no-effect drive may still be listed as pending.
-        // Make its slot available to other work without immediately retrying it.
-        self.retry_after.insert(id, now + LAUNCH_SCAN_INTERVAL);
-        self.waiting_for_slot
+    fn complete(&mut self, id: &str) -> bool {
+        self.active.remove(id);
+        self.waiting_for_slot || !self.attempted.contains(id)
     }
 }
 
@@ -103,100 +106,187 @@ impl Drop for ParkedLaunch {
 type PreparedLaunches = Arc<Mutex<HashMap<String, ParkedLaunch>>>;
 
 static DISPATCH: Once = Once::new();
+static LOCAL_WAKE: OnceLock<LaunchEvent> = OnceLock::new();
+static LOCAL_CHANGE: AtomicBool = AtomicBool::new(false);
+static RETRY_NEEDED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn notify_launch_delivery() {
+    LOCAL_CHANGE.store(true, Ordering::Release);
+    if let Some(wake) = LOCAL_WAKE.get() {
+        wake.notify();
+    }
+}
+
 pub(super) fn dispatch(socket: PathBuf) {
     DISPATCH.call_once(move || {
+        let wake = LOCAL_WAKE.get_or_init(|| LaunchEvent::new().expect("managed launch event"));
         thread::Builder::new()
             .name("managed-launches".into())
             .spawn(move || {
                 let slots = Arc::new(Mutex::new(LaunchSlots::default()));
                 let preparing = Arc::new(Mutex::new(LaunchSlots::default()));
                 let prepared = PreparedLaunches::default();
-                let (wake, completed) = mpsc::sync_channel(1);
-                let mut next_scan = Instant::now();
+                let mut watch: Option<ManagedLaunchWatch> = None;
+                let mut generation = 1;
+                let mut retry = None;
                 loop {
-                    let periodic = Instant::now() >= next_scan;
                     boot_environment::reap();
-                    if let Ok(serve) = deep_state::require_instance() {
-                        if let Ok(client) = super::launch::verified_client(&socket) {
-                            let candidates = client.migration_preparations(&serve);
-                            if let Ok(plans) = client.managed_pending(&serve) {
-                                let now = Instant::now();
-                                slots.lock().unwrap().begin_scan(now);
-                                if let Ok(candidates) = candidates {
-                                    let live: HashSet<_> = candidates.iter().map(|p| p.operation_id.as_str())
-                                        .chain(plans.iter().map(|p| p.launch.operation_id.as_str())).collect();
-                                    prepared.lock().unwrap().retain(|id, _| live.contains(id.as_str()));
-                                    preparing.lock().unwrap().begin_scan(now);
-                                    for prep in candidates {
-                                        let prepared_now = prepared.lock().unwrap();
-                                        let mut preparing_now = preparing.lock().unwrap();
-                                        if prepared_now.len() + preparing_now.active.len() >= MAX_MANAGED_LAUNCHES {
-                                            break;
-                                        }
-                                        if prepared_now.contains_key(&prep.operation_id)
-                                            || !preparing_now.try_start(&prep.operation_id, now) {
-                                            continue;
-                                        }
-                                        drop(prepared_now);
-                                        drop(preparing_now);
-                                        let prepared = Arc::clone(&prepared);
-                                        let preparing = Arc::clone(&preparing);
-                                        let socket = socket.clone();
-                                        let bundle = client.bundle.to_string();
-                                        let serve = serve.clone();
-                                        let wake = wake.clone();
-                                        thread::spawn(move || {
-                                            let client = Client { socket: &socket, bundle: &bundle };
-                                            let id = prep.operation_id.clone();
-                                            match prepare_launch(&client, &serve, prep, &prepared) {
-                                                Ok(true) => {
-                                                    let _ = wake.try_send(());
-                                                }
-                                                Ok(false) => (),
-                                                Err(error) => tracing::debug!(operation_id=%id,%error,"Fenced migration preparation"),
-                                            }
-                                            preparing.lock().unwrap().complete(id, Instant::now());
-                                        });
-                                    }
-                                }
-                                for plan in plans {
-                                    let id = plan.launch.operation_id.clone();
-                                    let mut open = slots.lock().unwrap();
-                                    if !open.try_start(&id, now) {
-                                        if open.waiting_for_slot {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    drop(open);
-                                    let slots = Arc::clone(&slots);
-                                    let prepared = Arc::clone(&prepared);
-                                    let socket = socket.clone();
-                                    let bundle = client.bundle.to_string();
-                                    let wake = wake.clone();
-                                    thread::spawn(move || {
-                                        let client = Client { socket: &socket, bundle: &bundle };
-                                        if let Err(error) = drive(&client, &plan, &prepared) {
-                                            tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
-                                        }
-                                        if slots.lock().unwrap().complete(id, Instant::now()) {
-                                            let _ = wake.try_send(());
-                                        }
-                                    });
-                                }
-                            }
+                    let next = (|| -> Result<_> {
+                        let serve = deep_state::require_instance()?;
+                        let client = super::launch::verified_client(&socket).map_err(failed)?;
+                        if watch.is_none() {
+                            watch = match client.watch_managed_launches() {
+                                Ok(watch) => Some(watch),
+                                Err(error) if matches!(error.code.as_str(),
+                                    "E_CAPABILITY_UNSUPPORTED" | "E_PROTOCOL_UNSUPPORTED" | "E_INVALID_REQUEST") => None,
+                                Err(error) => return Err(failed(error)),
+                            };
                         }
+                        // Subscribe before the scan. A commit or a materialization
+                        // during the scan remains readable on the eventfd.
+                        let candidates = client.migration_preparations(&serve).map_err(failed)?;
+                        let plans = client.managed_pending(&serve).map_err(failed)?;
+                        let next_expiry = plans.iter().filter_map(|plan| {
+                            let remaining = plan.boot_environment.as_ref()?.expires_ms
+                                - smolvm_resourced::boot_environment::wall_ms();
+                            (remaining > 0).then(|| Instant::now() + Duration::from_millis(remaining as u64))
+                        }).min();
+                        slots.lock().unwrap().begin_scan(generation);
+                        preparing.lock().unwrap().begin_scan(generation);
+                        let live: HashSet<_> = candidates.iter().map(|p| p.operation_id.as_str())
+                            .chain(plans.iter().map(|p| p.launch.operation_id.as_str())).collect();
+                        prepared.lock().unwrap().retain(|id, _| live.contains(id.as_str()));
+                        for prep in candidates {
+                            let prepared_now = prepared.lock().unwrap();
+                            let mut preparing_now = preparing.lock().unwrap();
+                            if prepared_now.len() + preparing_now.active.len() >= MAX_MANAGED_LAUNCHES {
+                                preparing_now.waiting_for_slot = true;
+                                break;
+                            }
+                            if prepared_now.contains_key(&prep.operation_id)
+                                || !preparing_now.try_start(&prep.operation_id) {
+                                continue;
+                            }
+                            drop(prepared_now);
+                            drop(preparing_now);
+                            let prepared = Arc::clone(&prepared);
+                            let preparing = Arc::clone(&preparing);
+                            let socket = socket.clone();
+                            let bundle = client.bundle.to_string();
+                            let serve = serve.clone();
+                            thread::spawn(move || {
+                                let client = Client { socket: &socket, bundle: &bundle };
+                                let id = prep.operation_id.clone();
+                                let refill = match prepare_launch(&client, &serve, prep, &prepared) {
+                                    Ok(true) => {
+                                        notify_launch_delivery();
+                                        false
+                                    }
+                                    Ok(false) => false,
+                                    Err(error) => {
+                                        tracing::debug!(operation_id=%id,%error,"Fenced migration preparation");
+                                        RETRY_NEEDED.store(true, Ordering::Release);
+                                        true
+                                    }
+                                };
+                                if preparing.lock().unwrap().complete(&id) || refill {
+                                    wake.notify();
+                                }
+                            });
+                        }
+                        for plan in plans {
+                            let id = plan.launch.operation_id.clone();
+                            let mut open = slots.lock().unwrap();
+                            if !open.try_start(&id) {
+                                if open.waiting_for_slot {
+                                    break;
+                                }
+                                continue;
+                            }
+                            drop(open);
+                            let slots = Arc::clone(&slots);
+                            let prepared = Arc::clone(&prepared);
+                            let socket = socket.clone();
+                            let bundle = client.bundle.to_string();
+                            thread::spawn(move || {
+                                let client = Client { socket: &socket, bundle: &bundle };
+                                let retry = if let Err(error) = drive(&client, &plan, &prepared) {
+                                    tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
+                                    RETRY_NEEDED.store(true, Ordering::Release);
+                                    true
+                                } else {
+                                    false
+                                };
+                                if slots.lock().unwrap().complete(&id) || retry {
+                                    wake.notify();
+                                }
+                            });
+                        }
+                        Ok(next_expiry)
+                    })();
+                    if RETRY_NEEDED.swap(false, Ordering::AcqRel) {
+                        retry.get_or_insert_with(|| Instant::now() + RETRY_UNAVAILABLE);
                     }
-                    // A refill scan must not push the regular discovery of
-                    // new launches and Worker reconnects farther into the future.
-                    if periodic {
-                        next_scan = Instant::now() + LAUNCH_SCAN_INTERVAL;
+                    let deadline = match next {
+                        Ok(expiry) if watch.is_some() => expiry.into_iter().chain(retry).min(),
+                        Ok(_) => Some(Instant::now() + RETRY_UNAVAILABLE),
+                        Err(error) => {
+                            tracing::debug!(%error, "Managed launch discovery unavailable");
+                            watch = None;
+                            Some(Instant::now() + RETRY_UNAVAILABLE)
+                        }
+                    };
+                    let mut poll = [
+                        poll_fd(wake.fd(), libc::POLLIN),
+                        poll_fd(watch.as_ref().map_or(-1, |w| w.event.fd()), libc::POLLIN),
+                        poll_fd(watch.as_ref().map_or(-1, ManagedLaunchWatch::connection), 0),
+                    ];
+                    let timed_out = match poll_until(&mut poll, deadline) {
+                        Ok(ready) => !ready,
+                        Err(error) => {
+                            tracing::warn!(%error, "Managed launch watch failed");
+                            watch = None;
+                            thread::sleep(RETRY_UNAVAILABLE);
+                            true
+                        }
+                    };
+                    if poll[2].revents != 0 {
+                        watch = None;
                     }
-                    let _ = completed.recv_timeout(next_scan.saturating_duration_since(Instant::now()));
+                    let worker_changed = watch.as_ref().is_some_and(|w| w.event.take().unwrap_or(false));
+                    let _ = wake.take();
+                    let local_changed = LOCAL_CHANGE.swap(false, Ordering::AcqRel);
+                    if timed_out || worker_changed || poll[2].revents != 0 || local_changed {
+                        generation += 1;
+                    }
+                    if retry.is_some_and(|due| Instant::now() >= due) {
+                        retry = None;
+                    }
                 }
             })
             .expect("managed launch dispatcher");
     });
+}
+
+fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
+    libc::pollfd { fd, events, revents: 0 }
+}
+
+fn poll_until(poll: &mut [libc::pollfd], deadline: Option<Instant>) -> std::io::Result<bool> {
+    loop {
+        let timeout = deadline.map_or(-1, |due| {
+            let now = Instant::now();
+            if due <= now { 0 } else { due.duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32 }
+        });
+        let count = unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, timeout) };
+        if count >= 0 {
+            return Ok(count != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 fn directory(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
@@ -537,9 +627,22 @@ fn confirm(
 ) -> Result<()> {
     let launch = &plan.launch;
     let deadline = Instant::now() + Duration::from_secs(120);
+    let directory = control.parent().ok_or_else(|| failed("missing native control directory"))?;
+    let inotify = watch_control_directory(directory)?;
+    let watch = match client.watch_managed_launches() {
+        Ok(watch) => Some(watch),
+        Err(error) if matches!(error.code.as_str(),
+            "E_CAPABILITY_UNSUPPORTED" | "E_PROTOCOL_UNSUPPORTED") => None,
+        Err(error) => return Err(failed(error)),
+    };
+    let pidfd = child.as_ref().and_then(|child| {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    });
     let mut bound = false;
     loop {
-        if control.exists() {
+        let control_exists = control.exists();
+        if control_exists {
             if !bound && client.bind_control(launch, control).is_ok() {
                 bound = true;
             }
@@ -568,37 +671,63 @@ fn confirm(
             .transpose()?
             .flatten()
             .is_some();
-        // A restarted launcher has no Child handle. The previous VMM may
-        // leave a Unix socket path behind after it has exited.
-        if exited || (child.is_none() && (!bound || !control.exists())) {
-            let binding = client
-                .binding(&launch.execution.instance_id)
-                .map_err(failed)?;
-            if binding.expected() == launch.execution {
-                if client.fence_exit(&launch.execution).is_err() && !exited {
-                    thread::sleep(Duration::from_millis(150));
-                    if Instant::now() < deadline {
-                        continue;
-                    }
-                    return Err(failed("awaiting the registered native endpoint"));
-                }
-            }
-            if exited || binding.expected() == launch.execution {
-                let current = client
-                    .binding(&launch.execution.instance_id)
-                    .map_err(failed)?
-                    .expected();
+        if exited || (child.is_none() && (!bound || !control_exists)) {
+            let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
+            let fenced = binding.expected() == launch.execution
+                && client.fence_exit(&launch.execution).is_ok();
+            if exited || fenced {
+                let current = client.binding(&launch.execution.instance_id).map_err(failed)?.expected();
                 if current.incarnation_id.is_some() {
                     return Err(failed("execution exit not yet fenced"));
                 }
                 return abort_launch(client, plan, &current);
             }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(failed("waiting for native control"));
         }
-        thread::sleep(Duration::from_millis(120));
+        let mut poll = [
+            poll_fd(inotify.as_raw_fd(), libc::POLLIN),
+            poll_fd(pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
+            poll_fd(watch.as_ref().map_or(-1, |w| w.event.fd()), libc::POLLIN),
+            poll_fd(watch.as_ref().map_or(-1, ManagedLaunchWatch::connection), 0),
+        ];
+        // Linux announces the socket inode as soon as bind finishes. A
+        // connection in that narrow window may precede listen.
+        let next = if !bound && control_exists {
+            deadline.min(now + Duration::from_millis(12))
+        } else if watch.is_none() || (child.is_some() && pidfd.is_none()) {
+            deadline.min(now + Duration::from_millis(100))
+        } else {
+            deadline
+        };
+        poll_until(&mut poll, Some(next))?;
+        if poll[3].revents != 0 {
+            return Err(failed("Worker disconnected during native control confirmation"));
+        }
+        if poll[0].revents & libc::POLLIN != 0 {
+            let mut events = [0u8; 4096];
+            unsafe { libc::read(inotify.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
+        }
+        if let Some(watch) = &watch {
+            watch.event.take()?;
+        }
     }
+}
+
+fn watch_control_directory(path: &Path) -> Result<OwnedFd> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(failed)?;
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_DELETE_SELF | libc::IN_ONLYDIR;
+    if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(fd)
 }
 
 fn abort_launch(client: &Client<'_>, plan: &Plan, expected: &ExecutionRef) -> Result<()> {
@@ -796,24 +925,27 @@ mod tests {
 
     #[test]
     fn completion_releases_a_slot_without_restarting_the_same_pending_launch() {
-        let start = Instant::now();
         let mut slots = LaunchSlots::default();
-        assert!(slots.try_start("only-launch", start));
-        assert!(!slots.complete("only-launch".into(), start));
-        assert!(slots.try_start("finishes", start));
+        slots.begin_scan(1);
+        assert!(slots.try_start("only-launch"));
+        assert!(!slots.complete("only-launch"));
+        assert!(slots.try_start("finishes"));
         for index in 1..MAX_MANAGED_LAUNCHES {
-            assert!(slots.try_start(&format!("running-{index}"), start));
+            assert!(slots.try_start(&format!("running-{index}")));
         }
 
-        assert!(!slots.try_start("queued", start));
-        assert!(slots.complete("finishes".into(), start));
-        slots.begin_scan(start);
-        assert!(!slots.try_start("finishes", start));
-        assert!(slots.try_start("queued", start));
+        assert!(!slots.try_start("queued"));
+        assert!(slots.complete("finishes"));
+        slots.begin_scan(1);
+        assert!(!slots.try_start("finishes"));
+        assert!(slots.try_start("queued"));
         assert_eq!(slots.active.len(), MAX_MANAGED_LAUNCHES);
 
-        let retry_at = start + LAUNCH_SCAN_INTERVAL;
-        assert!(!slots.complete("queued".into(), retry_at));
-        assert!(slots.try_start("finishes", retry_at));
+        assert!(!slots.complete("queued"));
+        slots.begin_scan(2);
+        assert!(slots.try_start("finishes"));
+        slots.begin_scan(3);
+        assert!(slots.complete("finishes"));
+        assert!(slots.try_start("finishes"));
     }
 }

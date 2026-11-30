@@ -32,8 +32,8 @@ fn materialized_ram_link(link: &Path, store: &Path) -> bool {
         && elements.next().is_none()
 }
 
-fn immutable_ram_identity(meta: &Metadata, size: u64) -> Option<Identity> {
-    (meta.is_file() && meta.nlink() == 0 && meta.mode() & 0o222 == 0 && meta.len() == size)
+fn immutable_ram_identity(meta: &Metadata, size: u64, links: u64) -> Option<Identity> {
+    (meta.is_file() && meta.nlink() == links && meta.mode() & 0o222 == 0 && meta.len() == size)
         .then(|| (meta.dev(), meta.ino(), meta.len()))
 }
 
@@ -55,7 +55,7 @@ fn retained_identity(pid: i32, directory: &Path, size: u64) -> Result<Identity> 
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(host_io(error)),
         };
-        if let Some(identity) = immutable_ram_identity(&meta, size) {
+        if let Some(identity) = immutable_ram_identity(&meta, size, 0) {
             identities.insert(identity);
         }
     }
@@ -127,7 +127,11 @@ impl Worker {
         // then obtain the actual open description and verify the packed bytes.
         // The checkpoint descriptor has already been consumed by the loader.
         let size = point.point.memory_bytes().map_err(corrupt)?;
-        let identity = retained_identity(execution.pid, directory, size)?;
+        let (identity, links) = match statepoint_store::local_ram(directory, &manifest).map_err(corrupt)? {
+            Some(file) => (immutable_ram_identity(&file.metadata().map_err(host_io)?, size, 1)
+                .ok_or_else(fail)?, 1),
+            None => (retained_identity(execution.pid, directory, size)?, 0),
+        };
         let endpoint = Endpoint::load(&self.catalog.db, &execution.incarnation_id, &self.boot)?;
         let files = endpoint
             .recover_descriptors("reader", &[identity])?
@@ -141,13 +145,13 @@ impl Worker {
         if flags < 0
             || flags & libc::O_PATH != 0
             || flags & libc::O_ACCMODE != libc::O_RDONLY
-            || immutable_ram_identity(&before, size) != Some(identity)
+            || immutable_ram_identity(&before, size, links) != Some(identity)
         {
             return Err(fail());
         }
         statepoint_store::verify_retained_ram(directory, &manifest, &file).map_err(corrupt)?;
         let after = file.metadata().map_err(host_io)?;
-        if immutable_ram_identity(&after, size) != Some(identity)
+        if immutable_ram_identity(&after, size, links) != Some(identity)
             || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
         {
             return Err(fail());

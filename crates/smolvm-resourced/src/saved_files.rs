@@ -107,29 +107,36 @@ fn read_mounts(
     representation: &str,
     manifest: &Manifest,
 ) -> Result<Vec<topology::Mount>> {
+    let raw = portable_mounts(root, representation, manifest).map_err(unavailable)?
+        .ok_or_else(|| unsupported("the capture has no synchronized Guest mount topology"))?;
+    topology::parse(&raw).map_err(unavailable)
+}
+
+pub(crate) fn portable_mounts(
+    root: &Path,
+    representation: &str,
+    manifest: &Manifest,
+) -> io::Result<Option<Vec<u8>>> {
     let path = root.join(representation).join(SIDECAR);
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                unsupported("the capture has no synchronized Guest mount topology")
-            } else {
-                host(err)
-            }
-        })?;
+        .open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
     let mut raw = Vec::new();
-    file.take(40 << 10).read_to_end(&mut raw).map_err(host)?;
-    let saved: MountReceipt = serde_json::from_slice(&raw).map_err(unavailable)?;
+    file.take(40 << 10).read_to_end(&mut raw)?;
+    let saved: MountReceipt = serde_json::from_slice(&raw)?;
     if saved.capture_id != manifest.statepoint.capture_id
-        || saved.capture_digest != manifest.digest().map_err(host)?
+        || saved.capture_digest != manifest.digest()?
     {
-        return Err(unavailable(
+        return Err(io::Error::other(
             "saved mount topology belongs to a different capture",
         ));
     }
-    topology::parse(&STANDARD.decode(saved.mountinfo).map_err(unavailable)?).map_err(unavailable)
+    STANDARD.decode(saved.mountinfo).map(Some).map_err(io::Error::other)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

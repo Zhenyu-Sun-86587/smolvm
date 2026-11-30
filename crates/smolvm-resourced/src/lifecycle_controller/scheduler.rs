@@ -368,6 +368,9 @@ fn record(
     if origin == "wake" {
         tx.execute("UPDATE lifecycle_protections SET wake_operation=?,revision=revision+1 WHERE instance_id=? AND kind='wake' AND state='pending'
             AND wake_operation IS NULL",params![id,m.expected.instance_id])?;
+        if ready {
+            share_ready_access(&tx, &m.expected.instance_id, &id)?;
+        }
     }
     tx.commit()?;
     Ok(())
@@ -459,6 +462,7 @@ fn step(
             tx.execute("UPDATE lifecycle_policies SET grace_until=?,idle_since=NULL,freeze_seq=NULL WHERE instance_id=?",
                 params![monotonic()?+i64::from(m.policy.min_running_after_wake_seconds)*1000,id])?;
             tx.execute("UPDATE lifecycle_reports SET valid_until=0 WHERE instance_id=? AND collector='guest'",[id])?;
+            share_ready_access(&tx, id, &d.id)?;
         } else if !ok {
             tx.execute(
                 "UPDATE lifecycle_policies SET next_attempt=? WHERE instance_id=?",
@@ -583,6 +587,22 @@ fn finish_failed_demands(db: &Connection, d: &Decision, restore_failed: bool) ->
         db.execute("UPDATE lifecycle_protections SET wake_operation=NULL,revision=revision+1
             WHERE wake_operation=? AND kind='wake' AND state='pending'", [&d.id])?;
     }
+    Ok(())
+}
+
+fn share_ready_access(tx: &Transaction<'_>, instance: &str, wake: &str) -> Result<()> {
+    // These pending records already carry entry authorization. Current
+    // credential and endpoint authority are still checked before any stream.
+    tx.execute(
+        "UPDATE lifecycle_protections AS p SET kind='hold',state='active',
+             incarnation_id=b.incarnation_id,epoch=b.execution_epoch,revision=p.revision+1
+         FROM instance_bindings b JOIN executions e ON e.incarnation_id=b.incarnation_id
+         WHERE b.route_id='deep' AND b.instance_id=?1 AND e.phase='registered'
+           AND e.execution_epoch=b.execution_epoch AND p.instance_id=b.instance_id
+           AND p.wake_operation=?2 AND p.kind='wake' AND p.state='pending'
+           AND p.authorization_revision>0 AND p.endpoint_revision>0",
+        params![instance,wake],
+    )?;
     Ok(())
 }
 

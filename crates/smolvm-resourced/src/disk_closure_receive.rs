@@ -70,6 +70,30 @@ impl Received {
             .filter(|(member, _)| member.bytes == bytes && member.digest == digest)
             .map(|(_, stamp)| stamp)
     }
+
+    pub(super) fn sync_adopted_chunks(
+        &self,
+        prefix: &str,
+        point: &Path,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        for (name, (member, stamp)) in self.members.range(prefix.to_owned()..) {
+            let Some(relative) = name.strip_prefix(prefix) else {
+                break;
+            };
+            if member.precopy_hash.is_none() {
+                continue;
+            }
+            cancel.check().map_err(invalid)?;
+            let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
+                .open(point.join(relative)).map_err(invalid)?;
+            if &statepoint_store::file_stamp(&file).map_err(invalid)? != stamp {
+                return Err(invalid("adopted precopy chunk changed before publication"));
+            }
+            file.sync_all().map_err(invalid)?;
+        }
+        Ok(())
+    }
 }
 
 fn valid_name(name: &str) -> bool {

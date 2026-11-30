@@ -252,21 +252,23 @@ impl TargetPrecopyStore {
         let dir = self.root.join(migration_id);
         fs::create_dir_all(&dir).map_err(precopy_invalid)?;
         let dest = dir.join(hash);
+        let verify_existing = || -> Result<DiskStamp> {
+            let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
+                .open(&dest).map_err(precopy_invalid)?;
+            let stamp = statepoint_store::file_stamp(&file).map_err(precopy_invalid)?;
+            let mut digest = sha2::Sha256::new();
+            if stamp.bytes != compressed.len() as u64
+                || io::copy(&mut file, &mut digest).map_err(precopy_invalid)? != stamp.bytes
+                || format!("sha256:{:x}", digest.finalize()) != compressed_digest
+                || statepoint_store::file_stamp(&file).map_err(precopy_invalid)? != stamp
+            {
+                return Err(precopy_invalid("existing precopy chunk differs from the verified packet"));
+            }
+            Ok(stamp)
+        };
 
         let stamp = if dest.exists() {
-            let existing = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&dest)
-                .map_err(precopy_invalid)?;
-            let meta = existing.metadata().map_err(precopy_invalid)?;
-            if meta.len() == compressed.len() as u64 {
-                statepoint_store::file_stamp(&existing).map_err(precopy_invalid)?
-            } else {
-                return Err(precopy_invalid(
-                    "existing precopy chunk length conflicts with verified digest",
-                ));
-            }
+            verify_existing()?
         } else {
             let mut tmp = tempfile::Builder::new()
                 .prefix(".chunk-")
@@ -274,19 +276,13 @@ impl TargetPrecopyStore {
                 .map_err(precopy_invalid)?;
             crate::admission::require_storage_write(tmp.as_file(), compressed.len() as u64)?;
             tmp.write_all(compressed).map_err(precopy_invalid)?;
-            tmp.as_file().sync_all().map_err(precopy_invalid)?;
             let perms = std::os::unix::fs::PermissionsExt::from_mode(0o400);
             fs::set_permissions(tmp.path(), perms).map_err(precopy_invalid)?;
-            let file = match tmp.persist_noclobber(&dest) {
-                Ok(file) => file,
-                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&dest)
-                    .map_err(precopy_invalid)?,
+            match tmp.persist_noclobber(&dest) {
+                Ok(file) => statepoint_store::file_stamp(&file).map_err(precopy_invalid)?,
+                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => verify_existing()?,
                 Err(err) => return Err(precopy_invalid(err.error)),
-            };
-            statepoint_store::file_stamp(&file).map_err(precopy_invalid)?
+            }
         };
 
         let mut guard = self.inner.lock().unwrap();

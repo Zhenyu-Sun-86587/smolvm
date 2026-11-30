@@ -1,4 +1,4 @@
-//! Durable representation of a parked point using the upstream chunk store.
+//! Local sparse and portable chunk representations of a parked StatePoint.
 
 use crate::catalog::Execution;
 use crate::statepoint_capture::{Capture, Device, Export, KernelCapture, MAX_CHECKPOINT_BYTES};
@@ -9,7 +9,7 @@ use smolvm_checkpoint::{Writer, format::PackManifest, store::{self, ChunkedFile}
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Instant;
 
@@ -17,6 +17,9 @@ const MANIFEST: &str = "CaptureManifest.json";
 const CHECKPOINT: &str = "checkpoint.bin";
 const MEMORY: &str = "memory.bin";
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
+const PORTABLE: &str = "smolvm-checkpoint-zstd-sha256-v1";
+const LOCAL: &str = "smolvm-statepoint-sparse-ram-v1";
+pub(crate) const PORTABLE_CACHE: &str = ".portable";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +132,8 @@ pub(crate) struct Manifest {
     durability: String,
     closure_digest: String,
     chunk_index_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_memory: Option<DiskStamp>,
     disk_assets: Vec<DiskAsset>,
 }
 
@@ -154,9 +159,14 @@ impl Manifest {
     pub(crate) fn disk_hash_bytes(&self) -> u64 {
         self.disk_assets.iter().fold(0, |total, disk| total.saturating_add(disk.bytes))
     }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.encoding == LOCAL
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DiskStamp {
     pub(crate) device: u64,
     pub(crate) inode: u64,
@@ -273,9 +283,6 @@ fn disk_digests_verified(
     let (mut hashed_count, mut hashed_bytes, mut reused_count, mut reused_bytes) =
         (0usize, 0u64, 0usize, 0u64);
     for (resource_id, mut file) in disks {
-        if flush {
-            file.sync_all()?;
-        }
         if let Some(proof) = verified.get(&resource_id) {
             if can_reuse_verified_disk(&file, proof)? {
                 reused_count += 1;
@@ -287,6 +294,9 @@ fn disk_digests_verified(
                 });
                 continue;
             }
+        }
+        if flush {
+            file.sync_all()?;
         }
         let before = file_stamp(&file)?;
         let (bytes, digest) = hash_file_streaming(&mut file, cancel)?;
@@ -315,7 +325,7 @@ fn disk_digests_verified(
     Ok((assets, computed))
 }
 
-struct RamReader<'a> {
+pub(crate) struct RamReader<'a> {
     capture: &'a Capture,
     extents: std::vec::IntoIter<&'a crate::escrow::Extent>,
     current: Option<&'a crate::escrow::Extent>,
@@ -323,7 +333,7 @@ struct RamReader<'a> {
 }
 
 impl<'a> RamReader<'a> {
-    fn new(capture: &'a Capture) -> Self {
+    pub(crate) fn new(capture: &'a Capture) -> Self {
         let mut extents = capture
             .descriptor
             .regions
@@ -474,30 +484,15 @@ pub(crate) fn write_native_with_precopy(
                 schema: "CaptureManifest/1".into(),
                 closure_digest: digest(&serde_json::to_vec(&point)?),
                 chunk_index_digest: store::index_digest(staging.path())?,
-                encoding: "smolvm-checkpoint-zstd-sha256-v1".into(),
+                local_memory: None,
+                encoding: PORTABLE.into(),
                 durability: "durable".into(),
                 disk_assets,
                 statepoint: point.clone(),
                 required_bundle: required_bundle.clone(),
                 commit_id: commit_id.clone(),
             };
-            let mut header = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o400)
-                .open(staging.path().join(MANIFEST))?;
-            let encoded = serde_json::to_vec(&manifest)?;
-            check_export_write(&header, encoded.len() as u64)?;
-            header.write_all(&encoded)?;
-            header.sync_all()?;
-            if let Some(raw) = mountinfo.clone() {
-                crate::saved_files::write_mounts(staging.path(), &manifest, raw)?;
-            }
-            File::open(staging.path())?.sync_all()?;
-            store::publish(
-                staging.path(),
-                &directory.join(&manifest.statepoint.representation_id),
-            )?;
+            publish_manifest(directory, staging.path(), &manifest, mountinfo.clone())?;
             eprintln!(
                 "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={} dirty_chunks={} reused_chunks={} duration_us={}",
                 manifest.statepoint.capture_id,
@@ -619,31 +614,184 @@ pub(crate) fn write_verified(
         schema: "CaptureManifest/1".into(),
         closure_digest: digest(&serde_json::to_vec(&point)?),
         chunk_index_digest: store::index_digest(staging.path())?,
-        encoding: "smolvm-checkpoint-zstd-sha256-v1".into(),
+        local_memory: None,
+        encoding: PORTABLE.into(),
         durability: "durable".into(),
         disk_assets,
         statepoint: point,
         required_bundle,
         commit_id,
     };
+    publish_manifest(directory, staging.path(), &manifest, mountinfo)?;
+    Ok((manifest, computed))
+}
+
+fn publish_manifest(
+    directory: &Path,
+    staging: &Path,
+    manifest: &Manifest,
+    mountinfo: Option<Vec<u8>>,
+) -> io::Result<()> {
     let mut header = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o400)
-        .open(staging.path().join(MANIFEST))?;
-    let encoded = serde_json::to_vec(&manifest)?;
+        .open(staging.join(MANIFEST))?;
+    let encoded = serde_json::to_vec(manifest)?;
     check_export_write(&header, encoded.len() as u64)?;
     header.write_all(&encoded)?;
     header.sync_all()?;
     if let Some(raw) = mountinfo {
-        crate::saved_files::write_mounts(staging.path(), &manifest, raw)?;
+        crate::saved_files::write_mounts(staging, manifest, raw)?;
     }
-    File::open(staging.path())?.sync_all()?;
-    store::publish(
-        staging.path(),
-        &directory.join(&manifest.statepoint.representation_id),
-    )?;
+    File::open(staging)?.sync_all()?;
+    store::publish(staging, &directory.join(&manifest.statepoint.representation_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_local(
+    directory: &Path,
+    point: Point,
+    required_bundle: String,
+    commit_id: String,
+    checkpoint: &[u8],
+    ram: &mut impl Read,
+    disks: BTreeMap<String, File>,
+    verified: &BTreeMap<String, VerifiedDigest>,
+    mountinfo: Option<Vec<u8>>,
+) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
+    point.validate_checkpoint(checkpoint)?;
+    require_export_space(directory, &point)?;
+    let staging = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory)?;
+    let create = |name| OpenOptions::new().create_new(true).write(true)
+        .mode(0o400).open(staging.path().join(name));
+    let mut cpu = create(CHECKPOINT)?;
+    cpu.write_all(checkpoint)?;
+    cpu.sync_all()?;
+    let memory = create(MEMORY)?;
+    let size = point.memory_bytes()?;
+    let mut buffer = vec![0; 1 << 20];
+    let mut offset = 0;
+    while offset < size {
+        let read = (size - offset).min(buffer.len() as u64) as usize;
+        ram.read_exact(&mut buffer[..read])?;
+        check_export_write(&memory, read as u64)?;
+        let pages: Vec<_> = buffer[..read].chunks(4096).collect();
+        let mut index = 0;
+        while index < pages.len() {
+            if pages[index].iter().all(|byte| *byte == 0) {
+                index += 1;
+                continue;
+            }
+            let first = index * 4096;
+            index += 1;
+            while index < pages.len() && pages[index].iter().any(|byte| *byte != 0) {
+                index += 1;
+            }
+            let bytes = &buffer[first..read.min(index * 4096)];
+            memory.write_all_at(bytes, offset + first as u64)?;
+        }
+        offset += read as u64;
+    }
+    memory.set_len(size)?;
+    memory.set_permissions(fs::Permissions::from_mode(0o400))?;
+    memory.sync_all()?;
+    let stamp = file_stamp(&memory)?;
+    let (disk_assets, computed) = disk_digests_verified(disks, true, None, verified, "export")?;
+    let manifest = Manifest {
+        schema: "CaptureManifest/1".into(),
+        closure_digest: digest(&serde_json::to_vec(&point)?),
+        chunk_index_digest: digest(&serde_json::to_vec(&stamp)?),
+        local_memory: Some(stamp),
+        encoding: LOCAL.into(),
+        durability: "durable".into(),
+        disk_assets,
+        statepoint: point,
+        required_bundle,
+        commit_id,
+    };
+    publish_manifest(directory, staging.path(), &manifest, mountinfo)?;
     Ok((manifest, computed))
+}
+
+fn open_immutable(path: &Path, len: u64) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != len || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o400 || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(invalid("local StatePoint asset is not the expected immutable file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn local_ram(directory: &Path, manifest: &Manifest) -> io::Result<Option<File>> {
+    let Some(stamp) = &manifest.local_memory else {
+        return Ok(None);
+    };
+    let file = open_immutable(
+        &directory.join(&manifest.statepoint.representation_id).join(MEMORY),
+        manifest.statepoint.memory_bytes()?,
+    )?;
+    if &file_stamp(&file)? != stamp {
+        return Err(invalid("local StatePoint RAM inode changed"));
+    }
+    Ok(Some(file))
+}
+
+fn local_checkpoint(directory: &Path, manifest: &Manifest) -> io::Result<File> {
+    let mut file = open_immutable(
+        &directory.join(&manifest.statepoint.representation_id).join(CHECKPOINT),
+        manifest.statepoint.checkpoint_bytes,
+    )?;
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_CHECKPOINT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    manifest.statepoint.validate_checkpoint(&bytes)?;
+    file.rewind()?;
+    Ok(file)
+}
+
+pub(crate) fn portable(
+    directory: &Path,
+    manifest: &Manifest,
+    cancel: &crate::bulk_work::Cancel,
+) -> io::Result<Manifest> {
+    if !manifest.is_local() {
+        return Ok(manifest.clone());
+    }
+    let point = &manifest.statepoint;
+    let cache = directory.join(PORTABLE_CACHE);
+    fs::create_dir_all(&cache)?;
+    match read(&cache, point, &manifest.required_bundle, &manifest.commit_id) {
+        Ok(ready) if !ready.is_local() && ready.disk_assets == manifest.disk_assets => return Ok(ready),
+        Ok(_) => return Err(invalid("cached portable StatePoint differs")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let ram = local_ram(directory, manifest)?.ok_or_else(|| invalid("missing local RAM"))?;
+    let cpu = local_checkpoint(directory, manifest)?;
+    let mounts = crate::saved_files::portable_mounts(directory, &point.representation_id, manifest)?;
+    require_export_space(&cache, point)?;
+    let stage = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(&cache)?;
+    let mut writer = writer(&cache, stage.path())?;
+    let cpu = writer.ingest(CHECKPOINT, point.checkpoint_bytes, 0o400, &mut cancel.reader(cpu))?;
+    let memory = writer.ingest(MEMORY, point.memory_bytes()?, 0o400, &mut cancel.reader(&ram))?;
+    if manifest.local_memory.as_ref() != Some(&file_stamp(&ram)?) {
+        return Err(invalid("local StatePoint RAM changed during portable export"));
+    }
+    writer.finish(stage.path(), PackManifest::new(
+        "StatePoint/1".into(), manifest.required_bundle.clone(), "linux/amd64".into(), "linux/amd64".into()
+    ), vec![cpu, memory])?;
+    drop(writer);
+    let mut portable = manifest.clone();
+    portable.encoding = PORTABLE.into();
+    portable.local_memory = None;
+    portable.chunk_index_digest = store::index_digest(stage.path())?;
+    cancel.check()?;
+    // Readers of a committed backup may reuse this conversion after reboot.
+    File::open(directory)?.sync_all()?;
+    publish_manifest(&cache, stage.path(), &portable, mounts)?;
+    Ok(portable)
 }
 
 pub(crate) fn read(
@@ -666,12 +814,19 @@ pub(crate) fn read(
         || manifest.required_bundle != bundle
         || manifest.closure_digest != digest(&serde_json::to_vec(expected)?)
         || manifest.durability != "durable"
-        || manifest.encoding != "smolvm-checkpoint-zstd-sha256-v1"
-        || manifest.chunk_index_digest != store::index_digest(&artifact)?
     {
         return Err(invalid(
             "StatePoint manifest, closure or required reader changed",
         ));
+    }
+    let valid = match (manifest.encoding.as_str(), &manifest.local_memory) {
+        (PORTABLE, None) => manifest.chunk_index_digest == store::index_digest(&artifact)?,
+        (LOCAL, Some(stamp)) => manifest.chunk_index_digest == digest(&serde_json::to_vec(stamp)?)
+            && local_ram(directory, &manifest)?.is_some(),
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid("StatePoint memory representation changed"));
     }
     Ok(manifest)
 }
@@ -691,6 +846,13 @@ pub(crate) fn verify_retained_ram(
     manifest: &Manifest,
     file: &File,
 ) -> io::Result<()> {
+    if let Some(stamp) = &manifest.local_memory {
+        return if file_stamp(file)? == *stamp {
+            Ok(())
+        } else {
+            Err(invalid("retained local StatePoint RAM inode changed"))
+        };
+    }
     let ram = ChunkedFile::open(&directory.join(&manifest.statepoint.representation_id), MEMORY)?;
     let chunk_size = ChunkedFile::chunk_size();
     let size = ram.size();
@@ -767,6 +929,9 @@ fn materialize_in_with_cancel(
     if assets != manifest.disk_assets {
         return Err(invalid("StatePoint disk generation length or hash changed"));
     }
+    if let Some(memory) = local_ram(directory, manifest)? {
+        return Ok((local_checkpoint(directory, manifest)?, memory, computed));
+    }
     let artifact = directory.join(&manifest.statepoint.representation_id);
     let scratch = tempfile::Builder::new()
         .prefix(".restore-")
@@ -818,6 +983,15 @@ pub(crate) fn collect(directory: &Path, resource: &str) -> io::Result<()> {
     if !crate::ipc::valid_id(resource) {
         return Err(invalid("invalid StatePoint representation ID"));
     }
+    collect_representation(directory, resource)?;
+    let cache = directory.join(PORTABLE_CACHE);
+    if cache.is_dir() {
+        collect_representation(&cache, resource)?;
+    }
+    Ok(())
+}
+
+fn collect_representation(directory: &Path, resource: &str) -> io::Result<()> {
     let artifact = directory.join(resource);
     let tombstone = directory.join(format!(".gc-{resource}"));
     match fs::symlink_metadata(&artifact) {
@@ -842,6 +1016,55 @@ mod tests {
     use super::*;
     use crate::{backing_identity, blocks, catalog::Catalog};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn local_sparse_restore_uses_same_inode_and_exports_portable_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkpoint = b"checkpoint";
+        let mut ram = vec![0; 2 << 20];
+        ram[7 << 12] = 0x79;
+        ram[(2 << 20) - 1] = 0x81;
+        let point = Point {
+            schema: "StatePoint/1".into(),
+            capture_id: "hibernate".into(),
+            representation_id: "sparse".into(),
+            incarnation_id: "source".into(),
+            execution_epoch: 1,
+            source_ram_digest: digest(b"layout"),
+            checkpoint_digest: digest(checkpoint),
+            checkpoint_bytes: checkpoint.len() as u64,
+            capture_anchor: "anchor".into(),
+            helper_digest: digest(b"helper"),
+            regions: vec![Region { gpa: 0, length: ram.len() as u64 }],
+            devices: Vec::new(),
+            disk_generations: Vec::new(),
+        };
+        let bundle = digest(b"bundle");
+        let (local, _) = write_local(temp.path(), point.clone(), bundle.clone(), "commit".into(),
+            checkpoint, &mut Cursor::new(&ram), BTreeMap::new(), &BTreeMap::new(), None).unwrap();
+        let local_path = temp.path().join("sparse/memory.bin");
+        let before = fs::metadata(&local_path).unwrap();
+        assert!(local.is_local());
+        assert!(before.blocks() * 512 < before.len() / 2);
+        let (_, mut restored) = materialize(temp.path(), &local, BTreeMap::new()).unwrap();
+        assert_eq!(restored.metadata().unwrap().ino(), before.ino());
+        let mut bytes = Vec::new();
+        restored.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, ram);
+
+        let converted = portable(temp.path(), &local, &crate::bulk_work::Cancel::without_deadline()).unwrap();
+        let cached = temp.path().join(PORTABLE_CACHE);
+        let read = read(&cached, &point, &bundle, "commit").unwrap();
+        assert!(!read.is_local());
+        assert_eq!(read.digest().unwrap(), converted.digest().unwrap());
+        let (_, mut restored) = materialize(&cached, &converted, BTreeMap::new()).unwrap();
+        bytes.clear();
+        restored.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, ram);
+
+        fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(local_ram(temp.path(), &local).is_err());
+    }
 
     #[test]
     fn historical_layer_requires_the_committed_bytes_before_adopting_its_identity() {

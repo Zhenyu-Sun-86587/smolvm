@@ -842,4 +842,21 @@ impl Catalog {
         }
         self.activation(id)
     }
+
+    pub(crate) fn publish_private_activation(
+        &self, offered: &ActivationReceipt, phase: &str,
+    ) -> Result<ActivationReceipt> {
+        let id = &offered.binding.execution.operation_id;
+        if !matches!(phase, "identity_ready" | "failed_held")
+            || self.db.execute(
+                "UPDATE target_activations SET phase=?1,wire_digest=?2,begin_revision=?3,
+                   prior_revision=?4,revision=?4+1 WHERE operation_id=?5 AND context_digest=?6
+                   AND phase='authority_prepared' AND revision=1 AND decision='none'",
+                params![phase, offered.wire_digest, offered.begin_revision, offered.revision, id, offered.context_digest],
+            )? != 1
+        {
+            return Err(Fault::new("E_STALE_REVISION", "prepared target authority changed"));
+        }
+        self.activation(id)
+    }
 }

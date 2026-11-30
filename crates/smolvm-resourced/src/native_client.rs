@@ -7,7 +7,7 @@ use crate::network_client::{TapLease, WorkerNetworkScope};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -50,6 +50,17 @@ impl Binding {
 pub struct Client<'a> {
     pub socket: &'a Path,
     pub bundle: &'a str,
+}
+
+pub struct ManagedLaunchWatch {
+    socket: socket2::Socket,
+    pub event: crate::LaunchEvent,
+}
+
+impl ManagedLaunchWatch {
+    pub fn connection(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
 }
 
 #[derive(Deserialize)]
@@ -286,6 +297,17 @@ impl Client<'_> {
         id: Option<(&str, &str)>,
         payload: Value,
     ) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>), QueryError> {
+        self.exchange_with_socket(method, expected, id, payload)
+            .map(|(result, table, fds, _)| (result, table, fds))
+    }
+
+    fn exchange_with_socket<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        expected: Option<&ExecutionRef>,
+        id: Option<(&str, &str)>,
+        payload: Value,
+    ) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>, socket2::Socket), QueryError> {
         if !self.socket.is_absolute() || !valid_digest(self.bundle) {
             return Err(fault(
                 "E_INVALID_REQUEST",
@@ -352,11 +374,20 @@ impl Client<'_> {
                         .enumerate()
                         .all(|(i, e)| i == e.index && valid_id(&e.resource_id)) =>
             {
-                Ok((result, reply.fd_table, raw.descriptors))
+                Ok((result, reply.fd_table, raw.descriptors, socket))
             }
             (None, Some(error)) => Err(error),
             _ => Err(fault("E_PROTOCOL_UNSUPPORTED", "invalid Worker result")),
         }
+    }
+    pub fn watch_managed_launches(&self) -> Result<ManagedLaunchWatch, QueryError> {
+        let (_, table, mut fds, socket) = self.exchange_with_socket::<Value>(
+            crate::managed_events::METHOD, None, None, empty(),
+        )?;
+        if table.len() != 1 || table[0].resource_id != "managed-launch-events" || table[0].role != "event" {
+            return Err(fault("E_PROTOCOL_UNSUPPORTED", "invalid managed launch watch descriptor"));
+        }
+        Ok(ManagedLaunchWatch { socket, event: crate::LaunchEvent::from_fd(fds.remove(0)) })
     }
     pub fn native_resources(&self, expected: &ExecutionRef) -> Result<Value, QueryError> {
         self.call("QueryNativeResources", Some(expected), None, empty())
@@ -578,38 +609,46 @@ impl Client<'_> {
             .map_or(restore.capture_id.as_str(), |point| {
                 &point.representation_id
             });
-        let ready: Value = self.call("PrepareManagedForkAuthority", expected, intent, empty())?;
-        if ready["binding"]["input"]["capture_resource_id"] != resource
-            || ready["binding"]["input"]["capture_anchor"] != restore.anchor
-            || ready["binding"]["input"]["helper_digest"] != restore.helper_digest
-        {
-            return Err(protocol());
-        }
-        let (offer, table, mut fds): (Value, _, _) = self.exchange(
-            "AcquireTargetAuthority",
-            expected,
-            intent,
-            json!({"expected_revision":ready["revision"]}),
-        )?;
-        if table.len() != 1
-            || fds.len() != 1
-            || table[0].role != "target_authority"
-            || offer["context_digest"] != ready["context_digest"]
+        let (offer, table, fds) = match self.exchange::<Value>(
+            "AcquireManagedForkAuthority", expected, intent, empty(),
+        ) {
+            Ok(packet) => packet,
+            Err(error) if error.code == "E_CAPABILITY_UNSUPPORTED" => {
+                let ready: Value = self.call("PrepareManagedForkAuthority", expected, intent, empty())?;
+                let (offer, table, fds): (Value, _, _) = self.exchange(
+                    "AcquireTargetAuthority", expected, intent, json!({"expected_revision":ready["revision"]}),
+                )?;
+                if ready["context_digest"] != offer["context_digest"] {
+                    return Err(protocol());
+                }
+                (offer, table, fds)
+            }
+            Err(error) => return Err(error),
+        };
+        let scope = launch.execution.incarnation_id.as_deref();
+        if !matches!(table.as_slice(), [authority] | [authority, _] if authority.role == "target_authority")
+            || table.iter().any(|entry| Some(entry.resource_id.as_str()) != scope)
+            || table.get(1).is_some_and(|entry| entry.role != "target_event")
+            || offer["binding"]["input"]["capture_resource_id"] != resource
+            || offer["binding"]["input"]["capture_anchor"] != restore.anchor
+            || offer["binding"]["input"]["helper_digest"] != restore.helper_digest
         {
             return Err(protocol());
         }
         let mut context = [0; 32];
         hex::decode_to_slice(
-            ready["context_digest"].as_str().ok_or_else(protocol)?,
+            offer["context_digest"].as_str().ok_or_else(protocol)?,
             &mut context,
         )
         .map_err(|_| protocol())?;
         let mut anchor = [0; 16];
         hex::decode_to_slice(&restore.anchor, &mut anchor).map_err(|_| protocol())?;
+        let mut fds = fds.into_iter();
         Ok(TargetAuthority {
             context,
             anchor,
-            authority: fds.pop().ok_or_else(protocol)?,
+            authority: fds.next().ok_or_else(protocol)?,
+            event: fds.next(),
         })
     }
     pub fn progress_fork_target(&self, launch: &Launch) -> Result<bool, QueryError> {
@@ -1010,4 +1049,5 @@ pub struct TargetAuthority {
     pub context: [u8; 32],
     pub anchor: [u8; 16],
     pub authority: OwnedFd,
+    pub event: Option<OwnedFd>,
 }

@@ -135,7 +135,7 @@ fn publish_directory(root: &File, from: &str, to: &str) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    root.sync_all()
+    Ok(())
 }
 
 fn backing_changed(message: &str) -> Fault {
@@ -514,8 +514,29 @@ pub(crate) fn materialize_with(
     spec: BlockSpec,
     initialize: impl FnOnce(&BlockSpec, &File) -> Result<()>,
 ) -> Result<BlockObject> {
+    let object = materialize_before_flush(root, operation_id, spec, initialize)?;
+    root.sync_all().map_err(io_fault)?;
+    Ok(object)
+}
+
+pub(crate) fn materialize_pivot_candidate(
+    root: &File,
+    operation_id: &str,
+    spec: BlockSpec,
+    parent: &BlockObject,
+) -> Result<BlockObject> {
+    materialize_before_flush(root, operation_id, spec, |spec, data| {
+        write_image(spec, data, None, Some(parent))
+    })
+}
+
+fn materialize_before_flush(
+    root: &File,
+    operation_id: &str,
+    spec: BlockSpec,
+    initialize: impl FnOnce(&BlockSpec, &File) -> Result<()>,
+) -> Result<BlockObject> {
     if let Some(object) = read_published(root, &spec)? {
-        root.sync_all().map_err(io_fault)?;
         return Ok(object);
     } else {
         // Even thin creation touches directory and descriptor metadata.
@@ -605,6 +626,7 @@ pub(crate) fn adopt_received(
         }
     });
     let object = finish_object(root, &staging, &dir, &data, spec.clone())?;
+    root.sync_all().map_err(io_fault)?;
     Ok(Some((object, post_stamp)))
 }
 
@@ -635,6 +657,7 @@ pub(crate) fn discard_staged(root: &File, op: &str, spec: &BlockSpec) -> Result<
     let discarding = format!("{staging}-abort");
     if read_published(root, spec)?.is_some() {
         publish_directory(root, &spec.resource_id, &discarding).map_err(io_fault)?;
+        root.sync_all().map_err(io_fault)?;
     }
     remove_object_dir(root, &discarding)?;
     remove_object_dir(root, &staging)
@@ -728,7 +751,6 @@ pub(crate) fn seal_fenced_head(
     handle: &File,
     object: &mut BlockObject,
 ) -> Result<()> {
-    handle.sync_all().map_err(io_fault)?;
     handle
         .set_permissions(Permissions::from_mode(0o400))
         .map_err(io_fault)?;

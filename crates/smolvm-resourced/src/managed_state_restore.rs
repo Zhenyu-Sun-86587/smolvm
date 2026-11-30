@@ -152,20 +152,37 @@ pub(crate) fn queue_rollback(
     parent: &Operation,
     name: &str,
     restore_capture_id: &str,
-    rescue_capture_id: &str,
+    rescue_capture_id: Option<&str>,
     mode: RestoreMode,
 ) -> Result<Operation> {
-    let rescue = catalog.require_statepoint(rescue_capture_id)?;
-    if rescue.export.purpose != Purpose::RollbackRescue
-        || rescue.operation_id != parent.operation_id
-        || rescue.phase != "hibernated"
-        || rescue.restore_capture_id.as_deref() != Some(restore_capture_id)
-        || catalog.execution(&rescue.point.incarnation_id)?.phase != "exited"
+    let source = parent.expected_incarnation_id.as_deref().ok_or_else(|| invalid("missing rollback source"))?;
+    let source = catalog.execution(source)?;
+    if source.phase != "exited" || source.execution_epoch != parent.expected_execution_epoch
+        || source.instance_id != parent.instance_id || source.route_id != parent.route_id
+        || source.bundle_digest != parent.bundle_digest
     {
-        return Err(Fault::new(
-            "E_FENCE_UNPROVEN",
-            "rollback target requires its durable stopped rescue",
-        ));
+        return Err(Fault::new("E_FENCE_UNPROVEN", "rollback source execution is not fenced"));
+    }
+    if let Some(rescue_capture_id) = rescue_capture_id {
+        let rescue = catalog.require_statepoint(rescue_capture_id)?;
+        if rescue.export.purpose != Purpose::RollbackRescue
+            || rescue.operation_id != parent.operation_id || rescue.phase != "hibernated"
+            || rescue.restore_capture_id.as_deref() != Some(restore_capture_id)
+            || rescue.point.incarnation_id != source.incarnation_id
+        {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "historical rollback rescue changed"));
+        }
+    } else {
+        let cut: bool = catalog.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_fork_batches b JOIN statepoints p ON p.capture_id=b.restore_capture_id
+             JOIN root_refs r ON r.owner_id=b.operation_id AND r.resource_id=p.representation_id
+             WHERE b.operation_id=? AND b.source_incarnation=? AND b.restore_capture_id=? AND b.source_released=1
+               AND b.stage IN ('rollback_target','rollback_activating') AND r.owner_kind='rollback_target' AND r.state='active')",
+            params![parent.operation_id,source.incarnation_id,restore_capture_id], |row| row.get(0),
+        )?;
+        if !cut {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "rollback has no pinned target and fenced source"));
+        }
     }
     let request = Request {
         protocol: PROTOCOL.into(),
@@ -180,14 +197,14 @@ pub(crate) fn queue_rollback(
                 "{}\0{}\0{}\0{}",
                 parent.request_digest,
                 restore_capture_id,
-                rescue_capture_id,
+                rescue_capture_id.unwrap_or(&source.incarnation_id),
                 mode.as_str(),
             ))
         )),
         expected: Some(Expected {
             instance_id: parent.instance_id.clone(),
             incarnation_id: None,
-            execution_epoch: rescue.point.execution_epoch,
+            execution_epoch: parent.expected_execution_epoch,
         }),
         payload: json!({}),
         fd_table: Vec::new(),
@@ -201,7 +218,7 @@ pub(crate) fn queue_rollback(
             mode,
             network_id: None,
         },
-        Some(rescue_capture_id),
+        rescue_capture_id,
         Some(&parent.operation_id),
         false,
     )
@@ -267,7 +284,7 @@ fn queue(
     if (imported && !archived_target)
         || (!imported
             && ((point.export.purpose == Purpose::Checkpoint && same_machine)
-                != rescue_capture_id.is_some()
+                != predecessor.is_some()
                 || (point.export.purpose != Purpose::Checkpoint && !same_machine)
                 || (!same_machine && expected.execution_epoch != 0)))
     {

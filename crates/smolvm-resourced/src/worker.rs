@@ -1,4 +1,4 @@
-use crate::activation_runtime::{self, ActivationRuntime};
+use crate::activation_runtime::ActivationRuntime;
 use crate::catalog::{Catalog, Execution, NewExecution, VolumeHead};
 use crate::escrow::Escrow;
 use crate::grants::{fence_unproven, prove_live_ofd, GrantRequest};
@@ -190,6 +190,8 @@ pub(crate) struct Worker {
     native_signal: std::sync::mpsc::SyncSender<()>,
     permits: HashMap<String, Permit>,
     pub(crate) executions: HashMap<String, OwnedFd>,
+    launch_observations: HashMap<String, Value>,
+    lifecycle_requested: bool,
     reserved: HashMap<String, Vec<File>>,
     escrow: Escrow,
     pub(crate) network: crate::network_runtime::NetworkRuntime,
@@ -614,6 +616,73 @@ impl Worker {
         }
         Ok(())
     }
+
+    fn live_launch_observation(
+        &self, route: &str, bundle: &str, instance: &str, incarnation: &str, epoch: i64, op: &str,
+    ) -> Result<Option<&Value>> {
+        let Some(proof) = self.launch_observations.get(incarnation) else {
+            return Ok(None);
+        };
+        let Some(pidfd) = self.executions.get(incarnation) else {
+            return Ok(None);
+        };
+        if pid_exited(pidfd).map_err(broker_error)?
+            || proof["execution"]["last_operation_id"] != op
+            || proof["execution"]["bundle_digest"] != bundle
+            || proof["inventory"]["source_disposition"] != "RUNNING"
+        {
+            return Ok(None);
+        }
+        let (current_epoch, current, active) = crate::catalog::binding(&self.catalog.db, route, instance)?;
+        let standby: bool = self.catalog.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_standby WHERE incarnation_id=?)",
+            [incarnation], |row| row.get(0),
+        )?;
+        Ok((current_epoch == epoch && current.as_deref() == Some(incarnation)
+            && active.is_none() && !standby).then_some(proof))
+    }
+
+    fn attach_launch_observations(&self, op: &mut crate::catalog::Operation) -> Result<()> {
+        if op.phase == "COMPLETED" {
+            if let Some(expected) = &op.execution {
+                if let Some(incarnation) = &expected.incarnation_id {
+                    op.launch_observation = self.live_launch_observation(&op.route_id, &op.bundle_digest,
+                        &op.instance_id, incarnation, expected.execution_epoch, &op.operation_id)?.cloned();
+                }
+            }
+        }
+        if !op.fork.as_ref().is_some_and(|fork| fork["children"].is_array()) {
+            return Ok(());
+        }
+        let Ok(encoded) = serde_json::to_vec(&op) else { return Ok(()); };
+        let mut available = (ipc::MAX_PACKET - 4 * 1024).saturating_sub(encoded.len());
+        let Some(children) = op.fork.as_mut().and_then(|fork| fork["children"].as_array_mut()) else {
+            return Ok(());
+        };
+        for child in children.iter_mut().filter(|child| child["phase"] == "COMPLETED") {
+            let (Some(id), Some(instance), Some(incarnation), Some(epoch)) = (
+                child["operation_id"].as_str(), child["instance_id"].as_str(),
+                child["incarnation_id"].as_str(), child["execution_epoch"].as_i64(),
+            ) else { continue };
+            let Some(witness) = self.live_launch_observation(&op.route_id, &op.bundle_digest, instance, incarnation, epoch, id)?
+                else { continue };
+            let mut value = witness.clone();
+            if child["has_product_volumes"] == true {
+                let scope = self.catalog.operation(id)?;
+                let Some(volumes) = scope.fork else { continue };
+                value["product_attachments"] = volumes["product_attachments"].clone();
+                value["volume_map"] = volumes["volume_map"].clone();
+            }
+            let size = value.to_string().len() + 32;
+            if size > available {
+                break;
+            }
+            available -= size;
+            child["launch_observation"] = value;
+        }
+        Ok(())
+    }
+
     fn packet(
         &mut self,
         request: &Request,
@@ -802,18 +871,30 @@ impl Worker {
                 });
             }
             "AcquireManagedKernelCow" => return self.acquire_managed_kernel_cow(request, peer),
-            "PrepareManagedForkAuthority" => {
+            "PrepareManagedForkAuthority" | "AcquireManagedForkAuthority" => {
                 let execution = self.authenticated_execution(request, peer)?;
                 let op = self.catalog.active_operation(request)?;
                 let input = match crate::managed_state_restore::plan(&self.catalog, &op)? {
                     Some(restore) => crate::managed_state_restore::activation_input(&self.catalog, &op, &restore)?,
                     None => crate::managed_fork::activation_input(&self.catalog, &op)?,
                 };
-                Ok(json!(self.activation.prepare(
+                let prepared = self.activation.prepare(
                     &self.catalog,
                     &execution,
                     &request.derived("PrepareTargetActivation", input)
-                )?))
+                )?;
+                if request.method == "PrepareManagedForkAuthority" {
+                    return Ok(json!(prepared).into());
+                }
+                let (record, authority) = self.activation.private_offer(prepared)?;
+                let event = self.activation.duplicate_event(&record)?;
+                return Ok(Reply {
+                    table: ["target_authority", "target_event"].into_iter().enumerate()
+                        .map(|(index, role)| ipc::FdEntry {
+                            index, resource_id: execution.incarnation_id.clone(), role: role.into(),
+                        }).collect(),
+                    result: json!(record), descriptors: vec![authority, event], delivered: None,
+                });
             }
             "AckBootEnvironment" => {
                 let execution = self.authenticated_execution(request, peer)?;
@@ -1226,8 +1307,13 @@ impl Worker {
             "ApplyPrivatePacketWakeRule" | "QueryPrivatePacketWakeRule" | "QueryPrivatePacketWakeEndpoint" =>
                 self.network.packet_rule(&mut self.catalog, request),
             "QueryLifecycleEvents"|"ApplyLifecyclePolicy"|"GetLifecycleStatus"|"ReportActivity"|"AcquireActivityHold"|"ReleaseActivityHold"|"AcquireRunningLease"|"RenewRunningLease"|
-            "ReleaseRunningLease"|"RequestWake"|"AuthorizeWakeActivation"|"CancelWakeDemand"|"CloseAccessProtection"|"QueryProtection" =>
+            "ReleaseRunningLease"|"AuthorizeWakeActivation"|"CancelWakeDemand"|"CloseAccessProtection"|"QueryProtection" =>
                 crate::lifecycle_controller::handle(&mut self.catalog,request),
+            "RequestWake" => {
+                let receipt = crate::lifecycle_controller::handle(&mut self.catalog,request)?;
+                self.lifecycle_requested |= receipt["kind"] == "wake" && receipt["state"] == "pending";
+                Ok(receipt)
+            }
             "QueryHostActivity" => {
                 let source=self.scoped_execution(request)?;
                 if source.phase!="registered" || source.host_boot_id!=self.boot{return Err(stale_execution())}
@@ -1312,7 +1398,7 @@ impl Worker {
             "ProgressManagedForkTarget" => {
                 const IMMEDIATE_ACTIVATION_BUDGET: Duration = Duration::from_millis(20);
                 let execution = self.scoped_execution(request)?;
-                self.verify_live_execution(&execution)?;
+                self.verify_registered_handle(&execution)?;
                 let op = self.catalog.active_operation(request)?;
                 let durable = crate::managed_state_restore::plan(&self.catalog, &op)?.is_some();
                 if !durable && crate::managed_fork::restore(&self.catalog, &op.operation_id)?.is_none() {
@@ -1322,7 +1408,7 @@ impl Worker {
                     return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
                 }
                 let start = Instant::now();
-                let record = activation_runtime::receipt(&self.catalog, &execution, request)?;
+                let record = self.activation.current(&self.catalog, &execution, request)?;
                 let outcome = match record.phase.as_str() {
                     "offered" => {
                         let frame = if durable {
@@ -1460,6 +1546,11 @@ impl Worker {
                     &binding.control_socket,
                     &self.boot,
                 )?;
+                if crate::managed::plan(&self.catalog, &self.catalog.operation(&execution.last_operation_id)?)?.is_some() {
+                    let memory_fork = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory)?;
+                    self.launch_observations.insert(execution.incarnation_id.clone(),
+                        json!({"execution":execution,"inventory":inventory,"memory_fork":memory_fork}));
+                }
                 Ok(json!({"execution":execution,"inventory":inventory}))
             }
             "QueryNativeInventory" => {
@@ -1513,7 +1604,7 @@ impl Worker {
                 .release_network_reservation(request, &request.payload()?)?)),
             "QueryTargetActivation" => {
                 let execution = self.scoped_execution(request)?;
-                Ok(json!(activation_runtime::receipt(
+                Ok(json!(self.activation.current(
                     &self.catalog,
                     &execution,
                     request
@@ -1698,13 +1789,14 @@ impl Worker {
                     .bundle_digest
                     .as_deref()
                     .ok_or_else(|| Fault::invalid("bundle_digest is required"))?;
-                let operation = self.catalog.operation(required_operation_id(request)?)?;
+                let mut operation = self.catalog.operation(required_operation_id(request)?)?;
                 if operation.route_id != route || operation.bundle_digest != bundle {
                     return Err(Fault::new(
                         "E_NOT_FOUND",
                         "operation does not exist in this runtime route and bundle",
                     ));
                 }
+                self.attach_launch_observations(&mut operation)?;
                 Ok(json!(operation))
             }
             "FinishOperation" => {
@@ -1713,6 +1805,22 @@ impl Worker {
                     self.catalog
                         .finish(request, outcome.abort, outcome.expected_revision)?;
                 self.catalog.capture_wakeup |= operation.kind == "restore_target";
+                if operation.launches_execution() {
+                    self.lifecycle_requested |= self.catalog.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND origin='wake' AND stage IN ('running','dispatching'))",
+                        [&operation.operation_id], |row| row.get::<_,bool>(0),
+                    )?;
+                }
+                if operation.kind == "restore_target" && operation.phase == "COMPLETED" {
+                    if let Some(incarnation) = operation.execution.as_ref().and_then(|ref_| ref_.incarnation_id.as_ref()) {
+                        if let Some(proof) = self.launch_observations.get_mut(incarnation) {
+                            // Finish checked the exact released activation and
+                            // its attached endpoints and writer set.
+                            proof["inventory"]["source_disposition"] = json!("RUNNING");
+                        }
+                        self.activation.forget_operation(&operation.operation_id);
+                    }
+                }
                 self.permits
                     .retain(|_, permit| permit.operation != operation.operation_id);
                 Ok(json!(operation))
@@ -2059,6 +2167,17 @@ impl Worker {
         Self::verify_live_execution_at(&self.catalog, &self.boot, &self.executions, execution)
     }
 
+    fn verify_registered_handle(&self, execution: &Execution) -> Result<()> {
+        if execution.phase != "registered" || execution.host_boot_id != self.boot {
+            return Err(stale_execution());
+        }
+        let pidfd = self.executions.get(&execution.incarnation_id).ok_or_else(stale_execution)?;
+        if pid_exited(pidfd).map_err(broker_error)? {
+            return Err(stale_execution());
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_live_execution_at(
         catalog: &Catalog,
         boot: &str,
@@ -2167,6 +2286,7 @@ impl Worker {
             .fence_execution(&self.catalog, &execution, &self.boot)?;
         let result = self.catalog.finalize_execution(&execution)?;
         self.executions.remove(&execution.incarnation_id);
+        self.launch_observations.remove(&execution.incarnation_id);
         self.escrow.forget_execution(&execution.incarnation_id);
         self.activation.forget(&execution);
         Ok(json!(result))
@@ -2573,6 +2693,31 @@ impl Worker {
             self.release_checkpoint_export(&record);
         }
         self.statepoints.abort_orphaned_kernel_exports(&mut self.catalog)?;
+        let rollback_cuts = {
+            let mut query = self.catalog.db.prepare(
+                "SELECT b.source_incarnation FROM managed_fork_batches b JOIN operations o USING(operation_id)
+                 JOIN instance_bindings i ON i.route_id=o.route_id AND i.instance_id=o.instance_id
+                 WHERE o.kind='vm_rollback' AND o.phase='NEW' AND b.stage='rollback_cut'
+                   AND i.active_operation_id=o.operation_id AND i.incarnation_id=b.source_incarnation
+                   AND i.execution_epoch=o.expected_execution_epoch",
+            )?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let cutting = !rollback_cuts.is_empty();
+        for incarnation in rollback_cuts {
+            let source = self.catalog.execution(&incarnation)?;
+            let outcome = self.stop_vmm(&source).and_then(|exited| {
+                if exited {
+                    self.finalize_scoped_execution(source)?;
+                    self.catalog.capture_wakeup = true;
+                }
+                Ok(())
+            });
+            if let Err(error) = outcome {
+                eprintln!("resourced rollback source fence: {} {}", error.code, error.message);
+            }
+        }
         let cancellations = {
             let mut q=self.catalog.db.prepare("SELECT operation_id,capture_id,original,error,selected_memory_fork_backend='kernel_cow'
                 FROM managed_fork_batches WHERE stage='abort_export'")?;
@@ -2615,7 +2760,7 @@ impl Worker {
                 );
             }
         }
-        Ok(cancelling || active || stopping || awaiting_stop || self.statepoints.has_pending_exports())
+        Ok(cutting || cancelling || active || stopping || awaiting_stop || self.statepoints.has_pending_exports())
     }
 
     fn open_backing(&self, resource: &str) -> Result<(File, String)> {
@@ -3014,6 +3159,8 @@ fn serve(
         admin_uid: admin_uid.unwrap_or_else(|| unsafe { libc::geteuid() }),
         permits: HashMap::new(),
         executions: HashMap::new(),
+        launch_observations: HashMap::new(),
+        lifecycle_requested: false,
         reserved: HashMap::new(),
         escrow: Escrow::default(),
         network: crate::network_runtime::NetworkRuntime::new(
@@ -3070,10 +3217,16 @@ fn serve(
     let mut next_bulk_check = Instant::now();
     let mut deferred = Vec::<DeferredReply>::new();
     let mut operation_waiters = crate::operation_wait::Waiters::default();
+    let mut launch_watches = crate::managed_events::Watches::default();
     let mut prior_operation_changes = worker.catalog.db.total_changes();
     loop {
+        let capture_notified = capture_signal.take()?;
+        let mut activation_notified = false;
+        for event in worker.activation.events() {
+            activation_notified |= event.take()?;
+        }
         let capture_wakeup = std::mem::take(&mut worker.catalog.capture_wakeup)
-            | capture_signal.take()? | std::mem::take(&mut anchor_ready);
+            | capture_notified | std::mem::take(&mut anchor_ready);
         let capture_pass_started = Instant::now();
         if capture_wakeup || capture_pass_started >= next_capture_check {
             let forks = worker.forks
@@ -3124,7 +3277,7 @@ fn serve(
             });
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
-        if Instant::now() >= next_guard_check {
+        if std::mem::take(&mut worker.lifecycle_requested) || Instant::now() >= next_guard_check {
             if let Err(e) = worker.lifecycle.tick(&mut worker.catalog, &worker.boot) {
                 eprintln!("resourced lifecycle controller: {} {}", e.code, e.message);
             }
@@ -3181,10 +3334,11 @@ fn serve(
         }
         let native_operation_changed = operation_wake.take()?;
         let operation_changes = worker.catalog.db.total_changes();
-        operation_waiters.progress(
-            &worker.catalog,
-            native_operation_changed || operation_changes != prior_operation_changes,
-        );
+        let operation_changed = native_operation_changed || operation_changes != prior_operation_changes;
+        operation_waiters.progress(&worker.catalog, operation_changed);
+        if operation_changed || capture_notified || activation_notified {
+            launch_watches.notify();
+        }
         prior_operation_changes = operation_changes;
         let mut pending = vec![
             libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -3193,6 +3347,10 @@ fn serve(
         ];
         let first_anchor_fd = pending.len();
         pending.extend(worker.forks.import_fds());
+        let end_anchor_fd = pending.len();
+        pending.extend(worker.activation.events().map(|event| libc::pollfd {
+            fd: event.fd(), events: libc::POLLIN, revents: 0,
+        }));
         let maintenance_due = next_stop_check.min(next_capture_check).min(next_guard_check);
         let deadline = if worker.backup_closures.active()
             || worker.closure_imports.active()
@@ -3220,7 +3378,7 @@ fn serve(
             }
             _ => (),
         }
-        anchor_ready = pending[first_anchor_fd..].iter().any(|fd| fd.revents != 0);
+        anchor_ready = pending[first_anchor_fd..end_anchor_fd].iter().any(|fd| fd.revents != 0);
         if pending[0].revents & libc::POLLIN == 0 {
             continue;
         }
@@ -3228,7 +3386,7 @@ fn serve(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
-        if let Err(error) = serve_packet(&mut worker, client, &mut deferred, &mut operation_waiters) {
+        if let Err(error) = serve_packet(&mut worker, client, &mut deferred, &mut operation_waiters, &mut launch_watches) {
             eprintln!("resourced connection: {error}");
         }
     }
@@ -3270,6 +3428,7 @@ fn serve_packet(
     socket: Socket,
     deferred: &mut Vec<DeferredReply>,
     operation_waiters: &mut crate::operation_wait::Waiters,
+    launch_watches: &mut crate::managed_events::Watches,
 ) -> io::Result<()> {
     let peer = ipc::peer(&socket)?;
     ipc::set_timeout(&socket)?;
@@ -3281,9 +3440,12 @@ fn serve_packet(
         Ok(parsed) => parsed,
         Err(error) => return send_fault(&socket, error.response(None)),
     };
+    let admin = peer.uid == worker.admin_uid || peer.uid == unsafe { libc::geteuid() };
     if request.method == crate::operation_wait::METHOD {
-        let admin = peer.uid == worker.admin_uid || peer.uid == unsafe { libc::geteuid() };
         return operation_waiters.add(&worker.catalog, socket, request, descriptors.is_empty(), admin);
+    }
+    if request.method == crate::managed_events::METHOD {
+        return launch_watches.subscribe(socket, request, admin, descriptors.is_empty());
     }
     let step = request.payload["request"]["step"].as_str();
     let release = matches!(

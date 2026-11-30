@@ -8,11 +8,13 @@ use crate::network_runtime::NetworkRuntime;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 
 #[derive(Default)]
 pub(crate) struct ActivationRuntime {
     authorities: HashMap<String, TargetAuthority>,
+    private_phases: RefCell<HashMap<String, ActivationReceipt>>,
 }
 
 #[derive(Deserialize)]
@@ -47,13 +49,7 @@ pub(crate) fn receipt(
     execution: &Execution,
     request: &Request,
 ) -> Result<ActivationReceipt> {
-    let operation = catalog.matching_operation(request)?;
-    if operation.operation_id != execution.last_operation_id || operation.kind != "restore_target" {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "operation is outside this target activation",
-        ));
-    }
+    check_operation(catalog, execution, request)?;
     let receipt = catalog.activation(&execution.last_operation_id)?;
     if !receipt.matches(execution) {
         return Err(Fault::new(
@@ -62,6 +58,17 @@ pub(crate) fn receipt(
         ));
     }
     Ok(receipt)
+}
+
+fn check_operation(catalog: &Catalog, execution: &Execution, request: &Request) -> Result<()> {
+    let operation = catalog.matching_operation(request)?;
+    if operation.operation_id != execution.last_operation_id || operation.kind != "restore_target" {
+        return Err(Fault::new(
+            "E_STALE_EXECUTION",
+            "operation is outside this target activation",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_binding(
@@ -80,6 +87,46 @@ fn verify_binding(
 }
 
 impl ActivationRuntime {
+    pub(crate) fn current(&self, catalog: &Catalog, execution: &Execution, request: &Request) -> Result<ActivationReceipt> {
+        if let Some(record) = self.private_phases.borrow().get(&execution.last_operation_id) {
+            check_operation(catalog, execution, request)?;
+            if record.matches(execution) {
+                return Ok(record.clone());
+            }
+            return Err(held());
+        }
+        receipt(catalog, execution, request)
+    }
+
+    pub(crate) fn private_offer(&self, mut prepared: ActivationReceipt) -> Result<(ActivationReceipt, OwnedFd)> {
+        let id = &prepared.binding.execution.operation_id;
+        let mut private = self.private_phases.borrow_mut();
+        if let Some(record) = private.get(id) {
+            if record.phase != "offered" {
+                return Err(held());
+            }
+            return Ok((record.clone(), self.authority(record)?.duplicate_for_vmm()?));
+        }
+        if prepared.phase != "authority_prepared" {
+            return Err(held());
+        }
+        let fd = self.authority(&prepared)?.duplicate_for_vmm()?;
+        prepared.phase = "offered".into();
+        prepared.prior_revision = prepared.revision;
+        prepared.revision += 1;
+        private.insert(id.clone(), prepared.clone());
+        Ok((prepared, fd))
+    }
+
+    pub(crate) fn events(&self) -> impl Iterator<Item = &crate::capture_wake::Wake> {
+        self.authorities.values().map(|authority| &authority.event)
+    }
+
+    pub(crate) fn duplicate_event(&self, record: &ActivationReceipt) -> Result<OwnedFd> {
+        self.authority(record)?.event.duplicate_fd()
+            .map_err(crate::statepoint_capture::host_io)
+    }
+
     pub(crate) fn prepare(
         &mut self,
         catalog: &Catalog,
@@ -130,7 +177,7 @@ impl ActivationRuntime {
         execution: &Execution,
         request: &Request,
     ) -> Result<(ActivationReceipt, OwnedFd)> {
-        let record = receipt(catalog, execution, request)?;
+        let record = self.current(catalog, execution, request)?;
         let revision: Revision = request.payload()?;
         match record.phase.as_str() {
             "authority_prepared" => check_revision(record.revision, revision.expected_revision)?,
@@ -153,7 +200,7 @@ impl ActivationRuntime {
         execution: &Execution,
         request: &Request,
     ) -> Result<ActivationReceipt> {
-        let record = receipt(catalog, execution, request)?;
+        let record = self.current(catalog, execution, request)?;
         let data: Begin = request.payload()?;
         let frame = match &record.binding.network {
             None => fixed_hex::<FRAME_SIZE>(&data.frame_hex)?.to_vec(),
@@ -201,12 +248,23 @@ impl ActivationRuntime {
             .ok_or_else(held)?;
         authority.check_frame(&frame)?;
         let record = if record.phase == "offered" {
-            catalog.transition_activation(&record, "applying", "none", Some(&hash))?
+            let mut private = self.private_phases.borrow_mut();
+            match private.get_mut(&execution.last_operation_id) {
+                Some(record) => {
+                    record.phase = "applying".into();
+                    record.wire_digest = Some(hash);
+                    record.begin_revision = Some(record.revision);
+                    record.prior_revision = record.revision;
+                    record.revision += 1;
+                    record.clone()
+                }
+                None => catalog.transition_activation(&record, "applying", "none", Some(&hash))?,
+            }
         } else {
             record
         };
         let phase = authority.begin(&frame)?;
-        Self::observe_held(catalog, &record, phase)
+        self.observe_held(catalog, &record, phase)
     }
 
     pub(crate) fn poll(
@@ -217,7 +275,7 @@ impl ActivationRuntime {
         request: &Request,
         verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
-        let record = receipt(catalog, execution, request)?;
+        let record = self.current(catalog, execution, request)?;
         if !matches!(
             record.phase.as_str(),
             "applying" | "identity_ready" | "committing" | "policy_armed"
@@ -259,7 +317,7 @@ impl ActivationRuntime {
         if record.phase == "identity_ready" {
             let phase = authority.status()?;
             if phase != IdentityPhase::IdentityReady {
-                Self::observe_held(catalog, &record, phase)?;
+                self.observe_held(catalog, &record, phase)?;
                 return Err(held());
             }
             verify_process()?;
@@ -286,7 +344,7 @@ impl ActivationRuntime {
         verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
         if observed != IdentityPhase::Released {
-            return Self::observe_held(catalog, record, observed);
+            return self.observe_held(catalog, record, observed);
         }
         if record.decision != "commit" {
             return Err(held());
@@ -311,6 +369,7 @@ impl ActivationRuntime {
     }
 
     fn observe_held(
+        &self,
         catalog: &Catalog,
         record: &ActivationReceipt,
         observed: IdentityPhase,
@@ -326,6 +385,13 @@ impl ActivationRuntime {
             ) => return Ok(record.clone()),
             _ => return Err(held()),
         };
+        let operation = &record.binding.execution.operation_id;
+        let mut private = self.private_phases.borrow_mut();
+        if private.contains_key(operation) {
+            let published = catalog.publish_private_activation(record, phase)?;
+            private.remove(operation);
+            return Ok(published);
+        }
         catalog.transition_activation(record, phase, &record.decision, None)
     }
 
@@ -336,6 +402,11 @@ impl ActivationRuntime {
     }
 
     pub(crate) fn forget(&mut self, execution: &Execution) {
-        self.authorities.remove(&execution.last_operation_id);
+        self.forget_operation(&execution.last_operation_id);
+    }
+
+    pub(crate) fn forget_operation(&mut self, operation: &str) {
+        self.authorities.remove(operation);
+        self.private_phases.get_mut().remove(operation);
     }
 }

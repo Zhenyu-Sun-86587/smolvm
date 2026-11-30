@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 /// A coalescing notification from capture threads to the catalog owner.
 #[derive(Clone)]
-pub(crate) struct Wake(Arc<OwnedFd>);
+pub struct Wake(Arc<OwnedFd>);
 
 impl Wake {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         // SAFETY: successful eventfd calls transfer ownership of a fresh fd.
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if fd < 0 {
@@ -21,11 +21,11 @@ impl Wake {
         Ok(Self(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })))
     }
 
-    pub(crate) fn fd(&self) -> RawFd {
+    pub fn fd(&self) -> RawFd {
         self.0.as_raw_fd()
     }
 
-    pub(crate) fn notify(&self) {
+    pub fn notify(&self) {
         let value = 1_u64;
         // SAFETY: eventfd requires an eight-byte native-endian counter.
         while unsafe { libc::write(self.fd(), (&value as *const u64).cast(), 8) } < 0 {
@@ -37,7 +37,7 @@ impl Wake {
         }
     }
 
-    pub(crate) fn take(&self) -> io::Result<bool> {
+    pub fn take(&self) -> io::Result<bool> {
         let mut value = 0_u64;
         // SAFETY: eventfd reads one eight-byte native-endian counter.
         while unsafe { libc::read(self.fd(), (&mut value as *mut u64).cast(), 8) } < 0 {
@@ -49,6 +49,14 @@ impl Wake {
             }
         }
         Ok(true)
+    }
+
+    pub(crate) fn from_fd(fd: OwnedFd) -> Self {
+        Self(Arc::new(fd))
+    }
+
+    pub(crate) fn duplicate_fd(&self) -> io::Result<OwnedFd> {
+        self.0.try_clone()
     }
 }
 

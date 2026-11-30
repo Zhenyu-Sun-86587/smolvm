@@ -112,6 +112,19 @@ fn integrity(error: io::Error) -> Fault {
     Fault::new("E_STATEPOINT_CORRUPT", error.to_string())
 }
 
+fn local_hibernate(catalog: &Catalog, operation: &Operation, export: &Export) -> Result<bool> {
+    if export.purpose != Purpose::Hibernate {
+        return Ok(false);
+    }
+    // A migration hold is exported over the wire and keeps the portable
+    // chunk representation so it can consume pre-copied pages.
+    let migrating: bool = catalog.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE native_operation_id=?)",
+        [&operation.operation_id], |row| row.get(0),
+    )?;
+    Ok(!migrating)
+}
+
 pub(crate) fn terminal_backing_fault(error: &Fault) -> bool {
     matches!(
         error.code,
@@ -296,6 +309,7 @@ impl StatePoints {
                 .iter()
                 .any(|device| device.is_network()),
         )?;
+        let local = local_hibernate(catalog, &operation, &export)?;
         let directory = self.directory.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let bundle = operation.bundle_digest;
@@ -307,6 +321,11 @@ impl StatePoints {
             &point.regions,
         );
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
+            if local {
+                statepoint_store::write_local(&directory, point, bundle, commit_id,
+                    &capture.checkpoint, &mut statepoint_store::RamReader::new(&capture),
+                    opened, &verified_disks, mounts)
+            } else {
                 statepoint_store::write_native_with_precopy(
                     &directory,
                     point,
@@ -318,7 +337,8 @@ impl StatePoints {
                     mounts,
                     precopy_plan,
                 )
-            })
+            }
+        })
             .map_err(host_io)?;
         self.exports.insert(export.capture_id, job);
         Ok(record)
@@ -391,11 +411,13 @@ impl StatePoints {
         if receipt.layout_digest != record.point.source_ram_digest {
             return Err(integrity(io::Error::other("kernel CoW StatePoint layout changed")));
         }
+        let local = local_hibernate(catalog, &operation, &export)?;
         let directory = self.directory.clone();
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
-            statepoint_store::write_verified(
+            let publish = if local { statepoint_store::write_local } else { statepoint_store::write_verified };
+            publish(
                 &directory,
                 point,
                 operation.bundle_digest,
@@ -760,17 +782,23 @@ impl StatePoints {
             )?;
         }
         if source.instance_id == target.instance_id && point.export.purpose == Purpose::Checkpoint {
-            let rescued: bool = catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM statepoints p
-                JOIN executions e ON e.incarnation_id=p.source_incarnation_id
-                WHERE p.restore_capture_id=? AND p.phase='hibernated' AND e.phase='exited'
-                AND e.instance_id=? AND e.route_id=? AND e.execution_epoch=? AND e.bundle_digest=?)",
+            let mut query = catalog.db.prepare(
+                "SELECT b.operation_id FROM managed_fork_batches b JOIN operations parent USING(operation_id)
+                 JOIN executions e ON e.incarnation_id=b.source_incarnation
+                 WHERE b.restore_capture_id=? AND b.source_released=1 AND e.phase='exited'
+                   AND parent.kind='vm_rollback' AND parent.phase='NEW' AND b.stage IN ('rollback_target','rollback_activating')
+                   AND e.instance_id=? AND e.route_id=? AND e.execution_epoch=? AND e.bundle_digest=?",
+            )?;
+            let parents = query.query_map(
                 rusqlite::params![input.capture_id, target.instance_id, target.route_id, target.execution_epoch - 1, target.bundle_digest],
-                |row| row.get(0))?;
-            if !rescued {
-                return Err(Fault::new(
-                    "E_FENCE_UNPROVEN",
-                    "same-instance checkpoint restore requires a stopped rescue StatePoint",
-                ));
+                |row| row.get::<_, String>(0),
+            )?;
+            let mut authorized = false;
+            for parent in parents {
+                authorized |= crate::managed::key(&parent?, "restore", 0) == operation.operation_id;
+            }
+            if !authorized {
+                return Err(Fault::new("E_FENCE_UNPROVEN", "same-instance checkpoint restore requires a fenced rollback source"));
             }
         }
         let imported = self.verified_import(catalog, &operation.operation_id, &point, &source)?

@@ -33,6 +33,8 @@ pub(super) struct Init {
     pub helper_id: String,
     pub bundle_digest: String,
     pub executable_digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assets_pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Region>>,
 }
@@ -233,6 +235,7 @@ pub(crate) struct Preparation {
     init: Init,
     source: Execution,
     file: File,
+    assets: Vec<OwnedFd>,
     exe: (u64, u64),
 }
 
@@ -260,6 +263,7 @@ pub(crate) fn prepare(c: &Catalog, capture: &str, source: Execution) -> Result<P
         return Err(Fault::new("E_STALE_EXECUTION", "kernel CoW preparation source changed"));
     }
     let executable_digest = c.bundle(&source.bundle_digest)?;
+    let assets = crate::managed_kernel_cow::duplicate_anchor_assets(&source.bundle_digest, &executable_digest)?;
     let exe = verify_executable(source.pid, start, &source_pidfd, &executable_digest)?;
     let file = File::open(format!("/proc/{}/exe", source.pid)).map_err(unavailable)?;
     let meta = file.metadata().map_err(unavailable)?;
@@ -285,9 +289,10 @@ pub(crate) fn prepare(c: &Catalog, capture: &str, source: Execution) -> Result<P
         helper_id,
         bundle_digest: source.bundle_digest.clone(),
         executable_digest,
+        assets_pinned: true,
         regions: None,
     };
-    Ok(Preparation { init, source, file, exe })
+    Ok(Preparation { init, source, file, assets, exe })
 }
 
 impl Preparation {
@@ -313,7 +318,7 @@ impl Preparation {
         prepared.start = start;
         enter_scope(pid, &prepared.init.helper_id, slice)?;
         let body = serde_json::to_vec(&prepared.init).map_err(unavailable)?;
-        ipc::send(&prepared.socket, &body).map_err(unavailable)?;
+        ipc::send_packet(&prepared.socket, &body, &self.assets).map_err(unavailable)?;
         prepared.socket.set_read_timeout(Some(Duration::from_secs(10))).map_err(unavailable)?;
         if !read_notice(&prepared.socket, b'P', 0)? {
             return Err(unavailable("kernel CoW helper did not prepare"));

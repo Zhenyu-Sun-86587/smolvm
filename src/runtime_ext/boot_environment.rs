@@ -202,6 +202,8 @@ pub(super) async fn submit(State(socket): State<PathBuf>, body: axum::body::Byte
                 },
             );
         }
+        drop(pending);
+        super::managed::notify_launch_delivery();
         Ok(receipt)
     })
     .await

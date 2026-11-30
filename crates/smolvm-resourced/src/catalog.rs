@@ -60,6 +60,8 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<Expected>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_observation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statepoint: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<Value>,
@@ -83,6 +85,7 @@ fn operation_row(row: &Row<'_>) -> rusqlite::Result<Operation> {
         native: None,
         boot_environment: None,
         execution: None,
+        launch_observation: None,
         statepoint: None,
         fork: None,
         resize: None,

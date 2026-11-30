@@ -144,8 +144,10 @@ pub(crate) fn release_root(
         "SELECT EXISTS(SELECT 1 FROM managed_state_restores s JOIN operations o USING(operation_id)
            WHERE s.capture_id=?1 AND o.phase='NEW')
          OR EXISTS(SELECT 1 FROM statepoint_restore_leases s JOIN fd_leases f USING(lease_id)
-           WHERE s.capture_id=?1 AND f.state<>'released')",
-        [&record.point.capture_id], |row| row.get(0),
+           WHERE s.capture_id=?1 AND f.state<>'released')
+         OR EXISTS(SELECT 1 FROM root_refs r WHERE r.resource_id=?2
+           AND r.owner_kind='rollback_target' AND r.state='active')",
+        params![record.point.capture_id, record.point.representation_id], |row| row.get(0),
     )?;
     if restoring {
         return Err(Fault::new("E_RESOURCE_PINNED", "StatePoint has an in-progress restore"));

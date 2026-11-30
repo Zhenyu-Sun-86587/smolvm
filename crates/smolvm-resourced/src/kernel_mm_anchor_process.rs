@@ -9,7 +9,6 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,77 +47,72 @@ fn trusted_file(root: &Path, relative: &str) -> io::Result<(PathBuf, File)> {
     Ok((path, file))
 }
 
-fn load_library(
-    root: &Path,
-    manifest: &serde_json::Value,
-    artifact: &str,
-    flags: libc::c_int,
-) -> io::Result<*mut libc::c_void> {
-    let mut entries = manifest["artifacts"]
-        .as_array()
+fn verified_asset(root: &Path, manifest: &serde_json::Value, artifact: &str) -> io::Result<File> {
+    let mut entries = manifest["artifacts"].as_array()
         .ok_or_else(|| invalid("bundle has no artifact list"))?
-        .iter()
-        .filter(|item| item["path"] == artifact);
-    let entry = entries
-        .next()
-        .ok_or_else(|| invalid("missing kernel CoW runtime library"))?;
+        .iter().filter(|item| item["path"] == artifact);
+    let entry = entries.next().ok_or_else(|| invalid("missing kernel CoW runtime asset"))?;
     if entries.next().is_some() {
-        return Err(invalid(
-            "kernel CoW runtime library occurs twice in the manifest",
-        ));
+        return Err(invalid("kernel CoW runtime asset occurs twice in the manifest"));
     }
-    let (path, mut file) = trusted_file(root, artifact)?;
+    let (_, mut file) = trusted_file(root, artifact)?;
     let mut hash = Sha256::new();
     let length = io::copy(&mut file, &mut hash)?;
     if entry["size"].as_u64() != Some(length)
         || entry["sha256"].as_str() != Some(&format!("{:x}", hash.finalize()))
     {
-        return Err(invalid(
-            "kernel CoW runtime library differs from the registered bundle",
-        ));
+        return Err(invalid("kernel CoW runtime asset differs from the registered bundle"));
     }
-    // SAFETY: the approved, root-owned bundle path is a terminated C string.
-    let path = CString::new(path.as_os_str().as_bytes())?;
+    Ok(file)
+}
+
+pub(super) fn verified_assets(bundle: &str, expected_executable: Option<&str>) -> io::Result<(String, [File; 2])> {
+    let executable = std::env::current_exe()?;
+    let root = executable.parent().ok_or_else(|| invalid("missing runtime bundle directory"))?;
+    let (_, manifest_file) = trusted_file(root, "runtime-bundle.json")?;
+    let mut raw = Vec::new();
+    manifest_file.take(1024 * 1024 + 1).read_to_end(&mut raw)?;
+    if raw.len() > 1024 * 1024 {
+        return Err(invalid("oversized runtime bundle manifest"));
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+    let executable = manifest["artifacts"].as_array().into_iter().flatten()
+        .find(|item| item["path"] == "smolvm-bin")
+        .and_then(|item| item["sha256"].as_str())
+        .ok_or_else(|| invalid("runtime executable is absent from the bundle"))?;
+    let executable_digest = format!("sha256:{executable}");
+    if expected_executable.is_some_and(|expected| expected != executable_digest) {
+        return Err(invalid("kernel CoW source executable measurement differs"));
+    }
+    let validated = smolvm_runtime_protocol::handshake(manifest.clone(), executable).map_err(invalid)?;
+    if validated.bundle_digest != bundle || manifest["bundle_digest"] != bundle {
+        return Err(invalid("kernel CoW anchor runtime bundle changed"));
+    }
+    Ok((executable_digest, [
+        verified_asset(root, &manifest, "lib/libkrunfw.so.5")?,
+        verified_asset(root, &manifest, "lib/libkrun.so.2")?,
+    ]))
+}
+
+fn load_asset(file: &File, flags: libc::c_int) -> io::Result<*mut libc::c_void> {
+    let meta = file.metadata()?;
+    let fd_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || fd_flags < 0
+        || fd_flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
+    {
+        return Err(invalid("invalid pinned kernel CoW library"));
+    }
+    let path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     let handle = unsafe { libc::dlopen(path.as_ptr(), flags) };
     if handle.is_null() {
-        return Err(invalid(
-            "could not load the approved library for a kernel CoW anchor",
-        ));
+        return Err(invalid("could not load the pinned kernel CoW library"));
     }
-    // Keep both library mappings for the life of this process.
     Ok(handle)
 }
 
-fn libraries(init: &Init) -> io::Result<(Import, Export)> {
-    let executable = std::env::current_exe()?;
-    let root = executable
-        .parent()
-        .ok_or_else(|| invalid("missing runtime bundle directory"))?;
-    let (_, manifest_file) = trusted_file(root, "runtime-bundle.json")?;
-    let mut manifest = Vec::new();
-    manifest_file
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut manifest)?;
-    if manifest.len() > 1024 * 1024 {
-        return Err(invalid("oversized runtime bundle manifest"));
-    }
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
-    let executable_sha = init
-        .executable_digest
-        .strip_prefix("sha256:")
-        .ok_or_else(|| invalid("invalid approved executable measurement"))?;
-    let validated =
-        smolvm_runtime_protocol::handshake(manifest.clone(), executable_sha).map_err(invalid)?;
-    if validated.bundle_digest != init.bundle_digest {
-        return Err(invalid("kernel CoW anchor runtime bundle changed"));
-    }
-    load_library(
-        root,
-        &manifest,
-        "lib/libkrunfw.so.5",
-        libc::RTLD_LAZY | libc::RTLD_GLOBAL,
-    )?;
-    let handle = load_library(root, &manifest, "lib/libkrun.so.2", libc::RTLD_LAZY)?;
+fn libraries(assets: &[File; 2]) -> io::Result<(Import, Export)> {
+    load_asset(&assets[0], libc::RTLD_LAZY | libc::RTLD_GLOBAL)?;
+    let handle = load_asset(&assets[1], libc::RTLD_LAZY)?;
     // SAFETY: the bundle supplies the named, versioned C ABI.
     let import =
         unsafe { libc::dlsym(handle, c"krun_import_worker_kernel_cow_anchor_v1".as_ptr()) };
@@ -222,6 +216,7 @@ fn receive_packet(boot: &Socket) -> io::Result<ipc::Packet> {
 
 enum Bootstrap {
     Empty,
+    Pinned([File; 2]),
     Bound(Vec<Region>, OwnedFd),
 }
 
@@ -229,7 +224,14 @@ fn receive_bootstrap(boot: &Socket) -> io::Result<(Init, Bootstrap)> {
     let packet = receive_packet(boot)?;
     let mut init: Init = serde_json::from_slice(&packet.body)?;
     let bootstrap = if let Some(regions) = init.regions.take() {
+        if init.assets_pinned {
+            return Err(invalid("legacy donor handoff cannot carry runtime assets"));
+        }
         Bootstrap::Bound(regions, donor_fd(packet.descriptors)?)
+    } else if init.assets_pinned {
+        let [firmware, library] = <[OwnedFd; 2]>::try_from(packet.descriptors)
+            .map_err(|_| invalid("anchor requires two pinned library descriptors"))?;
+        Bootstrap::Pinned([firmware.into(), library.into()])
     } else {
         if !packet.descriptors.is_empty() {
             return Err(invalid("empty kernel CoW helper cannot receive a donor"));
@@ -271,10 +273,13 @@ pub(super) fn run() -> io::Result<()> {
     }
     let (dir, address) = command_address(&init.directory, &init.helper_id)?;
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    let (import, export) = libraries(&init)?;
+    let (import, export) = match &bootstrap {
+        Bootstrap::Pinned(assets) => libraries(assets)?,
+        _ => libraries(&verified_assets(&init.bundle_digest, Some(&init.executable_digest))?.1)?,
+    };
     let (regions, donor, prepared) = match bootstrap {
         Bootstrap::Bound(regions, donor) => (regions, donor, false),
-        Bootstrap::Empty => {
+        Bootstrap::Empty | Bootstrap::Pinned(_) => {
             // The helper has no donor and cannot import any RAM yet.
             boot.set_read_timeout(Some(Duration::from_secs(120)))?;
             ipc::send(&boot, b"P")?;
@@ -403,6 +408,7 @@ mod tests {
             helper_id: "helper-test".into(),
             bundle_digest: "bundle-test".into(),
             executable_digest: "executable-test".into(),
+            assets_pinned: false,
             regions: None,
         };
         let body = serde_json::to_vec(&init).unwrap();

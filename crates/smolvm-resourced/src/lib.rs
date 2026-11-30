@@ -23,6 +23,8 @@ mod bulk_work;
 #[cfg(target_os = "linux")]
 mod capture_wake;
 #[cfg(target_os = "linux")]
+pub use capture_wake::Wake as LaunchEvent;
+#[cfg(target_os = "linux")]
 mod catalog;
 #[cfg(target_os = "linux")]
 mod disk_backup;
@@ -48,6 +50,8 @@ mod kernel_mm_anchor;
 mod kernel_mm_anchor_process;
 #[cfg(target_os = "linux")]
 pub mod managed;
+#[cfg(target_os = "linux")]
+mod managed_events;
 mod machine_migration;
 #[cfg(target_os = "linux")]
 pub mod migration_preparation;

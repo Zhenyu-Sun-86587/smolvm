@@ -32,6 +32,12 @@ pub(crate) fn worker_available(_: &str) -> bool {
     false
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn duplicate_anchor_assets(bundle: &str, _: &str) -> Result<Vec<std::os::fd::OwnedFd>> {
+    require_worker(bundle)?;
+    unreachable!("kernel CoW anchor admission is x86-64 only")
+}
+
 #[cfg(target_arch = "x86_64")]
 fn runtime_symbols_available(
     vmm: impl FnMut(&[u8]) -> bool,
@@ -52,63 +58,59 @@ fn runtime_symbols_available(
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn worker_available(bundle: &str) -> bool {
-    use std::{fs, io::Read, os::unix::fs::MetadataExt, path::Path};
+struct Installation {
+    bundle: String,
+    executable: String,
+    assets: [std::fs::File; 2],
+}
 
+#[cfg(target_arch = "x86_64")]
+static INSTALLATION: std::sync::Mutex<Option<Installation>> = std::sync::Mutex::new(None);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn worker_available(bundle: &str) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
     if !Path::new("/sys/kernel/smolvm_cow/abi").exists() {
         return false;
     }
-
-    fn trusted(path: &Path) -> Option<()> {
-        path.canonicalize().ok()?.ancestors().all(|entry| {
-            fs::symlink_metadata(entry)
-                .is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
-        }).then_some(())
+    let mut cache = INSTALLATION.lock().unwrap();
+    if let Some(installation) = cache.as_ref() {
+        return installation.bundle == bundle;
     }
-
-    fn installed_probe(bundle: &str) -> Option<i32> {
-        let executable = std::env::current_exe().ok()?;
-        let root = executable.parent()?;
-        trusted(root)?;
-        let manifest = root.join("runtime-bundle.json");
-        trusted(&manifest)?;
-        const LIMIT: u64 = 16 << 20;
-        let mut bytes = Vec::new();
-        fs::File::open(manifest).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > LIMIT {
-            return None;
-        }
-        let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        if manifest["bundle_digest"] != bundle || manifest["schema"] != "RuntimeBundle/1" {
-            return None;
-        }
-        let lib = root.join("lib/libkrun.so");
-        let anchor_lib = root.join("lib/libkrun.so.2");
-        let firmware = root.join("lib/libkrunfw.so.5");
-        trusted(&lib)?;
-        trusted(&anchor_lib)?;
-        trusted(&firmware)?;
-        // SAFETY: The installed runtime libraries are on a trusted, protected
-        // path. The ABI is private to these paired Worker and runtime builds.
-        unsafe {
-            use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
-            let _firmware = Library::open(Some(firmware), RTLD_GLOBAL | RTLD_LAZY).ok()?;
-            let krun = Library::open(Some(lib), RTLD_LAZY).ok()?;
-            let anchor = Library::open(Some(anchor_lib), RTLD_LAZY).ok()?;
-            if !runtime_symbols_available(
-                |symbol| krun.get::<*const libc::c_void>(symbol).is_ok(),
-                |symbol| anchor.get::<*const libc::c_void>(symbol).is_ok(),
-            ) {
-                return None;
-            }
-            let probe = krun.get::<unsafe extern "C" fn() -> i32>(
-                b"krun_probe_worker_kernel_cow_v1\0",
-            ).ok()?;
-            Some(probe())
-        }
+    let Ok((executable, assets)) = crate::kernel_mm_anchor_process::verified_assets(bundle, None) else {
+        return false;
+    };
+    let fd_path = |fd| format!("/proc/self/fd/{fd}");
+    // Both libraries were measured and their read-only file descriptions stay
+    // open for the lifetime of this installed Worker.
+    let supported = unsafe {
+        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
+        (|| -> Option<bool> {
+            let _firmware = Library::open(Some(fd_path(assets[0].as_raw_fd())), RTLD_GLOBAL | RTLD_LAZY).ok()?;
+            let library = Library::open(Some(fd_path(assets[1].as_raw_fd())), RTLD_LAZY).ok()?;
+            let has = |symbol: &[u8]| library.get::<*const libc::c_void>(symbol).is_ok();
+            let probe = library.get::<unsafe extern "C" fn() -> i32>(b"krun_probe_worker_kernel_cow_v1\0").ok()?;
+            Some(runtime_symbols_available(has, has) && probe() == 0)
+        })()
+    } == Some(true);
+    if supported {
+        *cache = Some(Installation { bundle: bundle.to_owned(), executable, assets });
     }
+    supported
+}
 
-    installed_probe(bundle) == Some(0)
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn duplicate_anchor_assets(bundle: &str, executable: &str) -> Result<Vec<std::os::fd::OwnedFd>> {
+    require_worker(bundle)?;
+    let cache = INSTALLATION.lock().unwrap();
+    let installation = cache.as_ref().expect("supported installation has pinned assets");
+    if installation.executable != executable {
+        return Err(Fault::new("E_KERNEL_ANCHOR_UNAVAILABLE", "source executable differs from pinned installation"));
+    }
+    installation.assets.iter().map(|asset| {
+        asset.try_clone().map(Into::into).map_err(|e| Fault::new("E_HOST_IO", e.to_string()))
+    }).collect()
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

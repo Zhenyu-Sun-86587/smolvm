@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::Mutex;
 
 #[path = "machine_migration_prewarm.rs"]
 mod prewarm;
@@ -219,12 +220,41 @@ fn native_id(id: &str, side: &str) -> String {
     format!("migration-{side}-{}", &digest(id.as_bytes())[7..39])
 }
 
-fn proof_payload(mut receipt: Value) -> Result<String> {
-    receipt
-        .as_object_mut()
-        .ok_or_else(|| Fault::invalid("migration receipt must be an object"))?
-        .remove("proof");
-    Ok(digest(encode(receipt)?.as_bytes()))
+fn proof_payload(receipt: &Value) -> Result<String> {
+    use serde::ser::SerializeMap;
+    struct Historical<'a>(&'a serde_json::Map<String, Value>);
+    impl Serialize for Historical<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            for (key, value) in self.0 {
+                if !matches!(key.as_str(), "proof" | "proof_scope") {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+            map.end()
+        }
+    }
+    let mut hasher = Sha256::new();
+    let map = receipt.as_object().ok_or_else(|| Fault::invalid("migration receipt must be an object"))?;
+    serde_json::to_writer(&mut hasher, &Historical(map)).map_err(|err| Fault::invalid(err.to_string()))?;
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProofScope {
+    side: String,
+    owner_epoch: i64,
+    binding_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_digest: Option<String>,
+}
+
+impl ProofScope {
+    fn new(side: &str, endpoint: &Endpoint, result: &Value) -> Self {
+        Self { side: side.into(), owner_epoch: endpoint.owner_epoch, binding_revision: endpoint.generation,
+            manifest_digest: result["manifest_digest"].as_str().map(str::to_owned) }
+    }
 }
 
 impl Input {
@@ -300,14 +330,7 @@ impl Input {
         let executable = executable
             .strip_prefix("sha256:")
             .ok_or_else(|| Fault::invalid("invalid executable measure"))?;
-        let manifest = smolvm_runtime_protocol::handshake(self.bundle_manifest.clone(), executable)
-            .map_err(|error| Fault::new("E_BUNDLE_UNAVAILABLE", error.to_string()))?;
-        if manifest.bundle_digest != *bundle || manifest.state_reader_id != endpoint.reader_id {
-            return Err(Fault::new(
-                "E_BUNDLE_UNAVAILABLE",
-                "migration requires the exact original Bundle and reader",
-            ));
-        }
+        verify_bundle_handshake(&self.bundle_manifest, executable, bundle, &endpoint.reader_id)?;
         if self.request.boot_environment.is_some()
             && (ticket.mode != "cold"
                 || !matches!(
@@ -370,11 +393,20 @@ impl Input {
             .as_str()
             .filter(|value| valid_digest(value))
             .ok_or_else(|| fenced("invalid migration proof"))?;
+        let scope_matches = match receipt.get("proof_scope") {
+            Some(scope) => {
+                let scope = ProofScope::deserialize(scope)
+                    .map_err(|_| fenced("invalid structured migration proof"))?;
+                let side = if self.ticket().target == *endpoint { "target" } else { "source" };
+                scope == ProofScope::new(side, endpoint, receipt)
+            }
+            None => proof_payload(receipt)? == actual,
+        };
         if receipt["migration_id"] != self.ticket().id
             || receipt["step"] != step
             || receipt["ticket_digest"] != self.ticket_digest
             || receipt["execution"] != execution_json(&endpoint.execution)
-            || proof_payload(receipt.clone())? != actual
+            || !scope_matches
         {
             return Err(fenced(
                 "migration receipt belongs to another attempt or execution",
@@ -412,6 +444,29 @@ impl Input {
         }
         encode(decision)
     }
+}
+
+fn verify_bundle_handshake(manifest: &Value, executable: &str, bundle: &str, reader: &str) -> Result<()> {
+    struct Verified {
+        executable: String,
+        bundle: String,
+        reader: String,
+        manifest: Value,
+    }
+    static INSTALLED: Mutex<Option<Verified>> = Mutex::new(None);
+    let mut installed = INSTALLED.lock().unwrap();
+    if installed.as_ref().is_some_and(|cached| cached.executable == executable && cached.bundle == bundle
+        && cached.reader == reader && cached.manifest == *manifest) {
+        return Ok(());
+    }
+    let checked = smolvm_runtime_protocol::handshake(manifest.clone(), executable)
+        .map_err(|error| Fault::new("E_BUNDLE_UNAVAILABLE", error))?;
+    if checked.bundle_digest != bundle || checked.state_reader_id != reader {
+        return Err(Fault::new("E_BUNDLE_UNAVAILABLE", "migration requires the exact original Bundle and reader"));
+    }
+    *installed = Some(Verified { executable: executable.into(), bundle: bundle.into(),
+        reader: reader.into(), manifest: manifest.clone() });
+    Ok(())
 }
 
 fn execution_json(expected: &Expected) -> Value {
@@ -532,7 +587,8 @@ fn make_receipt(input: &Input, mut result: Value) -> Result<Value> {
     result["ticket_digest"] = json!(input.ticket_digest);
     result["step"] = json!(input.request.step);
     result["execution"] = execution_json(&input.endpoint().execution);
-    result["proof"] = json!(proof_payload(result.clone())?);
+    result["proof"] = json!(proof_payload(&result)?);
+    result["proof_scope"] = json!(ProofScope::new(if input.target() { "target" } else { "source" }, input.endpoint(), &result));
     Ok(result)
 }
 
@@ -563,6 +619,21 @@ fn remember_with(
 }
 
 fn cpu_clock_profile(boot: &str) -> Result<String> {
+    static PROFILE: Mutex<Option<(String, String)>> = Mutex::new(None);
+    // Each Worker process belongs to a single installed generation. Cache a
+    // successful measurement only for the same host boot.
+    let mut cache = PROFILE.lock().unwrap();
+    if let Some((measured_boot, profile)) = cache.as_ref() {
+        if measured_boot == boot {
+            return Ok(profile.clone());
+        }
+    }
+    let profile = measure_cpu_clock_profile(boot)?;
+    *cache = Some((boot.to_owned(), profile.clone()));
+    Ok(profile)
+}
+
+fn measure_cpu_clock_profile(boot: &str) -> Result<String> {
     if !cfg!(target_arch = "x86_64") {
         return Err(unsupported(
             "held migration currently requires Linux x86-64 KVM",
@@ -924,6 +995,58 @@ fn source_point(catalog: &Catalog, input: &Input) -> Result<Record> {
     catalog.require_statepoint(&managed::key(&input.op(), "point", 0))
 }
 
+fn source_hold_scope(catalog: &Catalog, operation: &str) -> Result<(u32, String)> {
+    Ok(catalog.db.query_row(
+        "SELECT session,token FROM managed_fork_batches WHERE operation_id=? AND stage='cold_hold'",
+        [operation], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+fn require_held_reply(reply: &str, session: u32, token: &str, reserved: bool) -> Result<()> {
+    let state: Value = serde_json::from_str(reply).map_err(|_| fenced("invalid source hold receipt"))?;
+    if state["source_disposition"] != "HELD" || state["phase"] != "prepared"
+        || state["session"] != session || state["hold_token"] != token
+        || reserved && state["stop_reserved"] != true
+    {
+        return Err(fenced("source no longer owns the exact final writer cut"));
+    }
+    Ok(())
+}
+
+fn cold_source_disks(
+    catalog: &Catalog, objects: &File, execution: &Execution, operation: &str, token: &str,
+    devices: Vec<Device>,
+) -> Result<Vec<Device>> {
+    let mut heads = if devices.iter().all(|device| device.disk.read_only) {
+        std::collections::BTreeMap::new()
+    } else {
+        crate::pivots::captured_heads(catalog, execution, operation, token)?
+            .into_iter().map(|head| (head.volume_id, head.head_resource_id)).collect()
+    };
+    let disks = devices.into_iter().map(|mut device| {
+        let root = if device.disk.read_only {
+            device.disk.generation_id.clone()
+        } else {
+            heads.remove(&device.volume_id)
+                .ok_or_else(|| fenced("disk cut omits a managed volume"))?
+        };
+        let layers = catalog.block_closure(&root)?;
+        if layers[0].spec.mutable() || layers[0].spec.capacity_bytes != device.capacity_bytes {
+            return Err(fenced("disk cut does not match its sealed generation"));
+        }
+        crate::blocks::open_object(objects, &layers[0], false)?;
+        device.disk.generation_id = root;
+        device.disk.volume_id = None;
+        device.head_id = None;
+        device.reattach = false;
+        Ok(device)
+    }).collect::<Result<Vec<_>>>()?;
+    if !heads.is_empty() {
+        return Err(fenced("disk cut contains an extra writer"));
+    }
+    Ok(disks)
+}
+
 fn hold_source(
     catalog: &mut Catalog,
     objects: &File,
@@ -975,6 +1098,23 @@ fn hold_source(
         [&op.operation_id],
         |row| row.get(0),
     )?;
+    if stage == "cold_hold" {
+        let (session, token) = source_hold_scope(catalog, &op.operation_id)?;
+        let endpoint = crate::native_control::Endpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+        require_held_reply(&endpoint.command(&format!("CAPTURE_QUERY {session} {token}"))?, session, &token, false)?;
+        let devices = cold_source_disks(catalog, objects, &execution, &op.operation_id, &token, plan.devices)?;
+        let generation_ids = devices.iter().map(|device| device.disk.generation_id.clone())
+            .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        if !crate::bucket_online::require_commit(catalog, &op, &generation_ids)? {
+            return Err(pending("the complete held Bucket writer set is awaiting its remote commit"));
+        }
+        let product_volumes = product_volumes(catalog, input, &devices)?;
+        products::check_held(catalog, &input.ticket().id, &product_volumes)?;
+        let details = HeldDetails { generation_ids, capture_operation_id: op.operation_id,
+            machine: plan.machine, devices, profile: None, product_volumes };
+        let manifest_digest = digest(encode(&details)?.as_bytes());
+        return remember(catalog, input, "held", json!({"details":details,"manifest_digest":manifest_digest}));
+    }
     if stage != "durable_hold" {
         return Err(pending(
             "source is still entering the held capture boundary",
@@ -993,11 +1133,7 @@ fn hold_source(
         "CAPTURE_QUERY {} {}",
         record.export.session, record.export.hold_token
     ))?;
-    let capture_state: Value =
-        serde_json::from_str(&reply).map_err(|_| fenced("invalid source hold receipt"))?;
-    if capture_state["source_disposition"] != "HELD" || capture_state["phase"] != "prepared" {
-        return Err(fenced("source no longer owns the final held capture"));
-    }
+    require_held_reply(&reply, record.export.session, &record.export.hold_token, false)?;
     let mut devices = Vec::new();
     for (slot, device) in record
         .point
@@ -2040,6 +2176,27 @@ fn source_fence(
                 "tap_gate":transfer.as_ref().map(|_|"retired"),"overlay_fence":overlay_fence}}),
         );
     }
+    if input.ticket().mode == "cold" && hold["capture_id"].is_null() {
+        let (execution, plan) = source_plan(catalog, input)?;
+        let (session, token) = source_hold_scope(catalog, &input.op())?;
+        let details: HeldDetails = serde_json::from_value(hold["details"].clone())
+            .map_err(|_| fenced("cold source hold receipt is malformed"))?;
+        let current = cold_source_disks(catalog, objects, &execution, &input.op(), &token, plan.devices)?;
+        if encode(current)? != encode(&details.devices)? {
+            return Err(fenced("cold migration writer cut changed"));
+        }
+        let endpoint = crate::native_control::Endpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+        require_held_reply(&endpoint.command(&format!("CAPTURE_STOP_RESERVE {session} {token}"))?, session, &token, true)?;
+        let overlay_fence = match transfer.as_ref() {
+            Some(transfer) => close_source_tap(catalog, input, network, &execution, transfer)?,
+            None => None,
+        };
+        return remember(catalog, input, "fenced", json!({
+            "manifest_digest":hold["manifest_digest"], "details":{"ready_proof":ready,
+            "writer_gate":"capture_stop_reserved","relay_gate":"parked",
+            "tap_gate":transfer.as_ref().map(|_|"closed"),"overlay_fence":overlay_fence}
+        }));
+    }
     let record = source_point(catalog, input)?;
     if record.phase != "durable" {
         return Err(fenced(
@@ -2072,18 +2229,8 @@ fn source_fence(
         ));
     }
     let scope = format!("{} {}", record.export.session, record.export.hold_token);
-    endpoint.command(&format!("CAPTURE_STOP_RESERVE {scope}"))?;
-    let status = endpoint.command(&format!("CAPTURE_QUERY {scope}"))?;
-    let state: Value =
-        serde_json::from_str(&status).map_err(|_| fenced("invalid writer fence observation"))?;
-    if state["stop_reserved"] != true
-        || state["phase"] != "prepared"
-        || state["source_disposition"] != "HELD"
-    {
-        return Err(fenced(
-            "VMM did not corroborate the non-expiring held writer fence",
-        ));
-    }
+    let status = endpoint.command(&format!("CAPTURE_STOP_RESERVE {scope}"))?;
+    require_held_reply(&status, record.export.session, &record.export.hold_token, true)?;
     let overlay_fence = match transfer.as_ref() {
         Some(transfer) => close_source_tap(catalog, input, network, &execution, transfer)?,
         None => None,
@@ -2106,11 +2253,9 @@ fn require_local(
     supplied: Option<&Value>,
 ) -> Result<()> {
     let expected = input.check(supplied, step, input.endpoint())?;
-    if previous(catalog, input, step)?
-        .as_ref()
-        .and_then(|receipt| receipt["proof"].as_str())
-        != Some(expected.as_str())
-    {
+    let prior = previous(catalog, input, step)?;
+    if prior.as_ref().and_then(|receipt| receipt["proof"].as_str()) != Some(expected.as_str())
+        || supplied.is_some_and(|given| given.get("proof_scope").is_some() && prior.as_ref() != Some(given)) {
         return Err(fenced(
             "decision does not cite this Worker’s durable receipt",
         ));
@@ -2840,6 +2985,35 @@ impl crate::worker::Worker {
                     finish_stopped_source(&mut self.catalog, &self.objects, &input)?;
                     return remember(&mut self.catalog, &input, "complete", json!({}));
                 }
+                let disk_only = input.ticket().mode == "cold"
+                    && previous(&self.catalog, &input, "hold_source")?
+                        .is_some_and(|hold| hold["capture_id"].is_null());
+                if disk_only {
+                    let operation = self.catalog.operation(&input.op())?;
+                    if operation.phase == "NEW" {
+                        let native = input.native(input.endpoint().execution.clone(), json!({}));
+                        let execution = self.scoped_execution(&native)?;
+                        self.catalog.db.execute(
+                            "UPDATE managed_fork_batches SET stage='cold_retiring' WHERE operation_id=? AND stage='cold_hold'",
+                            [&operation.operation_id],
+                        )?;
+                        let retiring: bool = self.catalog.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM managed_fork_batches WHERE operation_id=? AND stage='cold_retiring')",
+                            [&operation.operation_id], |row| row.get(0),
+                        )?;
+                        if !retiring {
+                            return Err(fenced("source cannot retire without its exact stopped cut"));
+                        }
+                        if !self.stop_vmm(&execution)? {
+                            return Err(pending("waiting for the old VMM and private writer heads to exit"));
+                        }
+                        self.finalize_scoped_execution(execution)?;
+                    }
+                    if self.catalog.operation(&input.op())?.phase != "COMPLETED" {
+                        return Err(fenced("the disk-only migration source did not retire"));
+                    }
+                    return remember(&mut self.catalog, &input, "complete", json!({}));
+                }
                 let mut record = source_point(&self.catalog, &input)?;
                 if record.phase == "durable" {
                     record = self.catalog.statepoint_stop(&record, None)?;
@@ -2897,6 +3071,14 @@ pub(crate) fn source_operation(catalog: &Catalog, op: &str) -> Result<bool> {
     Ok(catalog.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='source' AND native_operation_id=?)",
         [op], |row| row.get(0))?)
+}
+
+pub(crate) fn cold_source_operation(catalog: &Catalog, op: &str) -> Result<bool> {
+    Ok(catalog.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='source' AND native_operation_id=?
+         AND json_extract(ticket_json,'$.mode')='cold')",
+        [op], |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn is_held_source(catalog: &Catalog, op: &str) -> Result<bool> {

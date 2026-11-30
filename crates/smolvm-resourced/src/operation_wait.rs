@@ -23,6 +23,7 @@ struct Change {
     after_revision: i64,
     after_migration_cursor: Option<String>,
     after_fork: Option<ForkChange>,
+    after_access: Option<AccessChange>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +31,13 @@ struct Change {
 struct ForkChange {
     source_released: bool,
     settled_children: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessChange {
+    principal: String,
+    wake_stage: String,
 }
 
 fn absent() -> Fault {
@@ -92,6 +100,17 @@ struct Waiter {
 impl Waiter {
     fn changed(&self, catalog: &Catalog) -> Result<bool> {
         let input = &self.change;
+        if let Some(access) = &input.after_access {
+            let (revision, stage): (i64, String) = catalog.db.query_row(
+                "SELECT p.revision,COALESCE(d.stage,'') FROM lifecycle_protections p
+                 JOIN lifecycle_policies life ON life.instance_id=p.instance_id
+                 LEFT JOIN lifecycle_decisions d ON d.id=p.wake_operation
+                 WHERE p.instance_id=? AND p.id=? AND p.principal=? AND life.bundle_digest=?",
+                params![input.instance_id,input.operation_id,access.principal,self.bundle],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.ok_or_else(absent)?;
+            return Ok(revision != input.after_revision || stage != access.wake_stage);
+        }
         if let Some(cursor) = &input.after_migration_cursor {
             return Ok(migration_cursor(
                 catalog,
@@ -168,6 +187,9 @@ impl Waiters {
                 || !ipc::valid_id(&change.operation_id)
                 || !valid_revision
                 || change.after_fork.as_ref().is_some_and(|f| !(0..=32).contains(&f.settled_children))
+                || change.after_access.as_ref().is_some_and(|access| !ipc::valid_id(&access.principal)
+                    || access.wake_stage.len() > 32 || change.after_fork.is_some()
+                    || change.after_migration_cursor.is_some())
             {
                 return Err(Fault::invalid("invalid operation wait scope"));
             }
