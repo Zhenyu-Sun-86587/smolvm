@@ -2119,6 +2119,7 @@ fn reopen_source_tap(
 fn source_fence(
     catalog: &mut Catalog,
     objects: &File,
+    points: &mut StatePoints,
     input: &Input,
     boot: &str,
     network: &NetworkRuntime,
@@ -2207,14 +2208,7 @@ fn source_fence(
         crate::native_control::Endpoint::load(&catalog.db, &record.point.incarnation_id, boot)?;
     let execution = catalog.execution(&record.point.incarnation_id)?;
     let operation = catalog.operation(&record.operation_id)?;
-    let sealed = crate::statepoint_capture::disk_roots(
-        catalog,
-        objects,
-        &operation,
-        &execution,
-        &record.export,
-        &record.point.devices,
-    )?;
+    let sealed = points.migration_disk_roots(catalog, objects, &record, &operation, &execution)?;
     if sealed != record.point.disk_generations
         || record
             .point
@@ -2723,6 +2717,7 @@ impl crate::worker::Worker {
             ("fence_source", "held") => source_fence(
                 &mut self.catalog,
                 &self.objects,
+                &mut self.statepoints,
                 &input,
                 &self.boot,
                 &self.network,
@@ -2923,6 +2918,7 @@ impl crate::worker::Worker {
             {
                 self.abort_source_precopy_if_any(Some(&input.ticket().id));
                 abort_receipt(&input)?;
+                self.statepoints.take_migration_cut(&input.op());
                 self.catalog.db.execute(
                     "UPDATE machine_migrations SET state='resuming' WHERE migration_id=?",
                     [&input.ticket().id],

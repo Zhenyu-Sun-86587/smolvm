@@ -386,9 +386,48 @@ pub(crate) fn disk_roots(
     export: &Export,
     devices: &[Device],
 ) -> Result<Vec<String>> {
+    Ok(disk_cut(catalog, objects, operation, source, export, devices, false)?.roots)
+}
+
+pub(crate) struct DiskCut {
+    pub roots: Vec<String>,
+    layers: Vec<(File, crate::statepoint_store::DiskStamp)>,
+    writers: HashMap<String, (String, String)>,
+}
+
+impl DiskCut {
+    pub(crate) fn verify(self, catalog: &Catalog, operation: &Operation, source: &Execution, export: &Export) -> Result<Vec<String>> {
+        for (file, stamp) in &self.layers {
+            if crate::statepoint_store::file_stamp(file).map_err(host_io)? != *stamp {
+                return Err(crate::grants::fence_unproven("a held migration disk changed after capture"));
+            }
+        }
+        verify_writers(catalog, operation, source, export, &self.writers)?;
+        Ok(self.roots)
+    }
+}
+
+fn verify_writers(catalog: &Catalog, operation: &Operation, source: &Execution, export: &Export,
+    writers: &HashMap<String, (String, String)>) -> Result<()> {
+    if !writers.is_empty() {
+        crate::pivots::require_capture_pivot(catalog, &operation.operation_id, source, &export.hold_token, writers)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn disk_cut(
+    catalog: &Catalog,
+    objects: &File,
+    operation: &Operation,
+    source: &Execution,
+    export: &Export,
+    devices: &[Device],
+    retain: bool,
+) -> Result<DiskCut> {
     let mut device_ids = HashSet::new();
     let mut writers = HashMap::new();
     let mut roots = BTreeMap::new();
+    let mut layers = Vec::new();
     for device in devices {
         if !device_ids.insert(device.device_id.as_str())
             || device.virtio_type == 2 && device.block.is_none()
@@ -446,19 +485,15 @@ pub(crate) fn disk_roots(
         for (layer, &(dev, ino)) in closure.iter().zip(&block.managed_backing_identities) {
             let file = crate::blocks::open_object(objects, layer, false)?;
             crate::grants::require_live_identity(&file, dev, ino)?;
+            if retain {
+                let stamp = crate::statepoint_store::file_stamp(&file).map_err(host_io)?;
+                layers.push((file, stamp));
+            }
         }
         roots.insert(root.clone(), ());
     }
-    if !writers.is_empty() {
-        crate::pivots::require_capture_pivot(
-            catalog,
-            &operation.operation_id,
-            source,
-            &export.hold_token,
-            &writers,
-        )?;
-    }
-    Ok(roots.into_keys().collect())
+    verify_writers(catalog, operation, source, export, &writers)?;
+    Ok(DiskCut { roots: roots.into_keys().collect(), layers, writers })
 }
 
 pub(crate) fn open_disks(

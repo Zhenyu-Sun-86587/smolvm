@@ -94,6 +94,7 @@ pub(crate) struct StatePoints {
     restores: HashMap<String, RestoreJob>,
     prepared: Option<(String, Materialized)>,
     imported: Option<ImportedRestore>,
+    migration_cut: Option<(String, statepoint_capture::DiskCut)>,
     pub(crate) precopy: crate::machine_migration::precopy::SourcePrecopyState,
 }
 
@@ -152,8 +153,25 @@ impl StatePoints {
             restores: HashMap::new(),
             prepared: None,
             imported: None,
+            migration_cut: None,
             precopy: Default::default(),
         }
+    }
+
+    pub(crate) fn migration_disk_roots(&mut self, catalog: &Catalog, objects: &File,
+        record: &Record, operation: &Operation, source: &Execution) -> Result<Vec<String>> {
+        if let Some(cut) = self.take_migration_cut(&operation.operation_id) {
+            return cut.verify(catalog, operation, source, &record.export);
+        }
+        // Broker restart, concurrent exports, and older receipts reconstruct the cut.
+        statepoint_capture::disk_roots(catalog, objects, operation, source, &record.export, &record.point.devices)
+    }
+
+    pub(crate) fn take_migration_cut(&mut self, operation: &str) -> Option<statepoint_capture::DiskCut> {
+        if self.migration_cut.as_ref().is_some_and(|(id, _)| id == operation) {
+            return self.migration_cut.take().map(|(_, cut)| cut);
+        }
+        None
     }
 
     pub(crate) fn with_wake(mut self, wake: Wake) -> Self {
@@ -287,11 +305,12 @@ impl StatePoints {
             }
         }
         let capture = statepoint_capture::acquire(&endpoint, &export)?;
-        let disks =
-            statepoint_capture::disk_roots(catalog, objects, &operation, source, &export, &capture.devices)?;
+        let local = local_hibernate(catalog, &operation, &export)?;
+        let retain = export.purpose == Purpose::Hibernate && !local;
+        let cut = statepoint_capture::disk_cut(catalog, objects, &operation, source, &export, &capture.devices, retain)?;
         let (opened, verified_disks) =
-            statepoint_capture::open_disks_verified(catalog, objects, &disks, &operation.bundle_digest)?;
-        let point = Point::new(source, &export, &capture, disks);
+            statepoint_capture::open_disks_verified(catalog, objects, &cut.roots, &operation.bundle_digest)?;
+        let point = Point::new(source, &export, &capture, cut.roots.clone());
         let record = match prior {
             Some(prior) if prior.point == point => {
                 catalog.require_statepoint(&export.capture_id)?
@@ -309,7 +328,6 @@ impl StatePoints {
                 .iter()
                 .any(|device| device.is_network()),
         )?;
-        let local = local_hibernate(catalog, &operation, &export)?;
         let directory = self.directory.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let bundle = operation.bundle_digest;
@@ -340,6 +358,9 @@ impl StatePoints {
             }
         })
             .map_err(host_io)?;
+        if retain {
+            self.migration_cut = Some((record.operation_id.clone(), cut));
+        }
         self.exports.insert(export.capture_id, job);
         Ok(record)
     }

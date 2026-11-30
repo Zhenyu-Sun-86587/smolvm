@@ -630,6 +630,7 @@ impl Worker {
             || proof["execution"]["last_operation_id"] != op
             || proof["execution"]["bundle_digest"] != bundle
             || proof["inventory"]["source_disposition"] != "RUNNING"
+            || !proof["memory_fork"].is_object()
         {
             return Ok(None);
         }
@@ -1546,12 +1547,9 @@ impl Worker {
                     &binding.control_socket,
                     &self.boot,
                 )?;
-                if crate::managed::plan(&self.catalog, &self.catalog.operation(&execution.last_operation_id)?)?.is_some() {
-                    let memory_fork = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory)?;
-                    self.launch_observations.insert(execution.incarnation_id.clone(),
-                        json!({"execution":execution,"inventory":inventory,"memory_fork":memory_fork}));
-                }
-                Ok(json!({"execution":execution,"inventory":inventory}))
+                let observation = json!({"execution":execution,"inventory":inventory});
+                self.launch_observations.insert(execution.incarnation_id, observation.clone());
+                Ok(observation)
             }
             "QueryNativeInventory" => {
                 let execution = self.scoped_execution(request)?;
@@ -1811,14 +1809,26 @@ impl Worker {
                         [&operation.operation_id], |row| row.get::<_,bool>(0),
                     )?;
                 }
-                if operation.kind == "restore_target" && operation.phase == "COMPLETED" {
+                if operation.launches_execution() && operation.phase == "COMPLETED" {
                     if let Some(incarnation) = operation.execution.as_ref().and_then(|ref_| ref_.incarnation_id.as_ref()) {
                         if let Some(proof) = self.launch_observations.get_mut(incarnation) {
-                            // Finish checked the exact released activation and
-                            // its attached endpoints and writer set.
-                            proof["inventory"]["source_disposition"] = json!("RUNNING");
+                            if operation.kind == "restore_target" {
+                                // Finish checked the released activation and its endpoints and writers.
+                                proof["inventory"]["source_disposition"] = json!("RUNNING");
+                            }
+                            // Fork admission requires a completed managed source. The inventory
+                            // taken during BindNativeControl cannot attest that boundary by itself.
+                            if let (Ok(inventory), Ok(execution)) = (
+                                serde_json::from_value(proof["inventory"].clone()), self.catalog.execution(incarnation),
+                            ) {
+                                if let Ok(evidence) = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory) {
+                                    proof["memory_fork"] = evidence;
+                                }
+                            }
                         }
-                        self.activation.forget_operation(&operation.operation_id);
+                        if operation.kind == "restore_target" {
+                            self.activation.forget_operation(&operation.operation_id);
+                        }
                     }
                 }
                 self.permits
