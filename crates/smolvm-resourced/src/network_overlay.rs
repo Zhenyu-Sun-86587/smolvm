@@ -1,6 +1,6 @@
 //! Authenticated IPv4 overlay for one explicitly enabled Worker route domain.
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Execution};
 use crate::ipc::{valid_id, Fault, Result};
 use crate::network::topology::{command, ip, namespace_path, nft, PrivateRouter, QuarantinedPort};
 use crate::network::NamespaceIdentity;
@@ -233,7 +233,12 @@ impl Overlay {
         })
     }
 
-    pub(crate) fn status(&self, catalog: &Catalog, query: Query) -> Result<Value> {
+    pub(crate) fn status(
+        &self,
+        catalog: &Catalog,
+        query: Query,
+        live: Option<&dyn Fn(&Execution) -> bool>,
+    ) -> Result<Value> {
         if !valid_id(&query.route_domain_id) {
             return Err(Fault::invalid("invalid overlay route domain ID"));
         }
@@ -252,10 +257,15 @@ impl Overlay {
             && network.is_some_and(|network| {
                 network.route_domain_id == settings.route_domain_id && network.cidr == settings.cidr
             });
+        let attachment_state_digest = live
+            .filter(|_| ready)
+            .map(|verify| attachment_state_digest(catalog, &settings.network_id, verify))
+            .transpose()?;
         Ok(json!({
             "configured": true,
             "ready": ready,
             "worker_id": settings.worker_id,
+            "attachment_state_digest": attachment_state_digest,
             "network_id": settings.network_id,
             "route_domain_id": settings.route_domain_id,
             "cidr": settings.cidr,
@@ -555,6 +565,56 @@ fn accepted_revision(catalog: &Catalog, domain: &str) -> Result<Option<(i64, Str
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
+}
+
+// Bind a reuse proof to the live broker and the complete set of attachments that
+// could answer QueryExecutionNetworkAttachment for this network. The digest
+// contains no transport authority. A missing live process, a closed gate, or
+// a changed policy, lease, or identity changes the effective set.
+fn attachment_state_digest(
+    catalog: &Catalog,
+    network: &str,
+    live: impl Fn(&Execution) -> bool,
+) -> Result<String> {
+    let mut digest = Sha256::new();
+    let broker: String = catalog.db.query_row(
+        "SELECT json_array(host_boot_id,broker_session_id) FROM worker_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    digest.update(broker.as_bytes());
+    let mut candidates = catalog.db.prepare_cached(
+        "WITH sole_lease AS (
+            SELECT incarnation_id,execution_epoch,min(lease_id) AS lease_id
+            FROM network_tap_leases WHERE state<>'retired' AND incarnation_id IS NOT NULL
+            GROUP BY incarnation_id,execution_epoch HAVING count(*)=1
+         )
+         SELECT t.incarnation_id,t.attachment_id FROM sole_lease s
+         JOIN network_tap_leases t USING(lease_id) JOIN network_attachments a USING(attachment_id)
+         WHERE a.network_id=? AND a.mode='native' AND a.state='reserved' AND t.state='attached'
+         ORDER BY t.incarnation_id,t.lease_id",
+    )?;
+    let candidates = candidates.query_map([network], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for candidate in candidates {
+        let (incarnation, attachment) = candidate?;
+        let execution = catalog.execution(&incarnation)?;
+        let lease = catalog.tap_lease(&attachment)?;
+        if !lease.matches(&execution) || lease.gate != "open" || !live(&execution) {
+            continue;
+        }
+        let metadata = match catalog.tap_network_metadata(&lease) {
+            Ok(metadata) => metadata,
+            Err(fault) if fault.code == "E_FENCE_UNPROVEN" => continue,
+            Err(fault) => return Err(fault),
+        };
+        let operation = catalog.operation(&execution.last_operation_id)?;
+        let policy = network_memberships::lookup(&catalog.db, &execution.instance_id)?;
+        let row = json!([lease, metadata, operation.request_digest, policy]);
+        digest.update(row.to_string().as_bytes());
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
 }
 
 fn route_is_published(catalog: &Catalog, domain: &str, route: &Route) -> Result<bool> {

@@ -1194,7 +1194,12 @@ impl Worker {
                     .ok_or_else(|| Fault::invalid("Kernel CoW probe requires a bundle identity"))?;
                 Ok(crate::managed_kernel_cow::capability(bundle))
             }
-            "QueryOverlayStatus" => self.network.overlay().status(&self.catalog, request.payload()?),
+            "QueryOverlayStatus" => self.network.overlay().status(&self.catalog, request.payload()?, None),
+            "QueryOverlayProofStatus" => self.network.overlay().status(
+                &self.catalog,
+                request.payload()?,
+                Some(&|execution| self.verify_live_execution(execution).is_ok()),
+            ),
             "ApplyOverlayRoutes" => self.network.apply_overlay_routes(&self.catalog, request.payload()?),
             "FenceOverlayTransfer" => {
                 let execution = self.scoped_execution(request)?;

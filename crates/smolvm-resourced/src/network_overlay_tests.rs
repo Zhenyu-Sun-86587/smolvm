@@ -699,3 +699,88 @@ fn overlay_commit_requires_real_source_tap_fence_and_withdrawal() {
         "10.88.0.3".parse::<Ipv4Addr>().unwrap()
     );
 }
+
+#[test]
+fn overlay_proof_state_tracks_exact_attachment_and_broker() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("catalog.sqlite");
+    let catalog = Catalog::open(&path, "boot", "broker").unwrap();
+    let overlay = Overlay {
+        config: Some(config(
+            File::open("/proc/thread-self/ns/net").unwrap(),
+            "worker-a",
+            "10.88.0.0/25",
+            String::new(),
+            Peer {
+                worker_id: "worker-b".into(),
+                public_key: String::new(),
+                endpoint: "192.0.2.2:51820".parse().unwrap(),
+            },
+        )),
+        ..Overlay::default()
+    };
+    overlay.configure_catalog(&catalog).unwrap();
+    let digest = || attachment_state_digest(&catalog, "managed", |_| true).unwrap();
+    let empty = digest();
+    let bundle = format!("sha256:{}", "a".repeat(64));
+    catalog.register_bundle(&bundle, &"c".repeat(64)).unwrap();
+    catalog
+        .db
+        .execute(
+            "INSERT INTO operations VALUES
+             ('launch','launch','request','deep','instance',?,0,NULL,'COMPLETED','NONE',1)",
+            [&bundle],
+        )
+        .unwrap();
+    catalog
+        .db
+        .execute(
+            "INSERT INTO executions (incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,
+                 host_boot_id,pid,pid_start_time,uid,phase,last_operation_id) VALUES
+             ('incarnation','deep','instance',1,?,'boot',1,1,0,'registered','launch')",
+            [&bundle],
+        )
+        .unwrap();
+    catalog.db.execute_batch(
+        "INSERT INTO network_attachments VALUES
+         ('attachment','launch','deep','instance','managed','net0','native',173539332,173539332,'reserved',1);
+         INSERT INTO network_dns_names VALUES ('attachment','managed','scope.private');",
+    ).unwrap();
+    let descriptor = json!({
+        "schema":"NetworkAttachment/1", "attachment_id":"attachment", "device_id":"net0",
+        "route_domain_id":"domain", "private_ipv4":"10.88.0.4", "guest_ipv4":"10.88.0.4",
+        "guest_prefix":24, "gateway_ipv4":"10.88.0.1", "mac":[2,0,0,0,0,4], "mode":"native",
+    });
+    catalog
+        .db
+        .execute(
+            "INSERT INTO network_tap_leases VALUES
+             ('lease','attachment','launch','deep',?1,'instance','incarnation',1,'boot','broker',?2,'attached',1)",
+            params![bundle, descriptor.to_string()],
+        )
+        .unwrap();
+    assert_eq!(empty, digest(), "a closed gate cannot seed reusable evidence");
+    catalog.db.execute_batch("INSERT INTO initial_network_activations VALUES ('lease','open');").unwrap();
+    let open = digest();
+    assert_ne!(open, empty);
+    assert_eq!(open, digest());
+    assert_eq!(empty, attachment_state_digest(&catalog, "managed", |_| false).unwrap());
+    catalog.db.execute_batch("UPDATE network_tap_leases SET revision=revision+1;").unwrap();
+    let revised = digest();
+    assert_ne!(revised, open);
+    catalog.db.execute_batch("INSERT INTO network_memberships VALUES ('instance',2,'[\"blue\"]');").unwrap();
+    let relabelled = digest();
+    assert_ne!(relabelled, revised);
+    // Overlay publication itself is not an attachment change.
+    catalog.db.execute(
+        "INSERT INTO network_overlay_revisions VALUES ('domain',1,?)",
+        ["1".repeat(64)],
+    ).unwrap();
+    assert_eq!(relabelled, digest());
+    catalog.db.execute_batch("DELETE FROM initial_network_activations;").unwrap();
+    assert_eq!(empty, digest());
+    drop(catalog);
+
+    let reopened = Catalog::open(&path, "boot", "reopened").unwrap();
+    assert_ne!(empty, attachment_state_digest(&reopened, "managed", |_| true).unwrap());
+}
