@@ -299,6 +299,7 @@ fn prepare_launch(
     let logs = logs_dir()?;
     let scope = systemd_scope::scope_name(&preparation.machine_name);
     let Some(_launch_lock) = launch_lock(&logs, &scope)? else { return Ok(false) };
+    runtime_namespace()?;
     let Some(lock) = preparation.try_lock()? else { return Ok(false) };
     // A scan can race an abort or the real target launch. Recheck the live
     // durable intent while both sides share the preparation lock.
@@ -306,7 +307,6 @@ fn prepare_launch(
         return Ok(false);
     }
     valid_incarnation(&preparation.incarnation_id)?;
-    runtime_namespace()?;
     let log = logs.join(format!("{}.log", preparation.incarnation_id));
     let mut child = spawn_scoped(&preparation.operation_id, &preparation.machine_name,
         preparation.cpus, preparation.memory_mib, &log)?;

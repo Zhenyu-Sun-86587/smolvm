@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const ROOT: &str = "/run/smolvm-migration-preparations";
+const ROOT: &str = "/run/smolvm-custom/migration-preparations";
 const LIMIT: i64 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +181,11 @@ pub(crate) fn fence(
     preparation: &Preparation,
 ) -> Result<bool> {
     let host_io = |error: io::Error| Fault::new("E_HOST_IO", error.to_string());
+    // A Serve that has never prepared a bootstrap may have no lock directory.
+    // Any later preparer rechecks the now-aborting durable intent under its lock.
+    if fs::symlink_metadata(ROOT).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(true);
+    }
     let Some(lock) = preparation.try_lock().map_err(host_io)? else {
         return Ok(false);
     };
