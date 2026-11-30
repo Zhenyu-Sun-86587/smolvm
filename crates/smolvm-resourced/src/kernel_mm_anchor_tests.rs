@@ -128,6 +128,13 @@ fn donor_transfer_requires_a_durable_journal_and_cannot_be_retried() {
     let receipt = Receipt { regions: REGIONS.to_vec(), layout_digest: digest(b"layout") };
     let (_, donor) = observe_pid(source.pid()).unwrap();
 
+    // An insert inside an outer transaction cannot authorize a transfer.
+    let tx = c.db.unchecked_transaction().unwrap();
+    assert_eq!(prepared.journal_and_transfer(&c, "op", 1, donor.try_clone().unwrap(), &receipt)
+        .unwrap_err().code, "E_FENCE_UNPROVEN");
+    assert!(!read_notice(&helper, b'P', libc::MSG_DONTWAIT).unwrap());
+    tx.rollback().unwrap();
+
     // Failed catalog admission does not send any descriptors.
     assert!(prepared.journal_and_transfer(&c, "unknown-operation", 1, donor.try_clone().unwrap(), &receipt).is_err());
     assert!(!prepared.journaled);

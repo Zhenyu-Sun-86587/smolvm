@@ -411,6 +411,9 @@ impl Prepared {
         donor: OwnedFd,
         receipt: &Receipt,
     ) -> Result<()> {
+        if !c.db.is_autocommit() {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "kernel CoW donor journal must commit before transfer"));
+        }
         let capture = &self.init.capture_id;
         let source = &self.source;
         let pid = self.child.id() as i32;
