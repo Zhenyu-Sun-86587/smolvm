@@ -659,7 +659,9 @@ impl Worker {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
                     return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
                 }
-                self.machine_migration(request, descriptors)
+                self.machine_migration(request, descriptors).map_err(|fault| {
+                    crate::machine_migration::with_operation_change(&self.catalog, request, fault)
+                })
             }
             "MigrationPrecopyRound" => {
                 if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
@@ -2992,10 +2994,13 @@ fn serve(
     let mut closure_imports = crate::disk_closure_import::Actor::with_intake(&migration_intake)?;
     closure_imports.set_precopy_store(precopy_target.clone());
     let capture_signal = crate::capture_wake::Wake::new()?;
+    let operation_wake = crate::capture_wake::Wake::new()?;
     let mut worker = Worker {
         catalog: Catalog::open(&state.join("catalog.sqlite"), &boot, &session)?,
         last_gc_row: 0,
-        native_signal: crate::native_operations::start(&state.join("catalog.sqlite"), &boot)?,
+        native_signal: crate::native_operations::start(
+            &state.join("catalog.sqlite"), &boot, operation_wake.clone(),
+        )?,
         objects: File::open(objects)?,
         boot,
         admin_uid: admin_uid.unwrap_or_else(|| unsafe { libc::geteuid() }),
@@ -3056,6 +3061,8 @@ fn serve(
     let mut next_capture_check = Instant::now();
     let mut next_bulk_check = Instant::now();
     let mut deferred = Vec::<DeferredReply>::new();
+    let mut operation_waiters = crate::operation_wait::Waiters::default();
+    let mut prior_operation_changes = worker.catalog.db.total_changes();
     loop {
         let capture_wakeup = std::mem::take(&mut worker.catalog.capture_wakeup)
             | capture_signal.take()? | std::mem::take(&mut anchor_ready);
@@ -3164,10 +3171,19 @@ fn serve(
             }
             next_stop_check = Instant::now() + maintenance_interval;
         }
+        let native_operation_changed = operation_wake.take()?;
+        let operation_changes = worker.catalog.db.total_changes();
+        operation_waiters.progress(
+            &worker.catalog,
+            native_operation_changed || operation_changes != prior_operation_changes,
+        );
+        prior_operation_changes = operation_changes;
         let mut pending = vec![
             libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: capture_signal.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: operation_wake.fd(), events: libc::POLLIN, revents: 0 },
         ];
+        let first_anchor_fd = pending.len();
         pending.extend(worker.forks.import_fds());
         let maintenance_due = next_stop_check.min(next_capture_check).min(next_guard_check);
         let deadline = if worker.backup_closures.active()
@@ -3178,6 +3194,7 @@ fn serve(
         } else {
             maintenance_due
         };
+        let deadline = operation_waiters.deadline().map_or(deadline, |due| deadline.min(due));
         let now = Instant::now();
         let wait = if next_capture_check <= now {
             0
@@ -3195,7 +3212,7 @@ fn serve(
             }
             _ => (),
         }
-        anchor_ready = pending[2..].iter().any(|fd| fd.revents != 0);
+        anchor_ready = pending[first_anchor_fd..].iter().any(|fd| fd.revents != 0);
         if pending[0].revents & libc::POLLIN == 0 {
             continue;
         }
@@ -3203,7 +3220,7 @@ fn serve(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
-        if let Err(error) = serve_packet(&mut worker, client, &mut deferred) {
+        if let Err(error) = serve_packet(&mut worker, client, &mut deferred, &mut operation_waiters) {
             eprintln!("resourced connection: {error}");
         }
     }
@@ -3244,6 +3261,7 @@ fn serve_packet(
     worker: &mut Worker,
     socket: Socket,
     deferred: &mut Vec<DeferredReply>,
+    operation_waiters: &mut crate::operation_wait::Waiters,
 ) -> io::Result<()> {
     let peer = ipc::peer(&socket)?;
     ipc::set_timeout(&socket)?;
@@ -3255,6 +3273,10 @@ fn serve_packet(
         Ok(parsed) => parsed,
         Err(error) => return send_fault(&socket, error.response(None)),
     };
+    if request.method == crate::operation_wait::METHOD {
+        let admin = peer.uid == worker.admin_uid || peer.uid == unsafe { libc::geteuid() };
+        return operation_waiters.add(&worker.catalog, socket, request, descriptors.is_empty(), admin);
+    }
     let step = request.payload["request"]["step"].as_str();
     let release = matches!(
         request.method.as_str(),

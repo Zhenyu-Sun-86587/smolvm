@@ -41,6 +41,8 @@ mod guest_transport;
 #[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
+mod operation_wait;
+#[cfg(target_os = "linux")]
 mod kernel_mm_anchor;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kernel_mm_anchor_process;

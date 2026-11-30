@@ -184,6 +184,25 @@ pub(crate) fn pending(message: &str) -> Fault {
     Fault::new("E_OPERATION_IN_PROGRESS", message)
 }
 
+pub(crate) fn with_operation_change(catalog: &Catalog, request: &Request, mut fault: Fault) -> Fault {
+    if fault.code == "E_OPERATION_IN_PROGRESS" {
+        if let Ok(input) = request.payload::<Input>() {
+            let endpoint = input.endpoint();
+            let op = input.op();
+            let instance = &endpoint.execution.instance_id;
+            if let Ok(cursor) = crate::operation_wait::migration_cursor(catalog, &endpoint.bundle_digest, instance, &op) {
+                fault.operation_change = Some(json!({
+                    "operation_id": op,
+                    "instance_id": instance,
+                    "after_revision": 0,
+                    "after_migration_cursor": cursor,
+                }));
+            }
+        }
+    }
+    fault
+}
+
 fn fenced(message: &str) -> Fault {
     Fault::new("E_FENCE_UNPROVEN", message)
 }
@@ -3103,6 +3122,23 @@ mod tests {
             bundle_manifest: Value::Null,
             import: None,
         }
+    }
+
+    #[test]
+    fn migration_wait_cursor_matches_only_the_exact_reserved_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&directory.path().join("catalog.sqlite"), "boot", "serve").unwrap();
+        let input = input("prepare_target");
+        reserve(&catalog, &input).unwrap();
+        let bundle = &input.endpoint().bundle_digest;
+        let instance = &input.endpoint().execution.instance_id;
+        let op = input.op();
+        let read = |bundle, instance| crate::operation_wait::migration_cursor(&catalog, bundle, instance, &op);
+        let first = read(bundle, instance).unwrap();
+        assert_eq!(read(bundle, "other-target").unwrap_err().code, "E_NOT_FOUND");
+        assert_eq!(read("foreign-bundle", instance).unwrap_err().code, "E_NOT_FOUND");
+        catalog.db.execute("UPDATE machine_migrations SET state='imported' WHERE native_operation_id=?", [&op]).unwrap();
+        assert_ne!(read(bundle, instance).unwrap(), first);
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub struct Request {
 pub struct Fault {
     pub code: &'static str,
     pub message: String,
+    pub(crate) operation_change: Option<Value>,
 }
 
 impl Fault {
@@ -60,6 +61,7 @@ impl Fault {
         Self {
             code,
             message: message.into(),
+            operation_change: None,
         }
     }
 
@@ -68,8 +70,11 @@ impl Fault {
     }
 
     pub fn response(self, id: Option<&str>) -> Value {
-        json!({"protocol":PROTOCOL, "request_id":id,
-            "error":{"code":self.code, "message":self.message}})
+        let mut error = json!({"code":self.code, "message":self.message});
+        if let Some(change) = self.operation_change {
+            error["operation_change"] = change;
+        }
+        json!({"protocol":PROTOCOL, "request_id":id, "error":error})
     }
 }
 
