@@ -624,6 +624,10 @@ fn repair_empty_scope(plan: &Plan) {
 
 /// Internal VMM entry point. The parent sends the permit after systemd adopts this PID.
 pub fn boot() -> Result<()> {
+    // A prepared bootstrap may wait here while the source is still running.
+    // Its private stdin pipe and log streams are the only inherited handles it
+    // needs until the validated launch supplies scoped resources.
+    process::close_inherited_fds_from(3);
     let mut msg = Vec::new();
     const MAX_BOOT: usize = smolvm_resourced::boot_environment::MAX_WIRE_BYTES + 131072;
     std::io::stdin().take(MAX_BOOT as u64 + 1).read_to_end(&mut msg)?;
@@ -645,7 +649,6 @@ pub fn boot() -> Result<()> {
     if let Err(error) = process::set_own_oom_score_adj(500) {
         tracing::warn!(%error, "could not set the managed VMM OOM score");
     }
-    process::close_inherited_fds_from(3);
     // Guest RAM overlays need this VMM's own page map to capture private pages
     // on a recursive fork. Open it before dropping the execution identity.
     let pagemap = File::open("/proc/self/pagemap")?;
