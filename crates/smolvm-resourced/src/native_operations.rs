@@ -98,6 +98,7 @@ pub(crate) fn next_session(catalog: &Catalog, incarnation: &str, observed: u32) 
 pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> Result<Operation> {
     let (id, _) = r.operation()?;
     let (route, _, expected) = r.scope()?;
+    let pressure_stop = input.kind == "stop" && crate::lifecycle_controller::is_pressure_stop(&catalog.db, id)?;
     if route != "deep" {
         return Err(unsupported(
             "native operations require the deep runtime route",
@@ -162,13 +163,13 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
                 AND json_extract(spec_json,'$.boot_profile')='system-debian-v1')",
             [incarnation], |row| row.get(0),
         )?;
-        if !system {
+        if !system && !pressure_stop {
             return Err(unsupported("cold stop requires a managed System execution"));
         }
     }
     let endpoint = Endpoint::load(&catalog.db, incarnation, boot)?;
     let observed = endpoint.inventory()?;
-    if input.kind == "stop" && !observed.stop_barrier {
+    if input.kind == "stop" && !observed.stop_barrier && !pressure_stop {
         return Err(unsupported("Guest kernel did not negotiate the managed stop barrier"));
     }
     if let Err(fault) = catalog.ready() {
@@ -183,6 +184,7 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
                 })?;
         catalog.complete_recovery(&broker)?;
     }
+    let signal_without_barrier = pressure_stop && (!observed.stop_barrier || observed.source_disposition == "STANDBY");
     let binding = if input.kind == "wake" {
         let s=catalog.db.query_row("SELECT n.session,n.token,n.anchor,n.network_gate,n.mode FROM native_standby p JOIN native_transitions n USING(operation_id) WHERE p.incarnation_id=?",[incarnation],|r|session(r,0)).optional()?
             .ok_or_else(||Fault::new("E_STATE_CONFLICT","execution has no Worker-owned standby"))?;
@@ -197,7 +199,9 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
         if let Some(reason) = observed.standby_blocker.as_deref() {
             return Err(unsupported(reason));
         }
-        if observed.source_disposition != "RUNNING" {
+        if observed.source_disposition != "RUNNING"
+            && !(pressure_stop && observed.source_disposition == "STANDBY")
+        {
             return Err(Fault::new("E_STATE_CONFLICT", "source is not running"));
         }
         if mode == "managed" && !observed.measured_helper {
@@ -223,8 +227,20 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
         }
     };
     catalog.begin_with(r,&input.kind,|tx|{
+        if input.kind == "wake" {
+            crate::lifecycle_controller::check_wake(tx)?;
+        }
+        if pressure_stop {
+            crate::lifecycle_controller::verify_pressure_stop(tx, id)?;
+        }
         tx.execute("INSERT INTO native_transitions(operation_id,incarnation_id,mode,session,token,anchor,network_gate,stage,disposition)
             VALUES(?,?,?,?,?,?,?,'accepted',?)",params![id,incarnation,binding.mode,binding.number,binding.token,binding.anchor,binding.network,observed.source_disposition])?;
+        if pressure_stop {
+            tx.execute("UPDATE lifecycle_decisions SET stage='running' WHERE id=?", [id])?;
+            if signal_without_barrier {
+                commit_stop(tx, id)?;
+            }
+        }
         Ok(())
     })?;
     catalog.operation(id)
@@ -362,6 +378,33 @@ pub(crate) fn committed_stops(db: &Connection) -> Result<Vec<String>> {
         JOIN operations o USING(operation_id) WHERE o.kind='stop' AND o.phase='NEW' ORDER BY s.rowid")?;
     let ids = query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(ids)
+}
+
+pub(crate) fn pressure_grace_expired(db: &Connection, id: &str) -> Result<bool> {
+    let cutoff = crate::lifecycle_controller::wall()?.saturating_sub(crate::lifecycle_controller::stop_grace_ms()?);
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND kind='stop'
+                    AND origin='pressure' AND stage='running' AND created_at<=?)",
+        params![id, cutoff], |row| row.get(0))?)
+}
+
+pub(crate) fn commit_expired_pressure_stops(catalog: &mut Catalog) -> Result<()> {
+    let cutoff = crate::lifecycle_controller::wall()?.saturating_sub(crate::lifecycle_controller::stop_grace_ms()?);
+    let operations = {
+        let mut query = catalog.db.prepare("SELECT d.id FROM lifecycle_decisions d JOIN operations o ON o.operation_id=d.id
+            JOIN native_transitions n USING(operation_id) WHERE d.kind='stop' AND d.origin='pressure' AND d.stage='running'
+            AND o.phase='NEW' AND d.created_at<=? AND NOT EXISTS(SELECT 1 FROM native_stop_commits s WHERE s.operation_id=d.id)")?;
+        let rows = query.query_map([cutoff], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in operations {
+        let tx = catalog.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if progress(&tx, &id)?.is_some_and(|current| !matches!(current.stage.as_str(), "stop_committed" | "complete" | "aborted")) {
+            commit_stop(&tx, &id)?;
+            eprintln!("Worker pressure stop grace expired operation={id}");
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn complete_stop(catalog: &mut Catalog, id: &str) -> Result<()> {
@@ -555,6 +598,8 @@ impl Transition {
             Next::Again => return Ok(false),
             Next::Advance(phase, state) => advance(&tx, &self.id, phase, state)?,
             Next::CommitStop => commit_stop(&tx, &self.id)?,
+            Next::Finish(false, _, _) if self.kind == "stop"
+                && crate::lifecycle_controller::is_pressure_stop(&tx, &self.id)? => commit_stop(&tx, &self.id)?,
             Next::Finish(success, state, error) => {
                 finish(&tx, &self.id, success, state, error.as_deref())?
             }

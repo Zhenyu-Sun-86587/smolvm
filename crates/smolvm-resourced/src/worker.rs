@@ -475,6 +475,11 @@ impl Worker {
         if !execution.matches(&op.route_id, &op.bundle_digest, &plan.launch.execution) {
             return Err(stale_execution());
         }
+        let heads = plan.heads();
+        let storage_floor = if heads.is_empty() { None } else { crate::admission::storage_floor_policy()? };
+        if storage_floor.is_some() && r.payload::<Value>()?["storage_floor_v1"] != true {
+            return Err(Fault::new("E_CAPABILITY_UNSUPPORTED", "managed writable disks require the Worker storage floor reader"));
+        }
         let mut layouts = Vec::new();
         for (slot, device) in plan.machine.disks.iter().zip(&plan.devices) {
             if let Some(volume) = slot.volume_id.as_deref() {
@@ -532,7 +537,6 @@ impl Worker {
         let mut ranges = crate::bucket_bases::launch(&self.catalog, &self.objects, &op.bundle_digest, &layouts, self.admin_uid)?;
         ranges.append(&mut self.bucket.launch(&self.catalog, &execution.instance_id, &op.bundle_digest,
             &op.operation_id, &layouts, self.admin_uid)?);
-        let heads = plan.heads();
         let mut packet = if heads.is_empty() {
             Reply {
                 result: Value::Null,
@@ -580,7 +584,7 @@ impl Worker {
             });
             packet.descriptors.push(descriptor);
         }
-        packet.result = json!({"bucket_ranges":bucket_ranges,"devices":layouts,"grant":packet.result.get("grant"),"incarnation_id":execution.incarnation_id,"execution_epoch":execution.execution_epoch});
+        packet.result = json!({"bucket_ranges":bucket_ranges,"devices":layouts,"grant":packet.result.get("grant"),"incarnation_id":execution.incarnation_id,"execution_epoch":execution.execution_epoch,"storage_floor":storage_floor});
         Ok(packet)
     }
     fn reconnect_native_endpoints(&mut self) -> Result<()> {
@@ -2257,6 +2261,10 @@ impl Worker {
     }
 
     pub(crate) fn stop_vmm(&mut self, source: &Execution) -> Result<bool> {
+        self.signal_stop_vmm(source, libc::SIGTERM)
+    }
+
+    fn signal_stop_vmm(&mut self, source: &Execution, signal: i32) -> Result<bool> {
         if source.host_boot_id == self.boot && source.phase != "exited" {
             if let Some(pidfd) = self.executions.get(&source.incarnation_id) {
                 if !pid_exited(pidfd).map_err(broker_error)? {
@@ -2264,7 +2272,7 @@ impl Worker {
                         libc::syscall(
                             libc::SYS_pidfd_send_signal,
                             pidfd.as_raw_fd(),
-                            libc::SIGTERM,
+                            signal,
                             std::ptr::null::<libc::siginfo_t>(),
                             0u32,
                         )
@@ -2291,7 +2299,7 @@ impl Worker {
                             }
                         }
                         self.executions.insert(source.incarnation_id.clone(), pidfd);
-                        return self.stop_vmm(source);
+                        return self.signal_stop_vmm(source, signal);
                     }
                     Ok(_) => (),
                     Err(error) if error.raw_os_error() == Some(libc::ESRCH) => (),
@@ -2336,7 +2344,12 @@ impl Worker {
         {
             return Err(stale_execution());
         }
-        if self.stop_vmm(&source)? {
+        let force = crate::native_operations::pressure_grace_expired(&self.catalog.db, id)?;
+        if force && !self.exit_observed(&source)? {
+            self.verify_execution_scope(&source.last_operation_id, source.pid)?;
+            eprintln!("Worker pressure evict operation={id} incarnation={}", source.incarnation_id);
+        }
+        if self.signal_stop_vmm(&source, if force { libc::SIGKILL } else { libc::SIGTERM })? {
             self.finalize_scoped_execution(source)?;
             crate::native_operations::complete_stop(&mut self.catalog, id)?;
         }
@@ -2939,6 +2952,13 @@ fn serve(
     private_network_overlay_config: Option<PathBuf>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     crate::worker_scope::configured_slice()?;
+    let tiered_pressure = crate::lifecycle_controller::tiered_pressure()?;
+    if tiered_pressure {
+        crate::worker_scope::verify_pressure_scope()?;
+    }
+    if let Err(error) = fs::write("/proc/self/oom_score_adj", "-900") {
+        eprintln!("Worker could not lower its OOM score: {error}");
+    }
     check_socket_parent(socket_path)?;
     let address = SockAddr::unix(socket_path)?;
     let control_path = socket_path.with_extension("resourced.lock");
@@ -3023,9 +3043,11 @@ fn serve(
     }
     socket.listen(32)?;
     let maintenance_interval = Duration::from_secs(1);
+    let guard_interval = if tiered_pressure { Duration::from_millis(250) } else { maintenance_interval };
     let capture_interval = Duration::from_millis(40);
     let mut capture_delay = capture_interval;
     let mut next_stop_check = Instant::now() + maintenance_interval;
+    let mut next_guard_check = Instant::now();
     let mut next_capture_check = Instant::now();
     let mut next_bulk_check = Instant::now();
     let mut deferred = Vec::<DeferredReply>::new();
@@ -3053,6 +3075,21 @@ fn serve(
             });
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
+        if Instant::now() >= next_guard_check {
+            if let Err(e) = worker.lifecycle.tick(&mut worker.catalog, &worker.boot) {
+                eprintln!("resourced lifecycle controller: {} {}", e.code, e.message);
+            }
+            if tiered_pressure {
+                let _ = worker.native_signal.try_send(());
+                if let Err(error) = crate::native_operations::commit_expired_pressure_stops(&mut worker.catalog) {
+                    eprintln!("resourced pressure stop commit: {error}");
+                }
+            }
+            if let Err(error) = worker.reconcile_native_stops() {
+                eprintln!("resourced native stop: {error}");
+            }
+            next_guard_check = Instant::now() + guard_interval;
+        }
         if Instant::now() >= next_stop_check {
             worker.statepoints.expire_unissued_import();
             if let Err(error) = worker.reconcile_capture_source_exits() {
@@ -3073,9 +3110,6 @@ fn serve(
             if let Err(error) = worker.resize.tick(&mut worker.catalog, &worker.boot) {
                 eprintln!("resourced live resize: {error}");
             }
-            if let Err(e)=worker.lifecycle.tick(&mut worker.catalog,&worker.boot) {
-                eprintln!("resourced lifecycle controller: {} {}",e.code,e.message);
-            }
             if let Err(error) = worker.bucket.tick(&mut worker.catalog, &worker.objects, &worker.boot, worker.admin_uid) {
                 eprintln!("resourced Bucket storage: {}", error.message);
             }
@@ -3084,9 +3118,6 @@ fn serve(
             }
             if let Err(error)=worker.reconcile_fork_cancellations() {
                 eprintln!("resourced fork cancellation: {error}");
-            }
-            if let Err(error) = worker.reconcile_native_stops() {
-                eprintln!("resourced native stop: {error}");
             }
             if let Err(error) = crate::managed_retirement::reconcile(&mut worker.catalog, &worker.objects) {
                 eprintln!("resourced instance retirement: {error}");
@@ -3127,7 +3158,7 @@ fn serve(
             events: libc::POLLIN,
             revents: 0,
         };
-        let maintenance_due = next_stop_check.min(next_capture_check);
+        let maintenance_due = next_stop_check.min(next_capture_check).min(next_guard_check);
         let deadline = if worker.backup_closures.active()
             || worker.closure_imports.active()
             || !deferred.is_empty()

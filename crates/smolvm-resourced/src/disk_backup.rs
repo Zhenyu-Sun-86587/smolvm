@@ -613,6 +613,7 @@ fn copy_cut(source: &File, mut target: &File) -> Result<()> {
         let bytes = &mut buffer[..count];
         source.read_exact(bytes).map_err(host_io)?;
         if bytes.iter().any(|byte| *byte != 0) {
+            crate::admission::require_storage_write(target, count as u64)?;
             target.write_all(bytes).map_err(host_io)?;
         } else {
             target

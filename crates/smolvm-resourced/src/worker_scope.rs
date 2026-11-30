@@ -34,6 +34,46 @@ pub(crate) fn cgroup() -> io::Result<PathBuf> {
     Ok(PathBuf::from("/sys/fs/cgroup").join(configured_slice()?))
 }
 
+pub(crate) fn verify_pressure_scope() -> io::Result<()> {
+    let group = cgroup()?;
+    let read = |file: &str| std::fs::read_to_string(group.join(file));
+    let high = read("memory.high")?;
+    let cap = read("memory.max")?.trim().parse::<u64>().ok();
+    let total = std::fs::read_to_string("/proc/meminfo")?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("MemTotal:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .ok_or_else(|| io::Error::other("host MemTotal is unavailable"))?
+        .saturating_mul(1024);
+    let host_reserve = (256_u64 << 20).min(total / 4);
+    if high.trim() != "max"
+        || read("memory.oom.group")?.trim() != "0"
+        || cap.is_none_or(|cap| cap == 0 || cap > total.saturating_sub(host_reserve))
+    {
+        return Err(io::Error::other("tiered pressure requires a capped VM slice with MemoryHigh=infinity, group OOM disabled and a host reserve"));
+    }
+    let own = std::fs::read_to_string("/proc/self/cgroup")?;
+    let path = format!("/{}", configured_slice()?);
+    if own
+        .lines()
+        .filter_map(|line| line.strip_prefix("0::"))
+        .any(|line| {
+            line == path
+                || line
+                    .strip_prefix(&path)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+    {
+        return Err(io::Error::other("the Worker must run outside its VM slice"));
+    }
+    Ok(())
+}
+
 fn in_scope(groups: &str, slice: &str, scope: &str) -> bool {
     let expected = format!("0::/{slice}/{scope}");
     groups.lines().any(|group| group == expected)

@@ -201,6 +201,28 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn require_export_space(directory: &Path, point: &Point) -> io::Result<()> {
+    let bytes = point
+        .memory_bytes()?
+        .saturating_add(point.checkpoint_bytes)
+        .saturating_add(4 * (1 << 20));
+    check_export_write(&File::open(directory)?, bytes)
+}
+
+pub(crate) fn check_export_write(file: &File, bytes: u64) -> io::Result<()> {
+    crate::admission::require_storage_write(file, bytes)
+        .map_err(|fault| io::Error::new(io::ErrorKind::StorageFull, fault.message))
+}
+
+fn writer(directory: &Path, staging: &Path) -> io::Result<Writer> {
+    Writer::new_with_write_check(
+        &directory.join(".chunks"),
+        staging,
+        store::WriteOptions::default(),
+        Some(check_export_write),
+    )
+}
+
 fn can_reuse_verified_disk(file: &File, proof: &VerifiedDigest) -> io::Result<bool> {
     let meta = file.metadata()?;
     if !meta.is_file()
@@ -402,11 +424,12 @@ pub(crate) fn write_native_with_precopy(
         let dirty_count = plan.dirty_chunks.len();
         let attempt = (|| -> io::Result<Option<(Manifest, Vec<ComputedDiskDigest>)>> {
             point.validate_checkpoint(&capture.checkpoint)?;
+            require_export_space(directory, &point)?;
             let memory_bytes = point.memory_bytes()?;
             let staging = tempfile::Builder::new()
                 .prefix(".statepoint-")
                 .tempdir_in(directory)?;
-            let mut writer = Writer::new(&directory.join(".chunks"), staging.path())?;
+            let mut writer = writer(directory, staging.path())?;
             let cpu = writer.ingest(
                 CHECKPOINT,
                 point.checkpoint_bytes,
@@ -463,7 +486,9 @@ pub(crate) fn write_native_with_precopy(
                 .create_new(true)
                 .mode(0o400)
                 .open(staging.path().join(MANIFEST))?;
-            header.write_all(&serde_json::to_vec(&manifest)?)?;
+            let encoded = serde_json::to_vec(&manifest)?;
+            check_export_write(&header, encoded.len() as u64)?;
+            header.write_all(&encoded)?;
             header.sync_all()?;
             if let Some(raw) = mountinfo.clone() {
                 crate::saved_files::write_mounts(staging.path(), &manifest, raw)?;
@@ -562,10 +587,11 @@ pub(crate) fn write_verified(
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
     point.validate_checkpoint(checkpoint)?;
+    require_export_space(directory, &point)?;
     let staging = tempfile::Builder::new()
         .prefix(".statepoint-")
         .tempdir_in(directory)?;
-    let mut writer = Writer::new(&directory.join(".chunks"), staging.path())?;
+    let mut writer = writer(directory, staging.path())?;
     let cpu = writer.ingest(
         CHECKPOINT,
         point.checkpoint_bytes,
@@ -605,7 +631,9 @@ pub(crate) fn write_verified(
         .create_new(true)
         .mode(0o400)
         .open(staging.path().join(MANIFEST))?;
-    header.write_all(&serde_json::to_vec(&manifest)?)?;
+    let encoded = serde_json::to_vec(&manifest)?;
+    check_export_write(&header, encoded.len() as u64)?;
+    header.write_all(&encoded)?;
     header.sync_all()?;
     if let Some(raw) = mountinfo {
         crate::saved_files::write_mounts(staging.path(), &manifest, raw)?;

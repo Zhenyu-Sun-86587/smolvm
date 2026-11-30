@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub(crate) use pressure::check_admission;
+pub(crate) use pressure::{budget_pressure, check_admission, check_wake, stop_grace_ms};
+pub(crate) use pressure::tiered as tiered_pressure;
+pub(crate) use scheduler::{is_pressure_stop, pressure_stop_reason, verify_pressure_stop};
 pub(crate) use scheduler::Controller;
 const COLLECTORS: [&str; 3] = ["guest", "host", "platform"];
 
@@ -32,7 +34,7 @@ fn clock_ms(clock: libc::clockid_t) -> Result<i64> {
 pub(crate) fn monotonic() -> Result<i64> {
     clock_ms(libc::CLOCK_BOOTTIME)
 }
-fn wall() -> Result<i64> {
+pub(crate) fn wall() -> Result<i64> {
     clock_ms(libc::CLOCK_REALTIME)
 }
 fn changed(detail: &str) -> Fault {
@@ -49,6 +51,7 @@ pub(crate) fn recover(db: &Connection) -> Result<()> {
     db.execute("UPDATE lifecycle_reports SET valid_until=0", [])?;
     db.execute("UPDATE lifecycle_policies SET idle_since=NULL,freeze_seq=NULL,last_incarnation=NULL,grace_until=0,next_attempt=0,activity_seq=activity_seq+1",[])?;
     db.execute("UPDATE lifecycle_protections SET state='suspect',revision=revision+1 WHERE kind='hold' AND state='active'",[])?;
+    db.execute("DELETE FROM lifecycle_pressure WHERE changed_at>?1", [monotonic()?])?;
     Ok(())
 }
 
@@ -291,8 +294,12 @@ pub(crate) fn handle(c: &mut Catalog, r: &Request) -> Result<Value> {
             return Err(invalid("negative event cursor"));
         }
         let mut q=c.db.prepare("SELECT seq,decision_id,kind,origin,stage,occurred_at,error FROM lifecycle_events WHERE instance_id=? AND seq>? ORDER BY seq LIMIT 100")?;
-        let rows=q.query_map(params![actual.instance_id,since.after],|r|Ok(json!({"seq":r.get::<_,i64>(0)?,"operation_id":r.get::<_,String>(1)?,
-            "kind":r.get::<_,String>(2)?,"origin":r.get::<_,String>(3)?,"stage":r.get::<_,String>(4)?,"occurred_at_ms":r.get::<_,i64>(5)?,"error":r.get::<_,Option<String>>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows=q.query_map(params![actual.instance_id,since.after],|r|{
+            let (kind, origin, stage): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
+            Ok(json!({"seq":r.get::<_,i64>(0)?,"operation_id":r.get::<_,String>(1)?,"kind":kind,
+                "origin":origin,"stage":stage,"reason":scheduler::pressure_reason(&kind, &origin, &stage),
+                "occurred_at_ms":r.get::<_,i64>(5)?,"error":r.get::<_,Option<String>>(6)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
         return Ok(json!({"events":rows}));
     }
     if r.method == "GetLifecycleStatus" {
@@ -355,11 +362,21 @@ pub(crate) fn handle(c: &mut Catalog, r: &Request) -> Result<Value> {
         ));
     }
     if r.method == "RequestWake" {
-        if let Some(id) = active {
+        if let Some(id) = &active {
             let stopping: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE operation_id=?
                 AND kind IN ('stop','retire_instance') AND phase='NEW')", [id], |row| row.get(0))?;
             if stopping {
                 return Err(Fault::new("E_OPERATION_IN_PROGRESS", "an explicit stop or deletion owns this instance"));
+            }
+        }
+        if pressure_stop_reason(&tx, expected)?.is_some() {
+            return Err(conflict("an evicted execution requires an explicit start"));
+        }
+    }
+    if matches!(r.method.as_str(), "AcquireRunningLease" | "AcquireActivityHold") {
+        if let Some(id) = &active {
+            if is_pressure_stop(&tx, id)? {
+                return Err(Fault::new("E_OPERATION_IN_PROGRESS", "a pressure stop owns this execution"));
             }
         }
     }

@@ -105,6 +105,34 @@ fn checkpoint_hashes_match_existing_sha256_objects() {
     );
 }
 
+#[test]
+fn guarded_checkpoint_stops_before_writing_a_new_chunk() {
+    static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let staging = root.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let check: WriteCheck = |_, _| {
+        if DENIED.load(Ordering::Relaxed) {
+            return Err(io::Error::other("injected storage floor"));
+        }
+        Ok(())
+    };
+    let mut writer =
+        Writer::new_with_write_check(&cache, &staging, WriteOptions::default(), Some(check))
+            .unwrap();
+    DENIED.store(true, Ordering::Relaxed);
+    let bytes = vec![17; CHUNK_SIZE];
+    let error = writer
+        .ingest("memory.bin", CHUNK_SIZE as u64, 0o400, &mut bytes.as_slice())
+        .unwrap_err();
+    DENIED.store(false, Ordering::Relaxed);
+    assert_eq!(error.to_string(), "injected storage floor");
+    assert!(fs::read_dir(cache.join("objects")).unwrap().next().is_none());
+    assert!(fs::read_dir(staging.join("objects")).unwrap().next().is_none());
+    assert!(!staging.join(INDEX).exists());
+}
+
 /// Make a freshly written object durable enough to publish.
 ///
 /// On macOS `File::sync_all` is `fcntl(F_FULLFSYNC)`: a flush of the whole
@@ -173,6 +201,18 @@ fn verify_object_matches(path: &Path, expected: &[u8]) -> io::Result<()> {
 /// `<cache_root>/objects/<uncompressed_sha256>`. Returns `Ok(None)` for
 /// all-zero chunks, or `Ok(Some((uncompressed_sha256, compressed_bytes)))`.
 pub fn cache_chunk(cache_root: &Path, bytes: &[u8]) -> io::Result<Option<(String, Vec<u8>)>> {
+    cache_chunk_with_write_check(cache_root, bytes, None)
+}
+
+/// Check the exact file and length immediately before materializing new bytes.
+pub type WriteCheck = fn(&File, u64) -> io::Result<()>;
+
+/// Cache a precopy chunk, checking the destination before a new object write.
+pub fn cache_chunk_with_write_check(
+    cache_root: &Path,
+    bytes: &[u8],
+    check: Option<WriteCheck>,
+) -> io::Result<Option<(String, Vec<u8>)>> {
     if bytes.is_empty() || bytes.len() > CHUNK_SIZE {
         return Err(invalid("precopy chunk size out of bounds"));
     }
@@ -195,6 +235,9 @@ pub fn cache_chunk(cache_root: &Path, bytes: &[u8]) -> io::Result<Option<(String
             let mut temp = tempfile::Builder::new()
                 .prefix(OBJECT_STAGING_PREFIX)
                 .tempfile_in(&objects_dir)?;
+            if let Some(check) = check {
+                check(temp.as_file(), compressed.len() as u64)?;
+            }
             temp.write_all(&compressed)?;
             sync_object(temp.as_file())?;
             match temp.persist_noclobber(&cached) {
@@ -285,12 +328,25 @@ impl Writer {
         directory: &Path,
         options: WriteOptions,
     ) -> io::Result<Self> {
+        Self::new_with_write_check(cache, directory, options, None)
+    }
+
+    /// Open a capture with an optional check before writing new object bytes.
+    pub fn new_with_write_check(
+        cache: &Path,
+        directory: &Path,
+        options: WriteOptions,
+        check: Option<WriteCheck>,
+    ) -> io::Result<Self> {
         fs::create_dir_all(cache)?;
         let lock = cache_lock(cache, false)?;
         let mut marker = File::options()
             .write(true)
             .create_new(true)
             .open(directory.join(CAPTURE_MARKER))?;
+        if let Some(check) = check {
+            check(&marker, CAPTURE_MAGIC.len() as u64)?;
+        }
         marker.write_all(CAPTURE_MAGIC)?;
         marker.sync_all()?;
         let cache = cache.join("objects");
@@ -307,7 +363,7 @@ impl Writer {
                 ));
             }
         }
-        let pool = Pool::start_with_options(&cache, &objects, options)?;
+        let pool = Pool::start_with_options(&cache, &objects, options, check)?;
         Ok(Self {
             _lock: lock,
             cache,
@@ -825,7 +881,11 @@ impl Writer {
             .write(true)
             .create_new(true)
             .open(directory.join(INDEX))?;
-        file.write_all(&serde_json::to_vec(&index)?)?;
+        let encoded = serde_json::to_vec(&index)?;
+        if let Some(check) = self.pool.check {
+            check(&file, encoded.len() as u64)?;
+        }
+        file.write_all(&encoded)?;
         file.sync_all()?;
         File::open(&self.objects)?.sync_all()?;
         File::open(&self.cache)?.sync_all()?;
@@ -1385,13 +1445,19 @@ struct Pool {
     window: usize,
     inline_paths: (std::path::PathBuf, std::path::PathBuf),
     options: WriteOptions,
+    check: Option<WriteCheck>,
     // Released only after its workers are joined, by Drop or `shutdown`.
     permit: Option<WorkerPermit>,
 }
 
 impl Pool {
-    fn start_with_options(cache: &Path, objects: &Path, options: WriteOptions) -> io::Result<Self> {
-        Self::start_with_budget_options(cache, objects, process_worker_budget(), options)
+    fn start_with_options(
+        cache: &Path,
+        objects: &Path,
+        options: WriteOptions,
+        check: Option<WriteCheck>,
+    ) -> io::Result<Self> {
+        Self::start_with_budget_options(cache, objects, process_worker_budget(), options, check)
     }
 
     #[cfg(test)]
@@ -1400,7 +1466,7 @@ impl Pool {
         objects: &Path,
         budget: Arc<WorkerBudget>,
     ) -> io::Result<Self> {
-        Self::start_with_budget_options(cache, objects, budget, WriteOptions::default())
+        Self::start_with_budget_options(cache, objects, budget, WriteOptions::default(), None)
     }
 
     fn start_with_budget_options(
@@ -1408,8 +1474,9 @@ impl Pool {
         objects: &Path,
         budget: Arc<WorkerBudget>,
         options: WriteOptions,
+        check: Option<WriteCheck>,
     ) -> io::Result<Self> {
-        Self::start_with_spawner_options(cache, objects, budget, worker_threads(), options, |job| {
+        Self::start_with_spawner_options(cache, objects, budget, worker_threads(), options, check, |job| {
             thread::Builder::new()
                 .name("checkpoint-store".into())
                 .spawn(job)
@@ -1430,6 +1497,7 @@ impl Pool {
             budget,
             requested,
             WriteOptions::default(),
+            None,
             spawn,
         )
     }
@@ -1440,6 +1508,7 @@ impl Pool {
         budget: Arc<WorkerBudget>,
         requested: usize,
         options: WriteOptions,
+        check: Option<WriteCheck>,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<thread::JoinHandle<()>>,
     ) -> io::Result<Self> {
         let permit = budget.acquire(requested);
@@ -1461,7 +1530,7 @@ impl Pool {
                     if let Some(read) = &read {
                         read_chunk(read, &mut bytes)?;
                     }
-                    store_chunk(&cache, &objects, &bytes, options)
+                    store_chunk(&cache, &objects, &bytes, options, check)
                 });
                 // The submitter may already have abandoned this file; its
                 // receiver being gone is not an error here.
@@ -1484,6 +1553,7 @@ impl Pool {
             window,
             inline_paths: (cache.to_path_buf(), objects.to_path_buf()),
             options,
+            check,
             permit: Some(permit),
         })
     }
@@ -1505,6 +1575,7 @@ impl Pool {
                     &self.inline_paths.1,
                     &bytes,
                     self.options,
+                    self.check,
                 )
             });
             return done.send(Done { seq, bytes, result }).map_err(|_| ());
@@ -1716,6 +1787,7 @@ fn store_chunk(
     objects: &Path,
     bytes: &[u8],
     options: WriteOptions,
+    check: Option<WriteCheck>,
 ) -> io::Result<ChunkResult> {
     let mut stats = WriteStats::default();
     let count = bytes.len() as u64;
@@ -1741,6 +1813,9 @@ fn store_chunk(
                 .prefix(OBJECT_STAGING_PREFIX)
                 .tempfile_in(cache)?;
             let compressed = zstd::bulk::compress(bytes, 3)?;
+            if let Some(check) = check {
+                check(temp.as_file(), compressed.len() as u64)?;
+            }
             temp.write_all(&compressed)?;
             if options.defer_object_sync {
                 let (_, path) = temp.keep().map_err(|error| error.error)?;

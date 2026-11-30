@@ -179,6 +179,7 @@ fn verify_bytes(
                     .seek(io::SeekFrom::Current(size as i64))
                     .map_err(invalid)?;
             } else {
+                crate::admission::require_storage_write(output, size as u64)?;
                 output.write_all(chunk).map_err(invalid)?;
                 written += size as u64;
             }
@@ -991,6 +992,7 @@ fn publish_capture(
             if source.metadata().map_err(invalid)?.len() != *bytes {
                 return Err(invalid("StatePoint member length changed"));
             }
+            crate::admission::require_storage_write(&output, *bytes)?;
             // The StatePoint reader verifies the manifest, exact chunk digests,
             // checkpoint, RAM, and immutable disk hashes before catalog publication.
             let mut source = cancel.reader(source.take(bytes.saturating_add(1)));

@@ -31,6 +31,7 @@ struct Block {
     layer_count: usize,
 }
 type BucketRange = unsafe extern "C" fn(u32, *const c_char, i32, u64) -> i32;
+type SetStorageFloor = unsafe extern "C" fn(u32, u64, u64) -> i32;
 type Attach = unsafe extern "C" fn(u32, *const Block, usize) -> i32;
 type Mount = unsafe extern "C" fn(u32, *const c_char, *const c_char, *const c_char) -> i32;
 type Text = unsafe extern "C" fn(u32, *const c_char) -> i32;
@@ -38,6 +39,10 @@ type Toggle = unsafe extern "C" fn(u32, bool) -> i32;
 type Config = unsafe extern "C" fn(u32, *const u8, usize) -> i32;
 
 impl KrunFunctions {
+    pub(crate) fn supports_managed_storage_floor(&self) -> bool {
+        unsafe { self._handle.get::<SetStorageFloor>(b"krun_set_managed_storage_floor_v1\0").is_ok() }
+    }
+
     /// Configure a measured, block-root guest in one process and execution scope.
     pub(crate) fn managed_boot(
         &self,
@@ -198,6 +203,11 @@ impl KrunFunctions {
                 for (id, (bytes, fd)) in &disks.ranges {
                     check("managed Bucket base", range(ctx, string(id)?, fd.as_raw_fd(), *bytes))?;
                 }
+            }
+            if let Some(floor) = disks.storage_floor {
+                let configure_floor = self._handle.get::<SetStorageFloor>(b"krun_set_managed_storage_floor_v1\0")
+                    .map_err(|_| "installed libkrun lacks the managed storage floor reader".to_owned())?;
+                check("managed storage floor", configure_floor(ctx, floor.bytes, floor.percent))?;
             }
             check("block set", attach(ctx, blocks.as_ptr(), blocks.len()))?;
             check(

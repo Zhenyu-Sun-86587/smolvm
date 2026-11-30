@@ -304,6 +304,7 @@ fn import_bytes(source: File, target: &File, spec: &BlockSpec) -> Result<()> {
         source.read_exact_at(bytes, offset).map_err(io_fault)?;
         hash.update(&*bytes);
         if bytes.iter().any(|byte| *byte != 0) {
+            crate::admission::require_storage_write(target, length as u64)?;
             target.write_all_at(bytes, offset).map_err(io_fault)?;
         }
         offset += length as u64;
@@ -329,6 +330,12 @@ fn write_image(
         data.set_permissions(Permissions::from_mode(0o400))
             .map_err(io_fault)?;
     } else if let Some(base) = base {
+        // Default QCOW2 clusters are 64 KiB. Account for the L1 table
+        // (one 8-byte entry for every 512 MiB) and the bootstrap metadata.
+        let l1_bytes = spec.capacity_bytes.div_ceil(512 * 1024 * 1024) * 8;
+        let cluster = 64 * 1024;
+        let bootstrap_bytes = l1_bytes.div_ceil(cluster) * cluster + 8 * cluster;
+        crate::admission::require_storage_write(data, bootstrap_bytes)?;
         type Storage = Box<dyn DynStorage>;
         let image: Storage =
             Box::new(ImageFile::try_from(data.try_clone().map_err(io_fault)?).map_err(io_fault)?);
@@ -511,6 +518,8 @@ pub(crate) fn materialize_with(
         root.sync_all().map_err(io_fault)?;
         return Ok(object);
     } else {
+        // Even thin creation touches directory and descriptor metadata.
+        crate::admission::require_storage_write(root, 16 * 1024)?;
         let staging = staging_name(operation_id, &spec.resource_id);
         let dir = staged_directory(root, &staging)?;
         let dir_path = fd_path(&dir);
@@ -522,7 +531,12 @@ pub(crate) fn materialize_with(
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir_path.join("data"))
             .map_err(io_fault)?;
-        initialize(&spec, &data)?;
+        if let Err(error) = initialize(&spec, &data) {
+            if error.code == "E_RESOURCE_LIMIT" {
+                remove_object_dir(root, &staging)?;
+            }
+            return Err(error);
+        }
         finish_object(root, &staging, &dir, &data, spec)
     }
 }
@@ -538,6 +552,7 @@ pub(crate) fn adopt_received(
     if spec.mutable() {
         return Err(Fault::invalid("only immutable received blocks may be adopted"));
     }
+    crate::admission::require_storage_write(root, 16 * 1024)?;
     let pre_verified = expected_stamp.and_then(|expected| {
         let before = crate::worker::openat(source, "data", libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
         let meta = before.metadata().ok()?;

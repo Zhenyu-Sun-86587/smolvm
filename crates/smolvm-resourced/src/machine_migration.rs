@@ -2906,6 +2906,7 @@ fn clone_fenced_disk(mut source: File, mut target: &File) -> Result<()> {
         let chunk = &mut buffer[..count];
         source.read_exact(chunk).map_err(fault)?;
         if chunk.iter().any(|byte| *byte != 0) {
+            crate::admission::require_storage_write(target, count as u64)?;
             target.write_all(chunk).map_err(fault)?;
         } else {
             target

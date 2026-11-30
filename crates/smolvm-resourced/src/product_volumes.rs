@@ -591,6 +591,7 @@ fn grow_image(
             .block_on(read.read(&mut *bytes, offset))
             .map_err(host)?;
         if bytes.iter().any(|&byte| byte != 0) {
+            crate::admission::require_storage_write(target, count as u64)?;
             target.write_all_at(bytes, offset).map_err(host)?;
         }
         offset += count as u64;
@@ -639,7 +640,7 @@ fn grow(
     });
     let object = match object {
         Ok(object) => object,
-        Err(error) if error.code == "E_HOST_IO" && fence.is_some() && !recovering && intent.is_none() => {
+        Err(error) if matches!(error.code, "E_HOST_IO" | "E_RESOURCE_LIMIT") && fence.is_some() && !recovering && intent.is_none() => {
             return reject_storage(catalog, objects, request, &spec, error);
         }
         Err(error) => return Err(error),

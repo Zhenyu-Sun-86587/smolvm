@@ -2,10 +2,15 @@
 use super::*;
 use crate::catalog::Operation;
 use crate::native_control::Endpoint;
+use pressure::Level;
+use std::cmp::Reverse;
+use std::fs;
 
 #[derive(Default)]
 pub(crate) struct Controller {
     cache_reclaim: pressure::CacheReclaim,
+    last_scan: i64,
+    last_level: Level,
 }
 struct Machine {
     expected: Expected,
@@ -49,6 +54,55 @@ struct Observation {
     power: String,
     gate: Option<u32>,
     blockers: Vec<String>,
+}
+
+pub(crate) fn is_pressure_stop(db: &Connection, operation: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND kind='stop' AND origin='pressure')",
+        [operation], |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn pressure_stop_reason(db: &Connection, expected: &Expected) -> Result<Option<&'static str>> {
+    if expected.incarnation_id.is_some() {
+        return Ok(None);
+    }
+    let evicted: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions d JOIN operations o ON o.operation_id=d.id
+         JOIN native_stop_commits s USING(operation_id) JOIN executions e ON e.incarnation_id=d.incarnation_id
+         WHERE d.instance_id=?1 AND d.epoch=?2 AND d.kind='stop' AND d.origin='pressure'
+           AND o.kind='stop' AND o.phase='COMPLETED' AND e.phase='exited')",
+        params![expected.instance_id, expected.execution_epoch], |row| row.get(0),
+    )?;
+    Ok(evicted.then_some("oom_pressure_evicted"))
+}
+
+// Take this snapshot inside the stop's immediate transaction. The operation
+// slot then excludes any new access or lease until the stop has reconciled.
+pub(crate) fn verify_pressure_stop(tx: &Transaction<'_>, operation: &str) -> Result<()> {
+    let allowed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions d JOIN lifecycle_policies p USING(instance_id)
+          JOIN operations o ON o.operation_id=d.id AND o.kind='stop' AND o.phase='NEW'
+          JOIN instance_bindings b ON b.route_id=o.route_id AND b.instance_id=d.instance_id
+          WHERE d.id=?1 AND d.kind='stop' AND d.origin='pressure' AND d.stage='dispatching'
+            AND b.active_operation_id=d.id AND b.execution_epoch=d.epoch AND b.incarnation_id=d.incarnation_id
+            AND p.revision=d.policy_revision AND p.activity_seq=d.activity_seq
+            AND json_extract(p.policy_json,'$.keep_running')=0
+            AND json_extract(p.policy_json,'$.pressure_reclaim')='idle_only'
+            AND EXISTS(SELECT 1 FROM managed_launches l WHERE l.incarnation_id=d.incarnation_id)
+            AND NOT EXISTS(SELECT 1 FROM lifecycle_protections l WHERE l.instance_id=d.instance_id
+              AND ((l.kind='wake' AND l.state='pending') OR (l.incarnation_id=d.incarnation_id
+                AND l.kind IN ('hold','lease') AND l.state IN ('active','suspect'))))
+            AND (SELECT count(*) FROM lifecycle_reports r WHERE r.instance_id=d.instance_id
+              AND r.incarnation_id=d.incarnation_id AND r.busy_json='[]'
+              AND (r.valid_until>=?2 OR (r.collector='guest' AND p.freeze_seq=p.activity_seq
+                AND p.freeze_session IS NOT NULL AND d.disposition='STANDBY')))=3)",
+        params![operation, monotonic()?], |row| row.get(0),
+    )?;
+    if !allowed {
+        return Err(conflict("a protected or changed execution cannot be evicted"));
+    }
+    Ok(())
 }
 
 fn idle_deadlines(m: &Machine, observed: &Observation, since: i64) -> (Option<i64>, Option<i64>) {
@@ -158,6 +212,8 @@ fn observe(c: &Catalog, m: &Machine, boot: &str, now: i64) -> Result<Observation
                 }
             }
         }
+    } else if pressure_stop_reason(&c.db, &m.expected)?.is_some() {
+        "STOPPED".into()
     } else if m.saved(&c.db)?.is_some() {
         "HIBERNATED".into()
     } else {
@@ -220,9 +276,13 @@ pub(super) fn status(c: &Catalog, expected: &Expected) -> Result<Value> {
     let next = next_action(c, &m, &o, now)?;
     let generation = collector_generation(&c.db, expected.incarnation_id.as_deref())?;
     let decision:Option<Value>=c.db.query_row("SELECT id,kind,origin,stage,error,start_memory,end_memory,created_at,finished_at FROM lifecycle_decisions
-        WHERE instance_id=? ORDER BY rowid DESC LIMIT 1",[&expected.instance_id],|r|Ok(json!({"operation_id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
-        "origin":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"error":r.get::<_,Option<String>>(4)?,"start_worker_memory_bytes":r.get::<_,Option<i64>>(5)?,
-        "end_worker_memory_bytes":r.get::<_,Option<i64>>(6)?,"created_at_ms":r.get::<_,i64>(7)?,"finished_at_ms":r.get::<_,Option<i64>>(8)?}))).optional()?;
+        WHERE instance_id=? ORDER BY rowid DESC LIMIT 1",[&expected.instance_id],|r|{
+            let (kind, origin, stage): (String, String, String) = (r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok(json!({"operation_id":r.get::<_,String>(0)?,"kind":kind,"origin":origin,"stage":stage,
+                "reason":pressure_reason(&kind, &origin, &stage),"error":r.get::<_,Option<String>>(4)?,
+                "start_worker_memory_bytes":r.get::<_,Option<i64>>(5)?,"end_worker_memory_bytes":r.get::<_,Option<i64>>(6)?,
+                "created_at_ms":r.get::<_,i64>(7)?,"finished_at_ms":r.get::<_,Option<i64>>(8)?}))
+        }).optional()?;
     let pressure: Option<(bool, String)> =
         c.db.query_row(
             "SELECT throttled,sample_json FROM lifecycle_pressure WHERE singleton=1",
@@ -241,6 +301,7 @@ pub(super) fn status(c: &Catalog, expected: &Expected) -> Result<Value> {
         "binding_revision":protections::revision(expected)?,"power":o.power,"statepoint":m.saved(&c.db)?,"applied_revision":m.rev,"effective_policy":m.policy,"activity_seq":m.seq,
         "first_launch_supported":true,"collector_generation":generation,
         "blockers":o.blockers,"controlled_suspended":o.gate.is_some() && o.gate==m.freeze_session && m.freeze==Some(m.seq),"idle_ms":m.idle.map(|v|now.saturating_sub(v)),
+        "stop_reason":pressure_stop_reason(&c.db, &m.expected)?,
         "last_decision":decision,"next_action":next,"pressure":pressure.map(|(held,raw)|json!({"admission_throttled":held,"sample":serde_json::from_str::<Value>(&raw).ok(),"last_balloon":balloon}))}),
     )
 }
@@ -251,14 +312,24 @@ struct Decision {
     stage: String,
     rev: i64,
     seq: i64,
+    created_at: i64,
     expected: Expected,
 }
 fn pending(db: &Connection, id: &str) -> Result<Option<Decision>> {
-    Ok(db.query_row("SELECT id,kind,origin,stage,policy_revision,activity_seq,incarnation_id,epoch FROM lifecycle_decisions
+    Ok(db.query_row("SELECT id,kind,origin,stage,policy_revision,activity_seq,incarnation_id,epoch,created_at FROM lifecycle_decisions
         WHERE instance_id=? AND stage IN ('queued','dispatching','running')",[id],|r|Ok(Decision{
-            id:r.get(0)?,kind:r.get(1)?,origin:r.get(2)?,stage:r.get(3)?,rev:r.get(4)?,seq:r.get(5)?,
+            id:r.get(0)?,kind:r.get(1)?,origin:r.get(2)?,stage:r.get(3)?,rev:r.get(4)?,seq:r.get(5)?,created_at:r.get(8)?,
             expected:Expected{instance_id:id.to_owned(),incarnation_id:r.get(6)?,execution_epoch:r.get(7)?}})).optional()?)
 }
+
+pub(super) fn pressure_reason(kind: &str, origin: &str, stage: &str) -> Option<&'static str> {
+    match (kind, origin, stage) {
+        ("stop", "pressure", "completed") => Some("oom_pressure_evicted"),
+        ("hibernate", "pressure", "completed") => Some("pressure_hibernate"),
+        _ => None,
+    }
+}
+
 fn decision_changed(m: &Machine, d: &Decision, o: &Observation) -> bool {
     m.expected != d.expected
         || m.active.is_some()
@@ -353,7 +424,7 @@ fn step(
     };
     if let Some(op) = op {
         if op.phase == "NEW" {
-            if d.origin != "wake"
+            if d.origin != "wake" && d.kind != "stop"
                 && (d.rev != m.rev || m.demand(&c.db)? || m.policy.keep_running || m.seq != d.seq)
             {
                 stop_candidate(c, m, d, &op)?;
@@ -406,7 +477,11 @@ fn step(
     let invalidated = decision_changed(m, d, &obs)
         || (d.origin == "wake" && !must_wake)
         || (d.origin != "wake"
-            && (d.origin == "pressure" && !p.eligible
+            && (d.origin == "pressure" && match d.kind.as_str() {
+                "hibernate" => !p.hibernate,
+                "stop" => p.level != Level::Critical && !p.escalate,
+                _ => true,
+            }
                 || d.kind == "hibernate"
                     && !can_save(
                         &c.db,
@@ -431,7 +506,7 @@ fn step(
     }
     let r = request(m, d);
     let outcome = match d.kind.as_str() {
-        "standby" | "wake" => crate::native_operations::submit(
+        "standby" | "wake" | "stop" => crate::native_operations::submit(
             c,
             boot,
             &r,
@@ -467,6 +542,11 @@ fn step(
             )?;
         }
         Err(e) => {
+            let pressured_wake = d.origin == "wake" && e.code == "E_RESOURCE_PRESSURE";
+            if pressured_wake && wall()?.saturating_sub(d.created_at) < pressure::wait_ms()? {
+                attach_more(&c.db, id, &d.id)?;
+                return Ok(());
+            }
             let tx = c.db.transaction()?;
             tx.execute(
                 "UPDATE lifecycle_decisions SET stage='aborted',finished_at=?,error=? WHERE id=?",
@@ -482,7 +562,13 @@ fn step(
             )?;
             let retryable = matches!(e.code,
                 "E_RECOVERING" | "E_RESOURCE_LIMIT" | "E_OPERATION_IN_PROGRESS" | "E_BUSY" | "E_HOST_IO" | "E_CATALOG");
-            finish_failed_demands(&tx, d, d.kind == "vm_restore" && !retryable)?;
+            if pressured_wake {
+                attach_more(&tx, id, &d.id)?;
+                tx.execute("UPDATE lifecycle_protections SET state='released',reason='resource_pressure',revision=revision+1
+                    WHERE wake_operation=? AND kind='wake' AND state='pending'", [&d.id])?;
+            } else {
+                finish_failed_demands(&tx, d, d.kind == "vm_restore" && !retryable)?;
+            }
             tx.commit()?;
         }
     }
@@ -527,10 +613,83 @@ fn attach_more(db: &Connection, machine: &str, op: &str) -> Result<()> {
                 AND wake_operation IS NULL",params![op,machine])?;
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+struct ReclaimBid {
+    since: i64,
+    priority: u8,
+    private_bytes: u64,
+    wants_hibernate: bool,
+    capture_fits: bool,
+}
+
+struct Victim {
+    machine: Machine,
+    observed: Observation,
+    bid: ReclaimBid,
+}
+
+fn private_memory(c: &Catalog, expected: &Expected) -> Result<u64> {
+    let Some(incarnation) = &expected.incarnation_id else { return Ok(0) };
+    let execution = c.execution(incarnation)?;
+    let proc = format!("/proc/{}", execution.pid);
+    if crate::worker::pid_start(execution.pid).ok() != Some(execution.pid_start_time) {
+        return Ok(0);
+    }
+    let metric = |file: &str, key: &str| {
+        fs::read_to_string(format!("{proc}/{file}")).ok()?.lines()
+            .find_map(|line| line.strip_prefix(key))?.split_whitespace().next()?.parse::<u64>().ok()
+            .map(|kib| kib.saturating_mul(1024))
+    };
+    let bytes = metric("smaps_rollup", "Private_Dirty:").or_else(|| metric("status", "RssAnon:"));
+    Ok(bytes.filter(|_| crate::worker::pid_start(execution.pid).ok() == Some(execution.pid_start_time)).unwrap_or(0))
+}
+
+fn is_reclaimable(machine: &Machine, observed: &Observation, now: i64) -> bool {
+    !machine.policy.keep_running && machine.policy.pressure_reclaim == "idle_only"
+        && observed.blockers.is_empty() && matches!(observed.power.as_str(), "RUNNING" | "STANDBY")
+        && machine.active.is_none() && now >= machine.grace && now >= machine.next
+}
+
+fn choose_reclaim(
+    bids: &[ReclaimBid],
+    tiered: bool,
+    hibernate: bool,
+    critical: bool,
+    escalate: bool,
+    worsening: bool,
+) -> Option<(usize, &'static str)> {
+    if hibernate && !critical {
+        let selected = bids.iter().enumerate().filter(|(_, bid)| bid.wants_hibernate && bid.capture_fits)
+            .min_by_key(|(_, bid)| if tiered {
+                (bid.since, i64::from(bid.priority), Reverse(bid.private_bytes))
+            } else {
+                (i64::from(bid.priority), bid.since, Reverse(0))
+            });
+        if let Some((index, _)) = selected {
+            return Some((index, "hibernate"));
+        }
+    }
+    let unavailable = bids.iter().any(|bid| bid.wants_hibernate && !bid.capture_fits);
+    if tiered && (critical || escalate && (unavailable || worsening)) {
+        return bids.iter().enumerate()
+            .min_by_key(|(_, bid)| (Reverse(bid.private_bytes), bid.priority, bid.since))
+            .map(|(index, _)| (index, "stop"));
+    }
+    None
+}
+
 impl Controller {
     pub(crate) fn tick(&mut self, c: &mut Catalog, boot: &str) -> Result<()> {
         protections::expire(&c.db)?;
         let p = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
+        let now = monotonic()?;
+        let interval = if p.tiered && p.level >= Level::High { 400 } else { 1000 };
+        if now.saturating_sub(self.last_scan) < interval && p.level <= self.last_level {
+            return Ok(());
+        }
+        self.last_scan = now;
+        self.last_level = p.level;
         let ids = {
             let mut q=c.db.prepare("SELECT p.instance_id FROM lifecycle_policies p
                 WHERE NOT EXISTS (SELECT 1 FROM operations o WHERE o.route_id='deep' AND o.instance_id=p.instance_id
@@ -541,13 +700,41 @@ impl Controller {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        let mut pressure_inflight:bool=c.db.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE origin='pressure' AND stage IN ('queued','dispatching','running'))",[],|r|r.get(0))?;
+        let mut candidates = Vec::new();
         for id in ids {
-            match self.machine(c, &id, boot, &p, &mut pressure_inflight) {
+            match self.machine(c, &id, boot, &p, &mut candidates) {
                 Ok(()) => (),
                 Err(e) => {
                     c.db.execute("UPDATE lifecycle_policies SET last_error=? WHERE instance_id=? AND last_error IS NOT ?",params![e.message,id,e.message])?;
                 }
+            }
+        }
+        self.reclaim(c, boot, &p, candidates)?;
+        Ok(())
+    }
+
+    fn reclaim(&self, c: &mut Catalog, boot: &str, p: &pressure::Pressure, candidates: Vec<Victim>) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let (sleeping, stopping, finished): (bool, bool, i64) = c.db.query_row(
+            "SELECT coalesce(max(kind='hibernate' AND stage IN ('queued','dispatching','running')),0),
+                    coalesce(max(kind='stop' AND stage IN ('queued','dispatching','running')),0),
+                    coalesce(max(finished_at),0) FROM lifecycle_decisions WHERE origin='pressure'", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let critical = p.level == Level::Critical;
+        if stopping || (sleeping && !critical) || (p.tiered && wall()?.saturating_sub(finished) < p.cooldown_ms) {
+            return Ok(());
+        }
+        let bids: Vec<_> = candidates.iter().map(|candidate| candidate.bid).collect();
+        if let Some((index, kind)) = choose_reclaim(&bids, p.tiered, p.hibernate, critical, p.escalate, p.worsening) {
+            let Victim { machine, observed, bid } = &candidates[index];
+            record(c, machine, kind, "pressure", observed, p.sample.slice_current)?;
+            if let Some(decision) = pending(&c.db, &machine.expected.instance_id)? {
+                eprintln!("Worker pressure action={kind} operation={} instance={} private_bytes={}",
+                    decision.id, machine.expected.instance_id, bid.private_bytes);
+                step(c, machine, &decision, boot, p)?;
             }
         }
         Ok(())
@@ -558,7 +745,7 @@ impl Controller {
         id: &str,
         boot: &str,
         p: &pressure::Pressure,
-        pressure_inflight: &mut bool,
+        candidates: &mut Vec<Victim>,
     ) -> Result<()> {
         let m = Machine::load(c, id)?;
         if let Some(d) = pending(&c.db, id)? {
@@ -597,7 +784,8 @@ impl Controller {
                 "RUNNING" if unbound => Some("authorize_access"),
                 "STANDBY" => Some("wake"),
                 "HIBERNATED" => Some("vm_restore"),
-                "STOPPED" if m.policy.wake_conditions.allow_cold_start => Some("launch"),
+                "STOPPED" if m.policy.wake_conditions.allow_cold_start
+                    && pressure_stop_reason(&c.db, &m.expected)?.is_none() => Some("launch"),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -620,27 +808,81 @@ impl Controller {
         }
         let idle_ms = now.saturating_sub(since);
         let (standby, hibernate) = idle_deadlines(&m, &obs, since);
-        let pressure = p.eligible
-            && !*pressure_inflight
-            && m.policy.pressure_reclaim == "idle_only"
-            && idle_ms >= 1_000;
-        if m.policy.auto_hibernate
-            && (hibernate.is_some_and(|deadline| deadline <= now) || pressure)
-        {
+        if (p.hibernate || p.level == Level::Critical || p.escalate) && is_reclaimable(&m, &obs, now) {
+            let wants_hibernate = m.policy.auto_hibernate && idle_ms >= 1_000;
+            let bid = ReclaimBid {
+                since,
+                priority: m.policy.reclaim_priority,
+                private_bytes: if p.tiered { private_memory(c, &m.expected)? } else { 0 },
+                wants_hibernate,
+                capture_fits: wants_hibernate && can_save(&c.db, &m.expected, p.sample.disk_available)?,
+            };
+            candidates.push(Victim { machine: m, observed: obs, bid });
+            return Ok(());
+        }
+        if p.tiered && p.level >= Level::High {
+            return Ok(());
+        }
+        if m.policy.auto_hibernate && hibernate.is_some_and(|deadline| deadline <= now) {
             if can_save(&c.db, &m.expected, p.sample.disk_available)? {
                 record(
                     c,
                     &m,
                     "hibernate",
-                    if pressure { "pressure" } else { "idle" },
+                    "idle",
                     &obs,
                     p.sample.slice_current,
                 )?;
-                *pressure_inflight |= pressure;
             }
         } else if standby.is_some_and(|deadline| deadline <= now) {
             record(c, &m, "standby", "idle", &obs, p.sample.slice_current)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bid(since: i64, priority: u8, private_bytes: u64) -> ReclaimBid {
+        ReclaimBid { since, priority, private_bytes, wants_hibernate: true, capture_fits: true }
+    }
+
+    #[test]
+    fn normal_reclaim_ranks_idle_age_priority_then_private_memory() {
+        let bids = [bid(10, 20, 200), bid(4, 15, 90), bid(4, 10, 80), bid(4, 10, 95)];
+        assert_eq!(choose_reclaim(&bids, true, true, false, true, false), Some((3, "hibernate")));
+        assert_eq!(choose_reclaim(&bids, true, true, true, true, true), Some((0, "stop")));
+    }
+
+    #[test]
+    fn a_blocked_capture_requires_sustained_or_critical_pressure_before_stop() {
+        let bids = [ReclaimBid { capture_fits: false, ..bid(4, 10, 100) }];
+        assert_eq!(choose_reclaim(&bids, true, true, false, false, false), None);
+        assert_eq!(choose_reclaim(&bids, true, true, false, true, false), Some((0, "stop")));
+        assert_eq!(choose_reclaim(&bids, false, true, false, true, true), None);
+    }
+
+    #[test]
+    fn active_work_and_keep_running_are_never_reclaim_candidates() {
+        let mut machine = Machine {
+            expected: Expected { instance_id: "machine".into(), incarnation_id: Some("exec".into()), execution_epoch: 1 },
+            bundle: String::new(), active: None, rev: 1, policy: Policy::default(), seq: 0,
+            idle: Some(0), grace: 100, freeze: None, freeze_session: None, next: 0,
+        };
+        let mut observed = Observation { power: "RUNNING".into(), gate: None, blockers: Vec::new() };
+        assert!(!is_reclaimable(&machine, &observed, 99));
+        assert!(is_reclaimable(&machine, &observed, 100));
+        for blocker in ["lease:live", "platform:task", "guest:exec", "unknown:guest"] {
+            observed.blockers.push(blocker.into());
+            assert!(!is_reclaimable(&machine, &observed, 100));
+            observed.blockers.clear();
+        }
+        machine.active = Some("migration".into());
+        assert!(!is_reclaimable(&machine, &observed, 100));
+        machine.active = None;
+        machine.policy.keep_running = true;
+        assert!(!is_reclaimable(&machine, &observed, 100));
     }
 }

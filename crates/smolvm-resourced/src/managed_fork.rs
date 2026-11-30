@@ -431,9 +431,9 @@ pub(crate) fn submit(
             let instance=machine_id(&namespace,name);
             let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM instance_bindings WHERE route_id=? AND instance_id=?)",params![route,instance],|r|r.get(0))?;
             if present || instance==expected.instance_id{return Err(conflict("fork child name is already allocated"))}
-            let refusal = match admission::reserve(tx,id,&instance,capacity) {
+            let refusal = match admission::reserve_fork(tx,id,&instance,capacity) {
                 Ok(()) => { admitted += 1; None }
-                Err(fault) if admission == "best_effort" && fault.code == "E_RESOURCE_LIMIT" => {
+                Err(fault) if admission == "best_effort" && matches!(fault.code, "E_RESOURCE_LIMIT" | "E_RESOURCE_PRESSURE") => {
                     let code = fault.code;
                     last_refusal = Some(fault);
                     Some(code)
@@ -513,7 +513,7 @@ pub(crate) fn retry(c: &mut Catalog, r: &Request, control: Control) -> Result<Op
     }
     let tx = c.db.transaction()?;
     for (ordinal, prior_attempt, instance, epoch, capacity) in failed {
-        admission::reserve(&tx,id,&instance,capacity)?;
+        admission::reserve_fork(&tx,id,&instance,capacity)?;
         let attempt=prior_attempt+1;
         let child=key(&format!("{id}/{ordinal}"),"attempt",attempt as usize);
         tx.execute("UPDATE managed_fork_children SET operation_id=?,prior_epoch=?,attempt=?,frame_hex=NULL

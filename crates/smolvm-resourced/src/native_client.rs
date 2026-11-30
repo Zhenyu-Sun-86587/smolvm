@@ -1,5 +1,6 @@
 //! Typed Worker operations used by the local Serve and registered VMM processes.
 use crate::client::{OperationReceipt, QueryError};
+pub use crate::admission::StorageFloor;
 pub use crate::ipc::Expected as ExecutionRef;
 use crate::ipc::{self, valid_digest, valid_id, PROTOCOL};
 use crate::network_client::{TapLease, WorkerNetworkScope};
@@ -65,6 +66,7 @@ pub struct ManagedLaunchDisks {
     pub sets: Vec<crate::managed::DiskSet>,
     pub files: BTreeMap<String, OwnedFd>,
     pub ranges: BTreeMap<String, (u64, OwnedFd)>,
+    pub storage_floor: Option<StorageFloor>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -699,6 +701,7 @@ impl Client<'_> {
     pub fn managed_disks(
         &self,
         plan: &crate::managed::Plan,
+        storage_floor_v1: bool,
     ) -> Result<ManagedLaunchDisks, QueryError> {
         #[derive(Deserialize)]
         struct Disks {
@@ -708,13 +711,15 @@ impl Client<'_> {
             grant: Option<Value>,
             #[serde(default)]
             bucket_ranges: BTreeMap<String, u64>,
+            #[serde(default)]
+            storage_floor: Option<StorageFloor>,
         }
         let launch = &plan.launch;
         let (packet, table, fds): (Disks, _, _) = self.exchange(
             "AcquireManagedLaunchDisks",
             Some(&launch.execution),
             Some((&launch.operation_id, &launch.request_digest)),
-            empty(),
+            json!({"storage_floor_v1":storage_floor_v1}),
         )?;
         let protocol = || {
             fault(
@@ -781,7 +786,15 @@ impl Client<'_> {
         if files.len() != required.len() || ranges.len() != packet.bucket_ranges.len() {
             return Err(protocol());
         }
-        Ok(ManagedLaunchDisks { sets: packet.devices, files, ranges })
+        if packet.storage_floor.is_some_and(|floor| !storage_floor_v1 || writes.is_empty() || floor.percent > 100) {
+            return Err(protocol());
+        }
+        Ok(ManagedLaunchDisks {
+            sets: packet.devices,
+            files,
+            ranges,
+            storage_floor: packet.storage_floor,
+        })
     }
     pub fn ack_managed_disks(&self, launch: &Launch) -> Result<(), QueryError> {
         let result: Value = self.call(

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Socket, Type};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -161,6 +161,7 @@ pub(super) fn receive_with_precopy(
             "migration stream member scope differs from the request",
         ));
     }
+    crate::admission::require_storage_write(&File::open(root).map_err(invalid)?, 16 * 1024)?;
     let stage = tempfile::Builder::new()
         .prefix(PREFIX)
         .tempdir_in(root)
@@ -217,6 +218,7 @@ pub(super) fn receive_with_precopy(
                 out.seek(SeekFrom::Current(length as i64))
                     .map_err(invalid)?;
             } else {
+                crate::admission::require_storage_write(&out, length as u64)?;
                 out.write_all(chunk).map_err(invalid)?;
                 written = written
                     .checked_add(length as u64)

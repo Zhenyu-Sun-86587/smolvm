@@ -471,6 +471,9 @@ pub fn boot() -> Result<()> {
         return Err(failed("per-VM identity required"));
     }
     systemd_scope::verify_boot_scope(&boot.scope)?;
+    if let Err(error) = process::set_own_oom_score_adj(500) {
+        tracing::warn!(%error, "could not set the managed VMM OOM score");
+    }
     process::close_inherited_fds_from(3);
     // Guest RAM overlays need this VMM's own page map to capture private pages
     // on a recursive fork. Open it before dropping the execution identity.
@@ -542,7 +545,9 @@ pub fn boot() -> Result<()> {
         if kernel && boot.plan.restore.is_none() {
             k.enable_managed_kernel_cow(ctx).map_err(failed)?;
         }
-        let disks = client.managed_disks(&boot.plan).map_err(failed)?;
+        let disks = client
+            .managed_disks(&boot.plan, k.supports_managed_storage_floor())
+            .map_err(failed)?;
         let network = boot
             .network
             .as_ref()

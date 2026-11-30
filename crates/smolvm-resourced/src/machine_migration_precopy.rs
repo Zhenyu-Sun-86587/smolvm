@@ -272,6 +272,7 @@ impl TargetPrecopyStore {
                 .prefix(".chunk-")
                 .tempfile_in(&dir)
                 .map_err(precopy_invalid)?;
+            crate::admission::require_storage_write(tmp.as_file(), compressed.len() as u64)?;
             tmp.write_all(compressed).map_err(precopy_invalid)?;
             tmp.as_file().sync_all().map_err(precopy_invalid)?;
             let perms = std::os::unix::fs::PermissionsExt::from_mode(0o400);
@@ -576,7 +577,12 @@ fn compress_round_chunks(
     if threads <= 1 || slices.len() <= 2 {
         return slices
             .into_iter()
-            .map(|(idx, data, len)| Ok((idx, checkpoint_store::cache_chunk(cache_root, data)?, len)))
+            .map(|(idx, data, len)| {
+                let cached = checkpoint_store::cache_chunk_with_write_check(
+                    cache_root, data, Some(statepoint_store::check_export_write),
+                )?;
+                Ok((idx, cached, len))
+            })
             .collect();
     }
 
@@ -592,7 +598,9 @@ fn compress_round_chunks(
                     break;
                 }
                 let (idx, data, len) = slices[pos];
-                let res = checkpoint_store::cache_chunk(cache_root, data)
+                let res = checkpoint_store::cache_chunk_with_write_check(
+                    cache_root, data, Some(statepoint_store::check_export_write),
+                )
                     .map(|cached| (idx, cached, len));
                 results_ref.lock().unwrap()[pos] = Some(res);
             });
