@@ -58,12 +58,14 @@ struct Job {
 }
 
 impl Job {
-    fn next(&self,c: &Catalog,stage:&str) -> Result<()> {
-        c.db.execute("UPDATE managed_fork_batches SET stage=?,error=NULL WHERE operation_id=? AND stage=?",
+    fn next(&self,c: &mut Catalog,stage:&str) -> Result<()> {
+        let changed = c.db.execute("UPDATE managed_fork_batches SET stage=?,error=NULL WHERE operation_id=? AND stage=?",
                      params![stage,self.id,self.stage])?;
+        c.capture_wakeup |= changed != 0;
         Ok(())
     }
-    fn step(&self, c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str) -> Result<Option<Request>> {
+    fn step(&self, c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str,
+            anchor: Option<&mut crate::kernel_mm_anchor::Prepared>) -> Result<Option<Request>> {
         let op=c.operation(&self.id)?;
         let capture=&self.capture;
         let purpose=match op.kind.as_str(){
@@ -129,7 +131,7 @@ impl Job {
                 record=Some(points.query(c,objects,&req,capture)?);
             }
             if record.as_ref().is_none_or(|p|p.phase=="exporting") && !points.export_in_progress(capture) {
-                record=Some(points.begin(c,objects,boot,&req,&source)?);
+                record=Some(points.begin(c,objects,boot,&req,&source,anchor)?);
             }
         }
         let record=record.ok_or_else(||Fault::invalid("missing admitted export"))?;
@@ -161,7 +163,8 @@ impl Job {
     }
 }
 
-pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str)->Result<(Vec<Request>, bool)> {
+pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str,
+                   forks: &mut crate::managed_fork::Actor)->Result<(Vec<Request>, bool)> {
     let jobs={
         let mut stmt=c.db.prepare("SELECT b.operation_id,b.stage,b.capture_id,b.session,b.token,b.original,b.restore_capture_id,b.volume_restore_policy,
           b.selected_memory_fork_backend='kernel_cow'
@@ -174,7 +177,7 @@ pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:
     let mut stops=Vec::new();
     let mut active = false;
     for job in jobs {
-        match job.step(c,points,objects,boot) {
+        match job.step(c,points,objects,boot,forks.prepared(&job.id)) {
             Ok(Some(stop))=>stops.push(stop),
             // A durable hold can intentionally last through a migration transfer
             // or a Bucket commit. The fast lane still reaps in-flight exports.

@@ -2,6 +2,7 @@
 
 use crate::blocks::{self, VerifiedBacking};
 use crate::bulk_work::Cancel;
+use crate::capture_wake::{Job, Wake};
 use crate::catalog::{Catalog, Execution, Operation};
 use crate::disk_closure_import::{self, ImportedStatePoint};
 use crate::escrow_catalog::LeaseRecord;
@@ -20,7 +21,6 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -77,7 +77,7 @@ type VerifiedRestore = (
 );
 
 struct RestoreJob {
-    thread: JoinHandle<io::Result<VerifiedRestore>>,
+    thread: Job<io::Result<VerifiedRestore>>,
     cancel: Cancel,
 }
 
@@ -89,7 +89,8 @@ struct ImportedRestore {
 
 pub(crate) struct StatePoints {
     directory: PathBuf,
-    exports: HashMap<String, JoinHandle<io::Result<ExportOutcome>>>,
+    exports: HashMap<String, Job<io::Result<ExportOutcome>>>,
+    wake: Option<Wake>,
     restores: HashMap<String, RestoreJob>,
     prepared: Option<(String, Materialized)>,
     imported: Option<ImportedRestore>,
@@ -134,11 +135,17 @@ impl StatePoints {
         Self {
             directory,
             exports: HashMap::new(),
+            wake: None,
             restores: HashMap::new(),
             prepared: None,
             imported: None,
             precopy: Default::default(),
         }
+    }
+
+    pub(crate) fn with_wake(mut self, wake: Wake) -> Self {
+        self.wake = Some(wake);
+        self
     }
 
     pub(crate) fn remember_imported_restore(&mut self, point: ImportedStatePoint) {
@@ -215,6 +222,7 @@ impl StatePoints {
         boot: &str,
         request: &Request,
         source: &Execution,
+        prepared_anchor: Option<&mut kernel_mm_anchor::Prepared>,
     ) -> Result<Record> {
         let export: Export = request.payload()?;
         export.validate()?;
@@ -249,7 +257,7 @@ impl StatePoints {
             [&operation.operation_id], |row| row.get(0),
         ).optional()?.unwrap_or(false);
         if kernel {
-            return self.begin_kernel(catalog, objects, boot, source, operation, export, prior);
+            return self.begin_kernel(catalog, objects, boot, source, operation, export, prior, prepared_anchor);
         }
 
         crate::product_volumes::require_capture_policy(catalog, source, false)?;
@@ -298,9 +306,7 @@ impl StatePoints {
             capture.precopy_final.as_ref(),
             &point.regions,
         );
-        let job = thread::Builder::new()
-            .name("statepoint-export".into())
-            .spawn(move || {
+        let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
                 statepoint_store::write_native_with_precopy(
                     &directory,
                     point,
@@ -327,6 +333,7 @@ impl StatePoints {
         operation: Operation,
         export: Export,
         prior: Option<Record>,
+        prepared_anchor: Option<&mut kernel_mm_anchor::Prepared>,
     ) -> Result<Record> {
         let (released, gate): (bool, String) = catalog.db.query_row(
             "SELECT source_released,anchor FROM managed_fork_batches WHERE operation_id=?",
@@ -361,6 +368,7 @@ impl StatePoints {
                 source,
                 capture.source_pidfd.try_clone().map_err(host_io)?,
                 &capture.regions,
+                prepared_anchor,
             )?;
             let point = Point::new_kernel(source, &export, &capture, receipt.layout_digest, disks);
             let record = catalog.start_statepoint(&operation, &export, &point, Some(&capture.checkpoint))?;
@@ -386,7 +394,7 @@ impl StatePoints {
         let directory = self.directory.clone();
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
-        let job = thread::Builder::new().name("statepoint-export".into()).spawn(move || {
+        let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
             statepoint_store::write_verified(
                 &directory,
                 point,
@@ -672,9 +680,7 @@ impl StatePoints {
         ).map_err(statepoint_backing_fault)?;
         let cancel = Cancel::without_deadline();
         let task_cancel = cancel.clone();
-        let thread = thread::Builder::new()
-            .name("statepoint-restore".into())
-            .spawn(move || {
+        let thread = Job::spawn("statepoint-restore", self.wake.clone(), move || {
                 let manifest = statepoint_store::read(
                     &directory,
                     &record.point,
@@ -914,7 +920,7 @@ impl StatePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::{sync::mpsc, thread};
 
     #[test]
     fn cancelled_restore_releases_only_its_finished_preparation() {
@@ -922,11 +928,11 @@ mod tests {
         let (allow_finish, running) = mpsc::channel();
         let cancel = Cancel::default();
         let task_cancel = cancel.clone();
-        points.restores.insert("cancelled".into(), RestoreJob { cancel, thread: thread::spawn(move || {
+        points.restores.insert("cancelled".into(), RestoreJob { cancel, thread: Job::spawn("test-restore", None, move || {
             running.recv().unwrap();
             task_cancel.check()?;
             panic!("discard did not cancel the materializer");
-        })});
+        }).unwrap() });
         points.prepared = Some((
             "unrelated".into(),
             ("digest".into(), tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap()),

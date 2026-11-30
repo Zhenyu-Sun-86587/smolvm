@@ -11,11 +11,11 @@ use smolvm_runtime_protocol::kernel_cow::{packed_size, Region, PROFILE};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -33,7 +33,8 @@ pub(super) struct Init {
     pub helper_id: String,
     pub bundle_digest: String,
     pub executable_digest: String,
-    pub regions: Vec<Region>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Vec<Region>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -228,42 +229,38 @@ fn enter_scope(pid: i32, id: &str, slice: &str) -> Result<()> {
     Ok(())
 }
 
-fn launch(
-    c: &Catalog,
-    capture: &str,
-    op: &str,
-    source: &Execution,
-    session: u32,
-    donor: OwnedFd,
-    receipt: &Receipt,
-) -> Result<()> {
+pub(crate) struct Preparation {
+    init: Init,
+    source: Execution,
+    file: File,
+    exe: (u64, u64),
+}
+
+/// An empty, exact-capture helper. Only a durably recorded helper may
+/// outlive this handle. Its bootstrap socket is never reused for another cut.
+pub(crate) struct Prepared {
+    init: Init,
+    source: Execution,
+    socket: Socket,
+    child: Child,
+    start: i64,
+    exe: (u64, u64),
+    journaled: bool,
+    acknowledged: bool,
+}
+
+pub(crate) fn prepare(c: &Catalog, capture: &str, source: Execution) -> Result<Preparation> {
     if !cfg!(target_arch = "x86_64") || unsafe { libc::geteuid() } != 0 {
         return Err(unavailable(
             "kernel CoW anchor requires a privileged Linux/x86-64 Worker",
         ));
     }
-    let source_fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", donor.as_raw_fd()))
-        .map_err(unavailable)?;
-    let fd_pid = source_fdinfo.lines().find_map(|line| {
-        line.strip_prefix("Pid:")
-            .and_then(|number| number.trim().parse::<i32>().ok())
-    });
-    if fd_pid != Some(source.pid)
-        || pid_exited(&donor).map_err(unavailable)?
-        || pid_start(source.pid).ok() != Some(source.pid_start_time)
-    {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "source pidfd no longer identifies the held execution",
-        ));
+    let (start, source_pidfd) = observe_pid(source.pid)?;
+    if start != source.pid_start_time || source.host_boot_id != boot_id(c)? {
+        return Err(Fault::new("E_STALE_EXECUTION", "kernel CoW preparation source changed"));
     }
     let executable_digest = c.bundle(&source.bundle_digest)?;
-    let exe = verify_executable(
-        source.pid,
-        source.pid_start_time,
-        &donor,
-        &executable_digest,
-    )?;
+    let exe = verify_executable(source.pid, start, &source_pidfd, &executable_digest)?;
     let file = File::open(format!("/proc/{}/exe", source.pid)).map_err(unavailable)?;
     let meta = file.metadata().map_err(unavailable)?;
     if (meta.dev(), meta.ino()) != exe
@@ -271,9 +268,7 @@ fn launch(
         || meta.uid() != 0
         || meta.mode() & 0o022 != 0
     {
-        return Err(unavailable(
-            "registered source does not use a trusted executable",
-        ));
+        return Err(unavailable("registered source does not use a trusted executable"));
     }
     let path = directory(c)?;
     match fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -284,47 +279,163 @@ fn launch(
     getrandom::fill(&mut nonce).map_err(unavailable)?;
     let helper_id = hex::encode(nonce);
     let _ = command_address(&path, &helper_id).map_err(unavailable)?;
-    let slice = crate::worker_scope::configured_slice().map_err(unavailable)?;
-    let (parent, child_socket) =
-        Socket::pair(Domain::UNIX, Type::SEQPACKET, None).map_err(unavailable)?;
-    ipc::set_timeout(&parent).map_err(unavailable)?;
-    let mut child = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        .arg("_worker-kernel-mm-anchor")
-        .env_clear()
-        .env("SMOLVM_WORKER_SLICE_NAME", slice)
-        .stdin(Stdio::from(OwnedFd::from(child_socket)))
-        .stdout(Stdio::null())
-        .spawn()
-        .map_err(unavailable)?;
-    let pid = child.id() as i32;
-    let start = (|| {
+    let init = Init {
+        directory: path,
+        capture_id: capture.to_owned(),
+        helper_id,
+        bundle_digest: source.bundle_digest.clone(),
+        executable_digest,
+        regions: None,
+    };
+    Ok(Preparation { init, source, file, exe })
+}
+
+impl Preparation {
+    pub(crate) fn start(self) -> Result<Prepared> {
+        let slice = crate::worker_scope::configured_slice().map_err(unavailable)?;
+        let (socket, child_socket) =
+            Socket::pair(Domain::UNIX, Type::SEQPACKET, None).map_err(unavailable)?;
+        ipc::set_timeout(&socket).map_err(unavailable)?;
+        let child = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+            .arg("_worker-kernel-mm-anchor")
+            .env_clear()
+            .env("SMOLVM_WORKER_SLICE_NAME", slice)
+            .stdin(Stdio::from(OwnedFd::from(child_socket)))
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(unavailable)?;
+        let mut prepared = Prepared {
+            init: self.init, source: self.source, socket, child, start: 0, exe: self.exe,
+            journaled: false, acknowledged: false,
+        };
+        let pid = prepared.child.id() as i32;
         let (start, _pidfd) = observe_pid(pid)?;
-        enter_scope(pid, &helper_id, slice)?;
+        prepared.start = start;
+        enter_scope(pid, &prepared.init.helper_id, slice)?;
+        let body = serde_json::to_vec(&prepared.init).map_err(unavailable)?;
+        ipc::send(&prepared.socket, &body).map_err(unavailable)?;
+        prepared.socket.set_read_timeout(Some(Duration::from_secs(10))).map_err(unavailable)?;
+        if !read_notice(&prepared.socket, b'P', 0)? {
+            return Err(unavailable("kernel CoW helper did not prepare"));
+        }
+        Ok(prepared)
+    }
+}
+
+fn read_notice(socket: &Socket, expected: u8, flags: i32) -> Result<bool> {
+    let mut byte = 0_u8;
+    loop {
+        // SAFETY: the single-byte buffer is valid. MSG_TRUNC detects oversized packets.
+        match unsafe { libc::recv(socket.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, flags | libc::MSG_TRUNC) } {
+            1 if byte == expected => return Ok(true),
+            n if n >= 0 => return Err(unavailable("kernel CoW helper exited or sent an invalid bootstrap notice")),
+            _ => match io::Error::last_os_error() {
+                error if error.kind() == io::ErrorKind::Interrupted => continue,
+                error if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                error => return Err(unavailable(error)),
+            }
+        }
+    }
+}
+
+impl Prepared {
+    pub(crate) fn import_fd(&self) -> Option<RawFd> {
+        (self.journaled && !self.acknowledged).then(|| self.socket.as_raw_fd())
+    }
+
+    pub(crate) fn consume_import_notice(&mut self) {
+        if self.import_fd().is_some() {
+            // This changes only the poll interest. Register still requires an
+            // authenticated command receipt or records the exact helper loss.
+            self.acknowledged = !matches!(read_notice(&self.socket, b'I', libc::MSG_DONTWAIT), Ok(false));
+        }
+    }
+
+    pub(crate) fn alive(&mut self) -> Result<bool> {
+        if self.child.try_wait().map_err(unavailable)?.is_some() {
+            return Err(unavailable("prepared Kernel CoW helper exited before binding"));
+        }
+        Ok(true)
+    }
+
+    fn bind(
+        &mut self,
+        c: &Catalog,
+        operation: &str,
+        capture: &str,
+        source: &Execution,
+        session: u32,
+        donor: OwnedFd,
+        receipt: &Receipt,
+    ) -> Result<()> {
+        if self.journaled || capture != self.init.capture_id
+            || source.incarnation_id != self.source.incarnation_id
+            || source.execution_epoch != self.source.execution_epoch
+            || source.host_boot_id != self.source.host_boot_id
+            || source.bundle_digest != self.init.bundle_digest
+            || source.pid != self.source.pid
+            || source.pid_start_time != self.source.pid_start_time
+        {
+            return Err(Fault::new("E_STALE_EXECUTION", "prepared Kernel CoW helper binding changed"));
+        }
+        let source_fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", donor.as_raw_fd()))
+            .map_err(unavailable)?;
+        let fd_pid = source_fdinfo.lines().find_map(|line| {
+            line.strip_prefix("Pid:")
+                .and_then(|number| number.trim().parse::<i32>().ok())
+        });
+        if fd_pid != Some(source.pid)
+            || pid_exited(&donor).map_err(unavailable)?
+            || pid_start(source.pid).ok() != Some(source.pid_start_time)
+            || verify_executable(source.pid, source.pid_start_time, &donor, &self.init.executable_digest)? != self.exe
+        {
+            return Err(Fault::new("E_STALE_EXECUTION", "source pidfd no longer identifies the held execution"));
+        }
+        let pid = self.child.id() as i32;
+        let (start, helper_fd) = observe_pid(pid)?;
+        let helper_exe = fs::metadata(format!("/proc/{pid}/exe")).map_err(unavailable)?;
+        if start != self.start || pid_exited(&helper_fd).map_err(unavailable)?
+            || (helper_exe.dev(), helper_exe.ino()) != self.exe
+            || !in_scope(pid, &self.init.helper_id).map_err(unavailable)?
+        {
+            return Err(unavailable("prepared Kernel CoW helper identity changed"));
+        }
+        self.journal_and_transfer(c, operation, session, donor, receipt)
+    }
+
+    fn journal_and_transfer(
+        &mut self,
+        c: &Catalog,
+        operation: &str,
+        session: u32,
+        donor: OwnedFd,
+        receipt: &Receipt,
+    ) -> Result<()> {
+        let capture = &self.init.capture_id;
+        let source = &self.source;
+        let pid = self.child.id() as i32;
+        let start = self.start;
         let regions = serde_json::to_string(&receipt.regions).map_err(unavailable)?;
         c.db.execute("INSERT INTO kernel_mm_anchors(
             capture_id,operation_id,source_incarnation,source_epoch,source_session,host_boot_id,
             regions_json,layout_digest,helper_id,helper_pid,helper_start,executable_dev,executable_ino)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![capture,op,source.incarnation_id,source.execution_epoch,session,source.host_boot_id,
-                regions,receipt.layout_digest,helper_id,pid,start,exe.0 as i64,exe.1 as i64])?;
-        // The journal precedes the only transfer of the live source pidfd.
-        let init = Init {
-            directory: path,
-            capture_id: capture.to_owned(),
-            helper_id,
-            bundle_digest: source.bundle_digest.clone(),
-            executable_digest,
-            regions: receipt.regions.clone(),
-        };
-        let body = serde_json::to_vec(&init).map_err(unavailable)?;
-        ipc::send_packet(&parent, &body, &[donor]).map_err(unavailable)
-    })();
-    if start.is_err() {
-        drop(parent);
-        let _ = child.kill();
-        let _ = child.wait();
+            params![capture,operation,source.incarnation_id,source.execution_epoch,session,source.host_boot_id,
+                regions,receipt.layout_digest,self.init.helper_id,pid,start,self.exe.0 as i64,self.exe.1 as i64])?;
+        // No retry can transfer the donor after this WAL+FULL journal write.
+        // On send failure the same journal remains and recovery fences the helper.
+        self.journaled = true;
+        ipc::send_packet(&self.socket, regions.as_bytes(), &[donor]).map_err(unavailable)
     }
-    start
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.journaled {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 fn reap(pidfd: &OwnedFd) {
@@ -472,6 +583,7 @@ pub(crate) fn register(
     source: &Execution,
     source_pidfd: OwnedFd,
     layout: &[Region],
+    prepared: Option<&mut Prepared>,
 ) -> Result<Receipt> {
     let packed = packed_size(layout).map_err(Fault::invalid)?;
     let (session, kind, memory_mib): (u32, String, u32) =
@@ -523,18 +635,18 @@ pub(crate) fn register(
                     "anchor ID or current execution is unavailable",
                 ));
             }
-            launch(
-                c,
-                capture_id,
-                operation_id,
-                source,
-                session,
-                source_pidfd,
-                &Receipt {
-                    regions: layout.to_vec(),
-                    layout_digest: layout_digest.clone(),
-                },
-            )?;
+            let mut recovery;
+            let helper = match prepared {
+                Some(helper) => helper,
+                None => {
+                    // The Worker may have restarted after a held command but
+                    // before the transfer journal. No donor has been sent.
+                    recovery = prepare(c, capture_id, c.execution(&source.incarnation_id)?)?.start()?;
+                    &mut recovery
+                }
+            };
+            helper.bind(c, operation_id, capture_id, source, session, source_pidfd,
+                &Receipt { regions: layout.to_vec(), layout_digest: layout_digest.clone() })?;
             lookup(c, capture_id)?.ok_or_else(pending)?
         }
     };

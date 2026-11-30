@@ -1,8 +1,10 @@
 //! One held source cut per admitted batch, independent of the HTTP connection.
 use crate::admission::{self, Capacity};
+use crate::capture_wake::Wake;
 use crate::catalog::{Catalog, Execution, Operation, VolumeHead};
 use crate::escrow::Escrow;
 use crate::ipc::{valid_id, Fault, Request, Result};
+use crate::kernel_mm_anchor::{self, Prepared};
 use crate::managed::{key, machine_id, Machine, Restore};
 use crate::native_control::{Endpoint, Inventory};
 use crate::pivots::{self, CapturePivotDecision};
@@ -12,11 +14,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use smolvm_runtime_protocol::kernel_cow::PROFILE;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     sync::mpsc,
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
@@ -614,7 +616,8 @@ impl Job {
         }
         Ok(fields[2].to_owned())
     }
-    fn capture(&self, c: &Catalog, objects: &File, escrow: &mut Escrow, ep: &Endpoint) -> Result<()> {
+    fn capture(&self, c: &Catalog, objects: &File, escrow: &mut Escrow, ep: &Endpoint,
+               prepared: Option<&mut Prepared>) -> Result<()> {
         let started = Instant::now();
         let op = c.operation(&self.id)?;
         let source = c.execution(&self.inc)?;
@@ -632,7 +635,7 @@ impl Job {
             let disks = Self::capture_disks(&capture.devices);
             let import_started = Instant::now();
             crate::kernel_mm_anchor::register(
-                c, &self.id, &self.resource, &source, capture.source_pidfd, &capture.regions,
+                c, &self.id, &self.resource, &source, capture.source_pidfd, &capture.regions, prepared,
             )?;
             self.capture_timing("anchor_ready", import_started);
             (capture.checkpoint, capture.helper_digest, roots, disks)
@@ -672,7 +675,8 @@ impl Job {
             .map(|(d, (g,v))| (d.to_string(), (g.to_string(),v.to_string())))
             .collect()
     }
-    fn kernel_export(&self, c: &Catalog, objects: &File, escrow: &mut Escrow, ep: &Endpoint) -> Result<()> {
+    fn kernel_export(&self, c: &Catalog, objects: &File, escrow: &mut Escrow, ep: &Endpoint,
+                     prepared: Option<&mut Prepared>) -> Result<()> {
         // Allow rediscovery of the same paused point after a broker restart.
         // The deadline starts after the writer transition is reconciled.
         let expired: bool = c.db.query_row(
@@ -685,7 +689,7 @@ impl Job {
         let result = if expired {
             Err(Fault::new("E_CAPTURE_TIMEOUT", "Kernel CoW anchor import did not settle while the source was held"))
         } else if self.stage == "exporting" {
-            self.capture(c, objects, escrow, ep)
+            self.capture(c, objects, escrow, ep, prepared)
         } else {
             let started = Instant::now();
             crate::kernel_mm_anchor::acquire(c, &self.id, &self.resource)
@@ -697,7 +701,7 @@ impl Job {
         };
         match result {
             Err(error) if expired || matches!(error.code,
-                "E_CAPTURE_LOST" | "E_KERNEL_ANCHOR_UNAVAILABLE" | "E_FENCE_UNPROVEN" | "E_INVALID_REQUEST" | "E_STATE_CONFLICT") =>
+                "E_CAPTURE_LOST" | "E_KERNEL_ANCHOR_UNAVAILABLE" | "E_FENCE_UNPROVEN" | "E_INVALID_REQUEST" | "E_STATE_CONFLICT" | "E_STALE_EXECUTION") =>
             {
                 c.db.execute(
                     "UPDATE managed_fork_batches SET stage='kernel_abandon',error=? WHERE operation_id=? AND stage=?",
@@ -947,22 +951,103 @@ enum PivotCommand {
     Abort,
 }
 
-type PivotReply = (String, PivotCommand, Result<String>);
+enum Completion {
+    Pivot(String, PivotCommand, Result<String>),
+    Anchor(String, Result<Prepared>),
+}
+
+enum Anchor {
+    Preparing,
+    Prepared(Prepared),
+    Failed(Fault),
+}
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    pub active: bool,
+    pub advanced: bool,
+}
 
 pub(crate) struct Actor {
     active: HashSet<String>,
-    tx: mpsc::Sender<PivotReply>,
-    rx: mpsc::Receiver<PivotReply>,
+    pivot_backoff: HashMap<String, (Instant, Duration)>,
+    anchors: HashMap<String, Anchor>,
+    wake: Wake,
+    tx: mpsc::Sender<Completion>,
+    rx: mpsc::Receiver<Completion>,
 }
-impl Default for Actor {
-    fn default() -> Self {
+
+impl Actor {
+    pub(crate) fn new(wake: Wake) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             active: HashSet::new(),
+            pivot_backoff: HashMap::new(),
+            anchors: HashMap::new(),
+            wake,
             tx,
             rx,
         }
     }
+
+    pub(crate) fn import_fds(&self) -> impl Iterator<Item = libc::pollfd> + '_ {
+        self.anchors.values().filter_map(|entry| match entry {
+            Anchor::Prepared(helper) => helper.import_fd().map(|fd| libc::pollfd {
+                fd, events: libc::POLLIN, revents: 0,
+            }),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn prepared(&mut self, id: &str) -> Option<&mut Prepared> {
+        match self.anchors.get_mut(id) {
+            Some(Anchor::Prepared(helper)) => Some(helper),
+            _ => None,
+        }
+    }
+
+    fn prepare_anchor(&mut self, c: &Catalog, j: &Job, ep: &Endpoint) -> Result<bool> {
+        if let Some(entry) = self.anchors.get_mut(&j.id) {
+            return match entry {
+                Anchor::Preparing => Ok(false),
+                Anchor::Prepared(helper) => helper.alive(),
+                Anchor::Failed(error) => Err(Fault::new(error.code, error.message.clone())),
+            };
+        }
+        // After a broker restart the previously issued hold could already be
+        // effective. The new broker resumes the exact held capture and never
+        // prewarms or transfers a replacement for a journaled donor.
+        if j.stage == "holding" && ep.inventory()?.source_disposition == "HELD" {
+            return Ok(true);
+        }
+        if self.anchors.values().filter(|a| matches!(a, Anchor::Preparing)).count() >= 4 {
+            return Ok(false);
+        }
+        let preparation = kernel_mm_anchor::prepare(c, &j.resource, c.execution(&j.inc)?)?;
+        let id = j.id.clone();
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        thread::Builder::new().name("capture-anchor".into()).spawn(move || {
+            let reply = preparation.start();
+            if tx.send(Completion::Anchor(id, reply)).is_ok() {
+                wake.notify();
+            }
+        }).map_err(|error| Fault::new("E_KERNEL_ANCHOR_UNAVAILABLE", error.to_string()))?;
+        self.anchors.insert(j.id.clone(), Anchor::Preparing);
+        Ok(false)
+    }
+}
+
+fn uses_prepared_anchor(stage: &str) -> bool {
+    matches!(stage, "arming" | "parking" | "standby" | "holding" |
+        "pivoting" | "pivot_aborting" | "exporting")
+}
+
+fn current_stage(c: &Catalog, id: &str) -> Result<String> {
+    Ok(c.db.query_row(
+        "SELECT coalesce((SELECT stage FROM managed_fork_batches WHERE operation_id=?),'')",
+        [id], |row| row.get(0),
+    )?)
 }
 
 fn record_pivot_reply(
@@ -1028,10 +1113,45 @@ fn record_pivot_reply(
 }
 
 impl Actor {
-    pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str) -> Result<bool> {
-        while let Ok((id, action, result)) = self.rx.try_recv() {
-            self.active.remove(&id);
-            record_pivot_reply(c, &id, action, result)?;
+    pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str) -> Result<Progress> {
+        let mut progress = Progress::default();
+        while let Ok(completion) = self.rx.try_recv() {
+            match completion {
+                Completion::Pivot(id, action, result) => {
+                    self.active.remove(&id);
+                    let stage = current_stage(c, &id)?;
+                    record_pivot_reply(c, &id, action, result)?;
+                    let next = current_stage(c, &id)?;
+                    if next != stage || !matches!(next.as_str(), "pivoting" | "pivot_aborting") {
+                        self.pivot_backoff.remove(&id);
+                        progress.advanced |= next != stage;
+                    } else {
+                        let delay = self.pivot_backoff.get(&id).map_or(Duration::from_millis(40), |(_, delay)| {
+                            (*delay * 2).min(Duration::from_millis(240))
+                        });
+                        self.pivot_backoff.insert(id, (Instant::now() + delay, delay));
+                    }
+                }
+                Completion::Anchor(id, result) => {
+                    if let Some(entry @ Anchor::Preparing) = self.anchors.get_mut(&id) {
+                        *entry = match result {
+                            Ok(helper) => Anchor::Prepared(helper),
+                            Err(error) => Anchor::Failed(error),
+                        };
+                    }
+                }
+            }
+        }
+        let mut discard = Vec::new();
+        for (id, entry) in &mut self.anchors {
+            if !uses_prepared_anchor(&current_stage(c, id)?) {
+                discard.push(id.clone());
+            } else if let Anchor::Prepared(helper) = entry {
+                helper.consume_import_notice();
+            }
+        }
+        for id in discard {
+            self.anchors.remove(&id);
         }
         let jobs = {
             // Keep the original command stable across reconnects. The running
@@ -1040,7 +1160,11 @@ impl Actor {
                 json_remove(pivot_json,'$.admitted_grant_id','$.reconciled_writer'),(SELECT kind FROM operations o WHERE o.operation_id=b.operation_id),
                 selected_memory_fork_backend='kernel_cow',credential_relay_hold,cancel_requested
                 FROM managed_fork_batches b WHERE stage IN ('failure_return','cancel_preflight','children','cancel_gate','arming','parking','standby','holding','pivoting','pivot_aborting','source_return','waking','kernel_confirming','kernel_abandon')
-                OR (stage='exporting' AND EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=b.operation_id AND o.kind IN ('independent_fork','fork_batch'))) ORDER BY rowid")?;
+                OR (stage='exporting' AND EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=b.operation_id AND o.kind IN ('independent_fork','fork_batch')))
+                ORDER BY CASE
+                    WHEN stage IN ('kernel_abandon','failure_return','source_return','waking') THEN 0
+                    WHEN stage IN ('standby','holding','pivoting','pivot_aborting','exporting','kernel_confirming') THEN 1
+                    WHEN stage='children' THEN 3 ELSE 2 END, rowid")?;
             let result = q
                 .query_map([], |r| {
                     Ok(Job {
@@ -1063,19 +1187,27 @@ impl Actor {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             result
         };
-        let mut active = false;
         for job in jobs {
-            let Err(e) = self.step(c, objects, escrow, boot, &job) else {
-                active = true;
-                continue;
-            };
-            if job.stage == "kernel_abandon" {
-                eprintln!("resourced Kernel CoW source return {}: {}", job.id, e.message);
-                continue;
+            progress.active = true;
+            let result = self.step(c, objects, escrow, boot, &job);
+            let next = current_stage(c, &job.id)?;
+            progress.advanced |= next != job.stage;
+            if !uses_prepared_anchor(&next) {
+                self.anchors.remove(&job.id);
             }
-            c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",params![e.message,job.id,e.message])?;
+            if !matches!(next.as_str(), "pivoting" | "pivot_aborting") {
+                self.pivot_backoff.remove(&job.id);
+            }
+            if let Err(error) = result {
+                if job.stage == "kernel_abandon" {
+                    eprintln!("resourced Kernel CoW source return {}: {}", job.id, error.message);
+                } else {
+                    c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
+                        params![error.message,job.id,error.message])?;
+                }
+            }
         }
-        Ok(active)
+        Ok(progress)
     }
     fn step(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str, j: &Job) -> Result<()> {
         if j.stage == "children" {
@@ -1084,6 +1216,29 @@ impl Actor {
         if j.stage=="cancel_preflight" {return finish_abort(c,&j.id,None)}
         let ep = Endpoint::load(&c.db, &j.inc, boot)?;
         let scope = j.scope();
+        if j.kernel_cow && matches!(j.stage.as_str(), "arming" | "holding") {
+            // A cancelled standby capture has not issued a hold in this broker
+            // when the only state is an empty helper.
+            if j.original == "STANDBY" && j.cancel_requested
+                && ep.inventory()?.source_disposition == "STANDBY"
+            {
+                return finish_abort(c, &j.id, None);
+            }
+            match self.prepare_anchor(c, j, &ep) {
+                Ok(true) => (),
+                Ok(false) => return Ok(()),
+                Err(error) if j.stage == "arming" => {
+                    c.db.execute("UPDATE managed_fork_batches SET stage='cancel_gate',error=?
+                        WHERE operation_id=? AND stage='arming'", params![error.message,j.id])?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    c.db.execute("UPDATE managed_fork_batches SET stage='kernel_abandon',error=?
+                        WHERE operation_id=? AND stage='holding'", params![error.message,j.id])?;
+                    return Ok(());
+                }
+            }
+        }
         if matches!(j.stage.as_str(), "standby" | "holding") && j.credential_relay_hold.is_some() {
             let source = c.execution(&j.inc)?;
             if active_credential_relay_hold(&c.db, &source)?.is_none() {
@@ -1107,7 +1262,11 @@ impl Actor {
                     }
                 };
                 if done {
-                    finish_abort(c,&j.id,None)?;
+                    let reason: Option<String> = c.db.query_row(
+                        "SELECT error FROM managed_fork_batches WHERE operation_id=?", [&j.id],
+                        |row| row.get(0),
+                    )?;
+                    finish_abort(c, &j.id, reason.as_deref())?;
                 }
             }
             "arming" => {
@@ -1228,7 +1387,11 @@ impl Actor {
                 if j.stage == "pivoting" && j.cancel_requested
                     && pivots::capture_decision(c, &j.id)? != CapturePivotDecision::Committed
                 {
+                    self.pivot_backoff.remove(&j.id);
                     return j.advance(c, "pivot_aborting");
+                }
+                if self.pivot_backoff.get(&j.id).is_some_and(|(deadline, _)| Instant::now() < *deadline) {
+                    return Ok(());
                 }
                 let (action, verb) = if j.stage == "pivot_aborting" {
                     (PivotCommand::Abort, "CAPTURE_BLOCK_PIVOT_ABORT")
@@ -1239,15 +1402,18 @@ impl Actor {
                 let command = format!("{verb} {scope} {plan}");
                 let id = j.id.clone();
                 let tx = self.tx.clone();
-                self.active.insert(id.clone());
-                thread::spawn(move || {
-                    let reply = ep.command_with_timeout(&command, std::time::Duration::from_secs(90));
-                    let _ = tx.send((id, action, reply));
-                });
+                let wake = self.wake.clone();
+                thread::Builder::new().name("capture-pivot".into()).spawn(move || {
+                    let reply = ep.command_with_timeout(&command, Duration::from_secs(90));
+                    if tx.send(Completion::Pivot(id, action, reply)).is_ok() {
+                        wake.notify();
+                    }
+                }).map_err(|error| Fault::new("E_RESOURCED_UNAVAILABLE", error.to_string()))?;
+                self.active.insert(j.id.clone());
             }
-            "exporting" | "kernel_confirming" if j.kernel_cow => j.kernel_export(c, objects, escrow, &ep)?,
+            "exporting" | "kernel_confirming" if j.kernel_cow => j.kernel_export(c, objects, escrow, &ep, self.prepared(&j.id))?,
             "kernel_abandon" => j.kernel_abandon(c, &ep)?,
-            "exporting" => j.capture(c, objects, escrow, &ep)?,
+            "exporting" => j.capture(c, objects, escrow, &ep, None)?,
             "source_return" => {
                 let started = Instant::now();
                 let status = ep.command(&format!("CAPTURE_FINISH {scope} RETURN_STANDBY"))?;

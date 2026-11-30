@@ -216,13 +216,39 @@ fn handle_connection(mut socket: Socket, export: Export) {
     unsafe { libc::close(fd) };
 }
 
-fn receive_init(boot: &Socket) -> io::Result<(Init, OwnedFd)> {
-    let packet = ipc::receive_packet(boot).map_err(|fault| io::Error::other(fault.message))?;
+fn receive_packet(boot: &Socket) -> io::Result<ipc::Packet> {
+    ipc::receive_packet(boot).map_err(|fault| io::Error::other(fault.message))
+}
+
+enum Bootstrap {
+    Empty,
+    Bound(Vec<Region>, OwnedFd),
+}
+
+fn receive_bootstrap(boot: &Socket) -> io::Result<(Init, Bootstrap)> {
+    let packet = receive_packet(boot)?;
+    let mut init: Init = serde_json::from_slice(&packet.body)?;
+    let bootstrap = if let Some(regions) = init.regions.take() {
+        Bootstrap::Bound(regions, donor_fd(packet.descriptors)?)
+    } else {
+        if !packet.descriptors.is_empty() {
+            return Err(invalid("empty kernel CoW helper cannot receive a donor"));
+        }
+        Bootstrap::Empty
+    };
+    Ok((init, bootstrap))
+}
+
+fn receive_binding(boot: &Socket) -> io::Result<(Vec<Region>, OwnedFd)> {
+    let packet = receive_packet(boot)?;
+    Ok((serde_json::from_slice(&packet.body)?, donor_fd(packet.descriptors)?))
+}
+
+fn donor_fd(packet: Vec<OwnedFd>) -> io::Result<OwnedFd> {
     let [donor]: [OwnedFd; 1] = packet
-        .descriptors
         .try_into()
         .map_err(|_| invalid("kernel CoW anchor needs exactly one donor pidfd"))?;
-    Ok((serde_json::from_slice(&packet.body)?, donor))
+    Ok(donor)
 }
 
 pub(super) fn run() -> io::Result<()> {
@@ -239,25 +265,34 @@ pub(super) fn run() -> io::Result<()> {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     boot.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let (init, donor) = receive_init(&boot)?;
+    let (init, bootstrap) = receive_bootstrap(&boot)?;
     if !in_scope(std::process::id() as i32, &init.helper_id)? {
         return Err(invalid("kernel CoW anchor is outside its Worker scope"));
     }
-    let bytes = packed_size(&init.regions).map_err(invalid)?;
     let (dir, address) = command_address(&init.directory, &init.helper_id)?;
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    let (import, export) = libraries(&init)?;
+    let (regions, donor, prepared) = match bootstrap {
+        Bootstrap::Bound(regions, donor) => (regions, donor, false),
+        Bootstrap::Empty => {
+            // The helper has no donor and cannot import any RAM yet.
+            boot.set_read_timeout(Some(Duration::from_secs(120)))?;
+            ipc::send(&boot, b"P")?;
+            let (regions, donor) = receive_binding(&boot)?;
+            (regions, donor, true)
+        }
+    };
+    let bytes = packed_size(&regions).map_err(invalid)?;
     listener.bind(&address)?;
     drop(dir);
-    drop(boot);
-    let (import, export) = libraries(&init)?;
     // SAFETY: this is the dedicated final helper process, with an authenticated
     // held donor, valid C layouts and no other threads.
     let started = Instant::now();
     let status = unsafe {
         import(
             donor.into_raw_fd(),
-            init.regions.as_ptr(),
-            init.regions.len(),
+            regions.as_ptr(),
+            regions.len(),
             ANCHOR_UID,
             ANCHOR_UID,
         )
@@ -283,6 +318,8 @@ pub(super) fn run() -> io::Result<()> {
     // Listen after the drop so SO_PEERCRED attests to the restricted identity.
     listener.listen(4)?;
     drop(init);
+    drop(regions);
+    let boot_fd = boot.into_raw_fd();
     // SAFETY: the listener has a different fd, and there is no required output
     // after readiness. Ignore SIGPIPE from interrupted durable exports.
     unsafe {
@@ -291,6 +328,14 @@ pub(super) fn run() -> io::Result<()> {
         libc::close(2);
     }
     lockdown()?;
+    // The notice is only a wakeup. The Worker authenticates the restricted
+    // command socket and reads its Q receipt before publishing the anchor.
+    if prepared {
+        // SAFETY: the original bootstrap fd remains open and write is allowed.
+        unsafe { libc::write(boot_fd, b"I".as_ptr().cast(), 1) };
+    }
+    // SAFETY: ownership was transferred above. Debug OwnedFd drop needs fcntl.
+    unsafe { libc::close(boot_fd) };
     loop {
         match listener.accept() {
             Ok((socket, _)) => handle_connection(socket, export),
@@ -350,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_receives_json_and_one_donor() {
+    fn bootstrap_cannot_receive_a_donor_until_the_binding_message() {
         let (sender, receiver) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
         let init = Init {
             directory: PathBuf::from("/run/anchor"),
@@ -358,16 +403,22 @@ mod tests {
             helper_id: "helper-test".into(),
             bundle_digest: "bundle-test".into(),
             executable_digest: "executable-test".into(),
-            regions: vec![],
+            regions: None,
         };
         let body = serde_json::to_vec(&init).unwrap();
         let fd = OwnedFd::from(File::open("/dev/null").unwrap());
         ipc::send_packet(&sender, &body, std::slice::from_ref(&fd)).unwrap();
-        let (decoded, _) = receive_init(&receiver).unwrap();
+        assert!(receive_bootstrap(&receiver).is_err());
+        ipc::send(&sender, &body).unwrap();
+        let (decoded, state) = receive_bootstrap(&receiver).unwrap();
         assert_eq!(decoded.capture_id, init.capture_id);
+        assert!(matches!(state, Bootstrap::Empty));
+
+        ipc::send_packet(&sender, b"[]", std::slice::from_ref(&fd)).unwrap();
+        assert!(receive_binding(&receiver).unwrap().0.is_empty());
         for fds in [vec![], vec![fd.try_clone().unwrap(), fd]] {
-            ipc::send_packet(&sender, &body, &fds).unwrap();
-            assert!(receive_init(&receiver).is_err());
+            ipc::send_packet(&sender, b"[]", &fds).unwrap();
+            assert!(receive_binding(&receiver).is_err());
         }
     }
 

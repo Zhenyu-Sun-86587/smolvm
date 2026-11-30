@@ -1250,12 +1250,14 @@ impl Worker {
             }
             "BeginStatePointExport" => {
                 let execution = self.scoped_execution(request)?;
+                let anchor = self.forks.prepared(request.operation()?.0);
                 Ok(json!(self.statepoints.begin(
                     &mut self.catalog,
                     &self.objects,
                     &self.boot,
                     request,
-                    &execution
+                    &execution,
+                    anchor,
                 )?))
             }
             "QueryStatePoint" => {
@@ -2585,7 +2587,7 @@ impl Worker {
             }
         }
         let (stops, active) = crate::managed_statepoint::tick(
-            &mut self.catalog, &mut self.statepoints, &self.objects, &self.boot,
+            &mut self.catalog, &mut self.statepoints, &self.objects, &self.boot, &mut self.forks,
         )?;
         let stopping = !stops.is_empty();
         for stop in stops {
@@ -2989,6 +2991,7 @@ fn serve(
     let precopy_target = crate::machine_migration::precopy::TargetPrecopyStore::open(&statepoints)?;
     let mut closure_imports = crate::disk_closure_import::Actor::with_intake(&migration_intake)?;
     closure_imports.set_precopy_store(precopy_target.clone());
+    let capture_signal = crate::capture_wake::Wake::new()?;
     let mut worker = Worker {
         catalog: Catalog::open(&state.join("catalog.sqlite"), &boot, &session)?,
         last_gc_row: 0,
@@ -3006,8 +3009,8 @@ fn serve(
             private_network_overlay_config.as_deref(),
         )?,
         activation: ActivationRuntime::default(),
-        statepoints: StatePoints::new(statepoints.clone()),
-        forks: Default::default(),
+        statepoints: StatePoints::new(statepoints.clone()).with_wake(capture_signal.clone()),
+        forks: crate::managed_fork::Actor::new(capture_signal.clone()),
         lifecycle: Default::default(),
         resize: Default::default(),
         bucket: crate::bucket_online::Actor::new(),
@@ -3046,12 +3049,43 @@ fn serve(
     let guard_interval = if tiered_pressure { Duration::from_millis(250) } else { maintenance_interval };
     let capture_interval = Duration::from_millis(40);
     let mut capture_delay = capture_interval;
+    let mut capture_burst = crate::capture_wake::Burst::default();
+    let mut anchor_ready = false;
     let mut next_stop_check = Instant::now() + maintenance_interval;
     let mut next_guard_check = Instant::now();
     let mut next_capture_check = Instant::now();
     let mut next_bulk_check = Instant::now();
     let mut deferred = Vec::<DeferredReply>::new();
     loop {
+        let capture_wakeup = std::mem::take(&mut worker.catalog.capture_wakeup)
+            | capture_signal.take()? | std::mem::take(&mut anchor_ready);
+        let capture_pass_started = Instant::now();
+        if capture_wakeup || capture_pass_started >= next_capture_check {
+            let forks = worker.forks
+                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &worker.boot)
+                .map_err(|fault| io::Error::other(fault.message))?;
+            let points_active = worker.reconcile_statepoints()
+                .map_err(|fault| io::Error::other(fault.message))?;
+            let advanced = forks.advanced | std::mem::take(&mut worker.catalog.capture_wakeup);
+            let now = Instant::now();
+            let continued = capture_burst.has_progress();
+            next_capture_check = if capture_burst.continue_after(advanced, capture_pass_started, now) {
+                // Poll the control socket without waiting between durable
+                // stages so a queued cancellation can be processed first.
+                capture_delay = capture_interval;
+                now
+            } else if forks.active || points_active {
+                capture_delay = if advanced || capture_wakeup || continued {
+                    capture_interval
+                } else {
+                    (capture_delay * 2).min(Duration::from_millis(240))
+                };
+                now + capture_delay
+            } else {
+                capture_delay = capture_interval;
+                now + maintenance_interval
+            };
+        }
         if (worker.backup_closures.active()
             || worker.closure_imports.active()
             || !deferred.is_empty())
@@ -3130,34 +3164,11 @@ fn serve(
             }
             next_stop_check = Instant::now() + maintenance_interval;
         }
-        let capture_wakeup = std::mem::take(&mut worker.catalog.capture_wakeup);
-        if capture_wakeup || Instant::now() >= next_capture_check {
-            let changes = worker.catalog.db.total_changes();
-            let forks_active = worker
-                .forks
-                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &worker.boot)
-                .map_err(|fault| io::Error::other(fault.message))?;
-            let points_active = worker
-                .reconcile_statepoints()
-                .map_err(|fault| io::Error::other(fault.message))?;
-            // An external dependency may wait for much longer than a local
-            // stage. Back off stagnant work and wake quickly after progress.
-            capture_delay = if capture_wakeup || worker.catalog.db.total_changes() != changes {
-                capture_interval
-            } else {
-                (capture_delay * 2).min(Duration::from_millis(240))
-            };
-            next_capture_check = if forks_active || points_active {
-                Instant::now() + capture_delay
-            } else {
-                next_stop_check
-            };
-        }
-        let mut pending = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pending = vec![
+            libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: capture_signal.fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        pending.extend(worker.forks.import_fds());
         let maintenance_due = next_stop_check.min(next_capture_check).min(next_guard_check);
         let deadline = if worker.backup_closures.active()
             || worker.closure_imports.active()
@@ -3167,11 +3178,13 @@ fn serve(
         } else {
             maintenance_due
         };
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1) as i32;
-        match unsafe { libc::poll(&mut pending, 1, wait) } {
+        let now = Instant::now();
+        let wait = if next_capture_check <= now {
+            0
+        } else {
+            deadline.saturating_duration_since(now).as_millis().max(1) as i32
+        };
+        match unsafe { libc::poll(pending.as_mut_ptr(), pending.len() as libc::nfds_t, wait) } {
             0 => continue,
             result if result < 0 => {
                 let error = io::Error::last_os_error();
@@ -3181,6 +3194,10 @@ fn serve(
                 return Err(error.into());
             }
             _ => (),
+        }
+        anchor_ready = pending[2..].iter().any(|fd| fd.revents != 0);
+        if pending[0].revents & libc::POLLIN == 0 {
+            continue;
         }
         let (client, _) = match socket.accept() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,

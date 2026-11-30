@@ -102,6 +102,55 @@ fn recorded(
 }
 
 #[test]
+fn donor_transfer_requires_a_durable_journal_and_cannot_be_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("catalog.sqlite");
+    let source = TestProcess::start();
+    let old = TestProcess::start();
+    let c = recorded(&path, &source, &old, "fork_batch", "fork_capture");
+    c.db.execute("DELETE FROM kernel_mm_anchors WHERE capture_id='cut'", []).unwrap();
+
+    let (socket, helper) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    helper.set_nonblocking(true).unwrap();
+    let child = Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let pid = child.id() as i32;
+    let source_row = c.execution("source").unwrap();
+    let mut prepared = Prepared {
+        init: Init {
+            directory: tmp.path().to_owned(), capture_id: "cut".into(),
+            helper_id: "0123456789abcdef0123456789abcdef".into(),
+            bundle_digest: source_row.bundle_digest.clone(), executable_digest: digest(b"executable"),
+            regions: None,
+        },
+        source: source_row, socket, child, start: pid_start(pid).unwrap(),
+        exe: (0, 0), journaled: false, acknowledged: false,
+    };
+    let receipt = Receipt { regions: REGIONS.to_vec(), layout_digest: digest(b"layout") };
+    let (_, donor) = observe_pid(source.pid()).unwrap();
+
+    // Failed catalog admission does not send any descriptors.
+    assert!(prepared.journal_and_transfer(&c, "unknown-operation", 1, donor.try_clone().unwrap(), &receipt).is_err());
+    assert!(!prepared.journaled);
+    assert!(!read_notice(&helper, b'P', libc::MSG_DONTWAIT).unwrap());
+
+    // A peer that closes before the send still leaves the immutable journal.
+    drop(helper);
+    assert!(prepared.journal_and_transfer(&c, "op", 1, donor.try_clone().unwrap(), &receipt).is_err());
+    assert!(prepared.journaled);
+    let reopened = rusqlite::Connection::open(&path).unwrap();
+    let stored: (i32, i64) = reopened.query_row(
+        "SELECT helper_pid,source_epoch FROM kernel_mm_anchors WHERE capture_id='cut'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(stored, (pid, 1));
+    let current = c.execution("source").unwrap();
+    assert_eq!(prepared.bind(&c, "op", "cut", &current, 1, donor, &receipt).unwrap_err().code, "E_STALE_EXECUTION");
+
+    prepared.child.kill().unwrap();
+    prepared.child.wait().unwrap();
+}
+
+#[test]
 fn recovery_replays_only_the_original_accounted_kernel_cut() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("catalog.sqlite");
@@ -188,7 +237,7 @@ fn recovery_settles_the_original_lost_cut_across_boot_without_launching() {
     reconcile(&catalog).unwrap();
     assert_eq!(catalog.complete_recovery("second").unwrap()["state"], "ready");
     assert!(helper.0.try_wait().unwrap().is_none(), "must not signal an earlier boot's PID");
-    crate::managed_fork::Actor::default()
+    crate::managed_fork::Actor::new(crate::capture_wake::Wake::new().unwrap())
         .tick(&mut catalog, &fs::File::open(tmp.path()).unwrap(), &mut crate::escrow::Escrow::default(), "boot-b")
         .unwrap();
     assert_eq!(catalog.resource("cut").unwrap()["state"], "lost");
@@ -322,7 +371,7 @@ fn restart_keeps_original_process_and_loss_never_rebinds_cut() {
     let source_row = c.execution("source").unwrap();
     let (_, donor) = observe_pid(source.pid()).unwrap();
     assert_eq!(
-        register(&c, "op", "cut", &source_row, donor, &REGIONS)
+        register(&c, "op", "cut", &source_row, donor, &REGIONS, None)
             .unwrap_err()
             .code,
         "E_CAPTURE_LOST"

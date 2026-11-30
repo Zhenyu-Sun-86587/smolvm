@@ -21,6 +21,8 @@ mod bucket_online;
 #[cfg(target_os = "linux")]
 mod bulk_work;
 #[cfg(target_os = "linux")]
+mod capture_wake;
+#[cfg(target_os = "linux")]
 mod catalog;
 #[cfg(target_os = "linux")]
 mod disk_backup;
