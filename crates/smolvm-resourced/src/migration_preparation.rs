@@ -1,0 +1,244 @@
+//! Coordinate a target boot process that has no launch permit or Guest FDs.
+
+use crate::catalog::Catalog;
+use crate::ipc::{valid_digest, valid_id, Fault, Result};
+use crate::{managed, worker, worker_scope};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const ROOT: &str = "/run/smolvm-migration-preparations";
+const LIMIT: i64 = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preparation {
+    pub operation_id: String,
+    pub request_digest: String,
+    pub instance_id: String,
+    pub incarnation_id: String,
+    pub execution_epoch: i64,
+    pub machine_name: String,
+    pub cpus: u8,
+    pub memory_mib: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Process {
+    boot: String,
+    pid: i32,
+    start: i64,
+}
+
+/// Serialize creation and cancellation before a parked process has been
+/// claimed by the ordinary Worker launch protocol. One lock per Serve namespace.
+pub struct PreparationLock {
+    _lock: File,
+    marker: PathBuf,
+}
+
+impl Preparation {
+    pub fn try_lock(&self) -> io::Result<Option<PreparationLock>> {
+        if !valid_id(&self.operation_id) || !valid_digest(&self.request_digest) {
+            return Err(io::Error::other("invalid migration preparation identity"));
+        }
+        let serve =
+            managed::serve_id(&self.instance_id, &self.machine_name).map_err(io::Error::other)?;
+        private_directory(Path::new(ROOT))?;
+        let dir = Path::new(ROOT).join(serve);
+        private_directory(&dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join("preparation.lock"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        Ok(Some(PreparationLock {
+            _lock: lock,
+            marker: dir.join(&self.operation_id),
+        }))
+    }
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "migration preparation path is not private and root-owned",
+        ));
+    }
+    Ok(())
+}
+
+impl PreparationLock {
+    pub fn record(&self, pid: i32) -> io::Result<i64> {
+        let process = Process {
+            boot: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+                .trim()
+                .into(),
+            pid,
+            start: worker::pid_start(pid)?,
+        };
+        let mut temporary = tempfile::NamedTempFile::new_in(self.marker.parent().unwrap())?;
+        serde_json::to_writer(&mut temporary, &process)?;
+        temporary.persist(&self.marker)?;
+        Ok(process.start)
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.marker) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn clear_process(&self, pid: i32, start: i64) -> io::Result<()> {
+        if self
+            .process()?
+            .is_some_and(|process| process.pid == pid && process.start == start)
+        {
+            self.clear()?;
+        }
+        Ok(())
+    }
+
+    fn process(&self) -> io::Result<Option<Process>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.marker)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(serde_json::from_reader(file.take(1024))?))
+    }
+}
+
+pub(crate) fn lookup(catalog: &Catalog, operation: &str) -> Result<Option<Preparation>> {
+    let raw = catalog
+        .db
+        .query_row(
+            "SELECT json_extract(r.result,'$.details.fenced_launch_preparation')
+           FROM machine_migration_receipts r JOIN machine_migrations m USING(migration_id)
+          WHERE m.side='target' AND m.native_operation_id=? AND r.step='preflight_target'",
+            [operation],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    raw.map(parse).transpose()
+}
+
+fn parse(raw: String) -> Result<Preparation> {
+    serde_json::from_str(&raw).map_err(|error| Fault::new("E_CATALOG", error.to_string()))
+}
+
+pub(crate) fn pending(catalog: &Catalog, serve: &str, bundle: &str) -> Result<Vec<Preparation>> {
+    if serve.len() != 32 || !serve.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Fault::invalid("invalid Serve identity"));
+    }
+    let mut q = catalog.db.prepare(
+        "SELECT json_extract(r.result,'$.details.fenced_launch_preparation')
+           FROM machine_migration_receipts r JOIN machine_migrations m USING(migration_id)
+           JOIN machine_migration_prewarms w USING(migration_id)
+          WHERE m.side='target' AND m.state IN ('reserved','importing','imported')
+            AND json_extract(m.ticket_json,'$.target.bundle_digest')=?
+            AND json_extract(m.ticket_json,'$.target.local_instance_id')=?
+            AND r.step='preflight_target' AND w.reserved_until>unixepoch()
+            AND json_type(r.result,'$.details.fenced_launch_preparation')='object'
+            AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.operation_id=m.native_operation_id)
+            AND (SELECT NOT recovering FROM worker_state)
+          ORDER BY m.rowid LIMIT ?",
+    )?;
+    let rows = q.query_map(params![bundle, serve, LIMIT], |row| row.get::<_, String>(0))?;
+    rows.map(|row| parse(row?)).collect()
+}
+
+pub(crate) fn fence(
+    catalog: &Catalog,
+    boot: &str,
+    bundle: &str,
+    preparation: &Preparation,
+) -> Result<bool> {
+    let host_io = |error: io::Error| Fault::new("E_HOST_IO", error.to_string());
+    let Some(lock) = preparation.try_lock().map_err(host_io)? else {
+        return Ok(false);
+    };
+    if let Some(process) = lock.process().map_err(host_io)? {
+        if process.boot == boot
+            && !worker::recorded_process_exited(process.pid, process.start).map_err(host_io)?
+        {
+            let observed = (|| -> Result<_> {
+                let (start, pidfd) = worker::observe_pid(process.pid)?;
+                if start != process.start {
+                    return Ok(None);
+                }
+                worker::verify_executable(process.pid, start, &pidfd, &catalog.bundle(bundle)?)?;
+                let serve = managed::serve_id(&preparation.instance_id, &preparation.machine_name)?;
+                if !worker_scope::contains_process(process.pid, &serve, &preparation.machine_name)
+                    .map_err(host_io)?
+                {
+                    return Err(Fault::new(
+                        "E_FENCE_UNPROVEN",
+                        "prepared target process left its exact scope",
+                    ));
+                }
+                Ok(Some((start, pidfd)))
+            })();
+            let (start, pidfd) = match observed {
+                Ok(Some(verified)) => verified,
+                Ok(None) => {
+                    lock.clear().map_err(host_io)?;
+                    return Ok(true);
+                }
+                // Serve may have closed its bootstrap after the first process
+                // probe. Re-prove exit before classifying an identity error.
+                Err(_)
+                    if worker::recorded_process_exited(process.pid, process.start)
+                        .map_err(host_io)? =>
+                {
+                    lock.clear().map_err(host_io)?;
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            let status = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                )
+            };
+            if status < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                return Err(host_io(io::Error::last_os_error()));
+            }
+            if !worker::recorded_process_exited(process.pid, start).map_err(host_io)? {
+                return Ok(false);
+            }
+        }
+        lock.clear().map_err(host_io)?;
+    }
+    Ok(true)
+}

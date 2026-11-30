@@ -91,6 +91,58 @@ impl NetworkRuntime {
         &self.overlay
     }
 
+    /// Build only a private router with its default closed policy. A TAP,
+    /// attachment lease, overlay link and routes remain tied to the later
+    /// managed operation, which rechecks the exact transfer and owner fences.
+    pub(crate) fn prewarm_migration_router(
+        &mut self,
+        catalog: &Catalog,
+        spec: &crate::managed::Network,
+    ) -> Result<()> {
+        // Only warm the operator-configured overlay domain. This bounds the
+        // speculative namespace to one per Worker and avoids pinning ad-hoc
+        // network namespaces for migrations that never grant a TAP lease.
+        if !self.overlay.allocation().is_some_and(|pool| pool.network_id == spec.network_id) {
+            return Ok(());
+        }
+        catalog.ensure_private_network(&crate::network_catalog::RegisterNetwork {
+            network_id: spec.network_id.clone(),
+            route_domain_id: spec.route_domain_id.clone(),
+            cidr: spec.cidr.clone(),
+        })?;
+        let gateway: u32 = catalog.db.query_row(
+            "SELECT gateway_ipv4 FROM private_networks WHERE network_id=?",
+            [&spec.network_id],
+            |row| row.get(0),
+        )?;
+        self.router(catalog, &spec.route_domain_id, &spec.network_id, gateway.into(), true)?;
+        Ok(())
+    }
+
+    fn router(
+        &mut self,
+        catalog: &Catalog,
+        domain: &str,
+        network_id: &str,
+        gateway: Ipv4Addr,
+        dns: bool,
+    ) -> Result<&mut PrivateRouter> {
+        let router = match self.routers.entry(domain.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let prefix = catalog.private_network_prefix(network_id)?;
+                entry.insert(PrivateRouter::new(gateway, prefix).map_err(host_error)?)
+            }
+        };
+        if dns {
+            let path = catalog.db.path().ok_or_else(|| {
+                Fault::new("E_CATALOG", "private DNS requires the Worker database")
+            })?;
+            router.ensure_dns(Path::new(path), network_id, self.overlay.dns_view(domain)).map_err(host_error)?;
+        }
+        Ok(router)
+    }
+
     pub(crate) fn apply_overlay_routes(
         &mut self,
         catalog: &Catalog,
@@ -412,23 +464,10 @@ impl NetworkRuntime {
             Err(error) if error.code == "E_NOT_FOUND" => {}
             Err(error) => return Err(error),
         }
-        let router = match self.routers.entry(reservation.route_domain_id.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let prefix = catalog.private_network_prefix(&reservation.network_id)?;
-                let router =
-                    PrivateRouter::new(reservation.gateway_ipv4, prefix).map_err(host_error)?;
-                entry.insert(router)
-            }
-        };
-        if reservation.dns_name.is_some() {
-            let path = catalog.db.path().ok_or_else(|| {
-                Fault::new("E_CATALOG", "private DNS requires the Worker database")
-            })?;
-            router
-                .ensure_dns(Path::new(path), &reservation.network_id, self.overlay.dns_view(&reservation.route_domain_id))
-                .map_err(host_error)?;
-        }
+        let router = self.router(
+            catalog, &reservation.route_domain_id, &reservation.network_id,
+            reservation.gateway_ipv4, reservation.dns_name.is_some(),
+        )?;
         let mac = attachment_mac(reservation.private_ipv4);
         let mut lease_id = [0; 16];
         getrandom::fill(&mut lease_id)

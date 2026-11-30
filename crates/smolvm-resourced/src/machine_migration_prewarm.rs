@@ -108,7 +108,7 @@ impl crate::worker::Worker {
     }
 }
 
-fn reserve_budget(catalog: &mut Catalog, input: &Input, source: &Value) -> Result<()> {
+pub(super) fn reserve_budget(catalog: &mut Catalog, input: &Input, source: &Value) -> Result<()> {
     let id = &input.ticket().id;
     let proof = source["proof"].as_str().unwrap();
     let needed: Capacity = serde_json::from_value(source["details"].clone())

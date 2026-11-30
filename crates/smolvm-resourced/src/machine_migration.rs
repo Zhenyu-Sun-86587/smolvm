@@ -1199,6 +1199,43 @@ fn preflight(
     )
 }
 
+fn preflight_target(
+    catalog: &mut Catalog,
+    input: &Input,
+    boot: &str,
+    network: &mut NetworkRuntime,
+) -> Result<Value> {
+    let checked = preflight(catalog, input, boot, network)?;
+    if input.ticket().mode != "live" {
+        return Ok(checked);
+    }
+    let source = input.request.hold.as_ref().unwrap();
+    let endpoint = input.endpoint();
+    let environment = crate::migration_preparation::Preparation {
+        operation_id: input.op(),
+        request_digest: input.ticket_digest.clone(),
+        instance_id: endpoint.execution.instance_id.clone(),
+        incarnation_id: endpoint.execution.incarnation_id.clone().unwrap(),
+        execution_epoch: endpoint.execution.execution_epoch,
+        machine_name: endpoint.runtime_name.clone(),
+        cpus: source["details"]["vcpus"].as_u64().and_then(|count| count.try_into().ok())
+            .filter(|count| *count > 0).ok_or_else(|| Fault::invalid("invalid source CPU count"))?,
+        memory_mib: source["details"]["memory_mib"].as_u64().and_then(|size| size.try_into().ok())
+            .filter(|size| *size >= 64).ok_or_else(|| Fault::invalid("invalid source memory size"))?,
+    };
+    reserve(catalog, input)?;
+    if let Some(spec) = serde_json::from_value(source["details"]["network_topology"].clone())
+        .map_err(|_| Fault::invalid("invalid source network topology"))?
+    {
+        network.prewarm_migration_router(catalog, &spec)?;
+    }
+    prewarm::reserve_budget(catalog, input, source)?;
+    let mut details = checked["details"].clone();
+    details["source_proof"] = source["proof"].clone();
+    details["fenced_launch_preparation"] = json!(environment);
+    remember(catalog, input, "reserved", json!({"details": details}))
+}
+
 fn import_spec(input: &Input, id: &str) -> Result<Value> {
     let mut spec = input.import.clone().ok_or_else(|| {
         Fault::new(
@@ -2429,6 +2466,12 @@ impl crate::worker::Worker {
                 return Err(fenced("migration step no longer has the claimed authority"));
             }
             match step {
+                "preflight_target" if input.ticket().mode == "live" => {
+                    let proof = input.check(input.request.hold.as_ref(), "inspect_source", &input.ticket().source)?;
+                    if result["details"]["source_proof"] != proof {
+                        return Err(fenced("preflight replay changed the original source inspection"));
+                    }
+                }
                 "prewarm_target" => prewarm::replay(&input, &result)?,
                 "activate_target" | "finalize_source" | "finalize_target" => {
                     if decision.as_deref() != Some(input.decision()?.as_str()) {
@@ -2494,8 +2537,8 @@ impl crate::worker::Worker {
             state(&self.catalog, &input)?.unwrap_or_else(|| ("new".into(), None));
         match (step, phase.as_str()) {
             ("inspect_source", "new") => inspect(&mut self.catalog, &input, &self.boot),
-            ("preflight_target", "new") => {
-                preflight(&mut self.catalog, &input, &self.boot, &self.network)
+            ("preflight_target", "new" | "reserved") => {
+                preflight_target(&mut self.catalog, &input, &self.boot, &mut self.network)
             }
             ("prewarm_target", "new" | "reserved") => prewarm::target(
                 &mut self.catalog,
@@ -2637,6 +2680,13 @@ impl crate::worker::Worker {
                     "UPDATE machine_migrations SET state='aborting' WHERE migration_id=?",
                     [&input.ticket().id],
                 )?;
+                if let Some(preparation) = crate::migration_preparation::lookup(&self.catalog, &input.op())? {
+                    if !crate::migration_preparation::fence(
+                        &self.catalog, &self.boot, &input.endpoint().bundle_digest, &preparation,
+                    )? {
+                        return Err(pending("waiting for the prepared target launch process to exit"));
+                    }
+                }
                 match self.catalog.operation(&input.op()) {
                     Ok(operation) if operation.phase == "NEW" => {
                         let execution = match self.catalog.execution(
@@ -3179,6 +3229,42 @@ mod tests {
             [],
         ).unwrap();
         assert_eq!(allocated(&catalog.db), 0);
+    }
+
+    #[test]
+    fn speculative_bootstrap_obeys_target_route_capacity_and_abort_fence() {
+        use crate::migration_preparation::{self, Preparation};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&directory.path().join("catalog.sqlite"), "boot", "serve").unwrap();
+        let mut input = input("preflight_target");
+        input.request.ticket.mode = "live".into();
+        let endpoint = input.endpoint();
+        let serve = &endpoint.local_instance_id;
+        let bundle = &endpoint.bundle_digest;
+        let recipe = Preparation {
+            operation_id: input.op(), request_digest: input.ticket_digest.clone(),
+            instance_id: endpoint.execution.instance_id.clone(),
+            incarnation_id: endpoint.execution.incarnation_id.clone().unwrap(),
+            execution_epoch: endpoint.execution.execution_epoch,
+            machine_name: endpoint.runtime_name.clone(), cpus: 1, memory_mib: 256,
+        };
+        reserve(&catalog, &input).unwrap();
+        catalog.db.execute(
+            "INSERT INTO machine_migration_prewarms VALUES(?,?,1,256,4096,unixepoch()+60,NULL)",
+            params![input.ticket().id, digest(b"inspect")],
+        ).unwrap();
+        remember(&mut catalog, &input, "reserved", json!({"details":{"fenced_launch_preparation":recipe}})).unwrap();
+        assert!(catalog.operation(&input.op()).is_err(), "preparation must not grant a launch permit");
+        assert!(migration_preparation::pending(&catalog, &"e".repeat(32), bundle).unwrap().is_empty());
+        assert!(migration_preparation::pending(&catalog, serve, &digest(b"other-bundle")).unwrap().is_empty());
+        assert_eq!(migration_preparation::pending(&catalog, serve, bundle).unwrap(), [recipe.clone()]);
+        catalog.db.execute("UPDATE machine_migration_prewarms SET reserved_until=0", []).unwrap();
+        assert!(migration_preparation::pending(&catalog, serve, bundle).unwrap().is_empty());
+        catalog.db.execute("UPDATE machine_migration_prewarms SET reserved_until=unixepoch()+60", []).unwrap();
+        catalog.db.execute("UPDATE machine_migrations SET state='aborting'", []).unwrap();
+        assert!(migration_preparation::pending(&catalog, serve, bundle).unwrap().is_empty());
+        assert_eq!(migration_preparation::lookup(&catalog, &recipe.operation_id).unwrap(), Some(recipe));
     }
 
     #[test]

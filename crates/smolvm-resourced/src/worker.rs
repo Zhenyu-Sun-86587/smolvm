@@ -1418,7 +1418,7 @@ impl Worker {
             "SubmitManagedStateRestore" => Ok(json!(crate::managed_state_restore::submit(
                 &mut self.catalog, request, request.payload()?
             )?)),
-            "PendingManagedLaunches" => {
+            "PendingManagedLaunches" | "PendingFencedMigrationLaunches" => {
                 let namespace = request
                     .payload
                     .get("serve_instance")
@@ -1428,6 +1428,9 @@ impl Worker {
                     .bundle_digest
                     .as_deref()
                     .ok_or_else(|| Fault::invalid("missing bundle"))?;
+                if request.method == "PendingFencedMigrationLaunches" {
+                    return Ok(json!(crate::migration_preparation::pending(&self.catalog, namespace, bundle)?));
+                }
                 Ok(json!(crate::managed::pending(
                     &self.catalog,
                     namespace,

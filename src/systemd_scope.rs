@@ -8,76 +8,21 @@
 //! out of the service cgroup, so serve can restart and reconnect to the still-
 //! running VM.
 //!
-//! Implemented by shelling out to `busctl` (ships with systemd — no D-Bus crate
-//! dependency, and absent exactly where scopes wouldn't work anyway). The caller
-//! forks the VM normally (retaining stdio/fd/process-group control), then calls
-//! [`adopt_into_scope`] on the resulting PID. systemd's `StartTransientUnit`
-//! with a `PIDs=` property moves the process into the scope's cgroup and applies
-//! the resource caps as unit properties. Scopes auto-remove when their last
-//! process exits, so machine stop/delete needs no extra teardown.
+//! Call systemd on its system bus and wait for the exact start job. The
+//! caller forks the VM normally, retaining control of stdio and file
+//! descriptors. systemd moves its PID before the caller releases the VM to boot.
+//! Scopes auto-remove when their last process exits.
+//
+// Load the Linux backend only on hosts that can use it.
+#[cfg(target_os = "linux")]
+mod bus;
 
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use zbus::zvariant::Value;
 
 use crate::error::{Error, Result};
-
-/// Hard wall-clock bound on any single `busctl` call.
-///
-/// `busctl` is on both VM hot paths — `start` → [`adopt_into_scope`] and
-/// `stop`/delete → [`kill_scope`] — and these run on the request-serving blocking
-/// pool. systemd's `StartTransientUnit`/`KillUnit` can block for MINUTES when a VM
-/// is wedged in an uninterruptible (D) kernel state (its cgroup won't die), and the
-/// call had no timeout — so one stuck VM could pin blocking-pool threads until they
-/// were exhausted, starving `start`/`exec` across the whole node while `/health`
-/// (pure-async, no busctl) stayed green so auto-cordon never fired. This bounds the
-/// call so the thread is freed in seconds; the teardown is retried out-of-band
-/// instead of hanging the node. See the 2026-07-05 worker-1 wedge.
-const BUSCTL_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Poll cadence while waiting for a `busctl` call to finish. Small relative to the
-/// timeout; adds at most one interval of latency to a normal (fast) call.
-const BUSCTL_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Run a `busctl` command with a hard wall-clock bound ([`BUSCTL_TIMEOUT`]).
-///
-/// On timeout the child is killed (busctl is a normal userspace process, so it dies
-/// at once, freeing the thread) and a timeout error is returned for the caller to
-/// handle out-of-band — never leaving a request-serving thread pinned on a wedged
-/// systemd. std-only (no libc) so it compiles on every platform the callers do;
-/// busctl's replies are tiny, so leaving stdout/stderr buffered until the poll loop
-/// exits can't fill the pipe.
-fn busctl_bounded(mut cmd: Command, timeout: Duration) -> Result<Output> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::agent("vm scope", format!("busctl spawn failed: {e}")))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::agent(
-                        "vm scope",
-                        format!(
-                            "busctl timed out after {}s (systemd/cgroup wedged)",
-                            timeout.as_secs()
-                        ),
-                    ));
-                }
-                std::thread::sleep(BUSCTL_POLL_INTERVAL);
-            }
-            Err(e) => return Err(Error::agent("vm scope", format!("busctl wait failed: {e}"))),
-        }
-    }
-    child
-        .wait_with_output()
-        .map_err(|e| Error::agent("vm scope", format!("busctl output failed: {e}")))
-}
 
 /// The slice every VM scope runs in, a top-level sibling of `system.slice`.
 ///
@@ -131,6 +76,7 @@ pub fn host_reserved_cpus(online: usize, configured: Option<&str>) -> usize {
 }
 
 /// Parse a kernel CPU list such as `0-191` or `0-3,8,10-11` into CPU ids.
+#[cfg(any(target_os = "linux", test))]
 fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
     let mut cpus = Vec::new();
     for part in list.trim().split(',').filter(|p| !p.is_empty()) {
@@ -152,6 +98,7 @@ fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
 /// `reserved` lowest-numbered ones (CPU 0 also takes most interrupts, so the
 /// host is better off keeping it). Bit `i % 8` of byte `i / 8` is CPU `i`, as
 /// systemd encodes a CPU set on the bus. Empty means no restriction.
+#[cfg(any(target_os = "linux", test))]
 fn vm_slice_cpu_mask(online: &[usize], reserved: usize) -> Vec<u8> {
     if reserved == 0 {
         return Vec::new();
@@ -168,31 +115,6 @@ fn vm_slice_cpu_mask(online: &[usize], reserved: usize) -> Vec<u8> {
     mask
 }
 
-fn slice_cpus_args(mask: &[u8]) -> Vec<String> {
-    // SetUnitProperties(name: s, runtime: b, properties: a(sv)). Runtime only:
-    // serve sets it again on every start, so a changed reservation takes effect
-    // on the next restart and nothing stale outlives a reboot.
-    let mut args: Vec<String> = [
-        "call",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "SetUnitProperties",
-        "sba(sv)",
-        VM_SLICE,
-        "true",
-        "1",
-        "AllowedCPUs",
-        "ay",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    args.push(mask.len().to_string());
-    args.extend(mask.iter().map(u8::to_string));
-    args
-}
-
 /// Keep [`host_reserved_cpus`] CPUs free of VMs by limiting [`VM_SLICE`] to the
 /// rest. Called once by `serve` when it runs VMs in scopes; VMs already running
 /// in the slice move off the reserved CPUs at once. Returns how many CPUs are
@@ -204,27 +126,26 @@ pub fn configure_vm_slice() -> Result<usize> {
             "only the deep Worker may configure the shared VM slice",
         ));
     }
-    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
-        .ok()
-        .and_then(|list| parse_cpu_list(&list))
-        .ok_or_else(|| Error::agent("vm slice", "cannot read the online CPU list"))?;
-    let configured = std::env::var("SMOLVM_HOST_RESERVED_CPUS").ok();
-    let reserved = host_reserved_cpus(online.len(), configured.as_deref());
-    let busctl = busctl_path()
-        .ok_or_else(|| Error::agent("vm slice", "busctl not found; cannot set up the VM slice"))?;
-    let mut cmd = Command::new(&busctl);
-    cmd.args(slice_cpus_args(&vm_slice_cpu_mask(&online, reserved)));
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if !out.status.success() {
-        return Err(Error::agent(
-            "vm slice",
-            format!(
-                "SetUnitProperties {VM_SLICE} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
+    #[cfg(not(target_os = "linux"))]
+    return Err(Error::agent(
+        "VM slice",
+        "systemd is unavailable on this host",
+    ));
+    #[cfg(target_os = "linux")]
+    {
+        let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+            .ok()
+            .and_then(|list| parse_cpu_list(&list))
+            .ok_or_else(|| Error::agent("vm slice", "cannot read the online CPU list"))?;
+        let configured = std::env::var("SMOLVM_HOST_RESERVED_CPUS").ok();
+        let reserved = host_reserved_cpus(online.len(), configured.as_deref());
+        let mask = vm_slice_cpu_mask(&online, reserved);
+        bus::transact(bus::set_properties(
+            VM_SLICE,
+            &[("AllowedCPUs", Value::from(mask))],
+        ))?;
+        Ok(reserved)
     }
-    Ok(reserved)
 }
 
 /// The least memory a host keeps out of reach of VMs by default (MiB): room for
@@ -291,6 +212,7 @@ pub struct VmSliceMemoryLimits {
 /// keeps `reserved_bytes` for itself, given what the slice holds now
 /// (`current_bytes`, when known). `MemoryHigh` is always infinity, set
 /// explicitly so a finite one left by v1.34.1 is cleared on upgrade.
+#[cfg(any(target_os = "linux", test))]
 fn vm_slice_memory_limits(
     total_bytes: u64,
     reserved_bytes: u64,
@@ -324,30 +246,6 @@ fn vm_slice_memory_limits(
     }
 }
 
-fn slice_memory_args(limits: &VmSliceMemoryLimits) -> Vec<String> {
-    // Runtime only, like AllowedCPUs: serve sets it again on every start.
-    [
-        "call",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "SetUnitProperties",
-        "sba(sv)",
-        VM_SLICE,
-        "true",
-        "2",
-        "MemoryHigh",
-        "t",
-        &limits.high_bytes.to_string(),
-        "MemoryMax",
-        "t",
-        &limits.max_bytes.to_string(),
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
-}
-
 /// What [`configure_vm_slice_memory`] applied, for the serve log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmSliceMemoryCap {
@@ -372,46 +270,48 @@ pub fn configure_vm_slice_memory() -> Result<VmSliceMemoryCap> {
             "only the deep Worker may configure the shared VM slice",
         ));
     }
-    const MIB: u64 = 1024 * 1024;
-    let host_total_mib = std::fs::read_to_string("/proc/meminfo")
+    #[cfg(not(target_os = "linux"))]
+    return Err(Error::agent(
+        "VM slice",
+        "systemd is unavailable on this host",
+    ));
+    #[cfg(target_os = "linux")]
+    {
+        const MIB: u64 = 1024 * 1024;
+        let host_total_mib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|meminfo| parse_mem_total_bytes(&meminfo))
+            .ok_or_else(|| Error::agent("vm slice", "cannot read MemTotal from /proc/meminfo"))?
+            / MIB;
+        let reserved_mib = configured_host_reserved_memory_mib(host_total_mib);
+        let current_bytes = std::fs::read_to_string(
+            Path::new("/sys/fs/cgroup")
+                .join(VM_SLICE)
+                .join("memory.current"),
+        )
         .ok()
-        .and_then(|meminfo| parse_mem_total_bytes(&meminfo))
-        .ok_or_else(|| Error::agent("vm slice", "cannot read MemTotal from /proc/meminfo"))?
-        / MIB;
-    let reserved_mib = configured_host_reserved_memory_mib(host_total_mib);
-    let current_bytes = std::fs::read_to_string(
-        Path::new("/sys/fs/cgroup")
-            .join(VM_SLICE)
-            .join("memory.current"),
-    )
-    .ok()
-    .and_then(|v| v.trim().parse::<u64>().ok());
-    let limits = vm_slice_memory_limits(
-        host_total_mib.saturating_mul(MIB),
-        reserved_mib.saturating_mul(MIB),
-        current_bytes,
-    );
-    let busctl = busctl_path()
-        .ok_or_else(|| Error::agent("vm slice", "busctl not found; cannot set up the VM slice"))?;
-    let mut cmd = Command::new(&busctl);
-    cmd.args(slice_memory_args(&limits));
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if !out.status.success() {
-        return Err(Error::agent(
-            "vm slice",
-            format!(
-                "SetUnitProperties {VM_SLICE} memory failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
+        .and_then(|v| v.trim().parse::<u64>().ok());
+        let limits = vm_slice_memory_limits(
+            host_total_mib.saturating_mul(MIB),
+            reserved_mib.saturating_mul(MIB),
+            current_bytes,
+        );
+        bus::transact(bus::set_properties(
+            VM_SLICE,
+            &[
+                ("MemoryHigh", Value::from(limits.high_bytes)),
+                ("MemoryMax", Value::from(limits.max_bytes)),
+            ],
+        ))?;
+        Ok(VmSliceMemoryCap {
+            host_total_mib,
+            reserved_mib,
+            limits,
+        })
     }
-    Ok(VmSliceMemoryCap {
-        host_total_mib,
-        reserved_mib,
-        limits,
-    })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_mem_total_bytes(meminfo: &str) -> Option<u64> {
     let rest = meminfo
         .lines()
@@ -445,7 +345,7 @@ pub struct ScopeCaps {
 }
 
 /// True iff we can actually create system-bus transient scopes here: a systemd
-/// host (`/run/systemd/system`, à la `sd_booted()`), `busctl` present, AND we run
+/// host (`/run/systemd/system`, à la `sd_booted()`) and we run
 /// as root.
 ///
 /// The root check matters: `StartTransientUnit` on the **system** bus needs root
@@ -456,7 +356,7 @@ pub struct ScopeCaps {
 /// placement, which keeps resource caps (it just isn't lossless — fine for dev).
 ///
 /// Non-systemd hosts (macOS dev, OpenRC, bare containers) also return false.
-/// Future: support the per-user systemd bus (`busctl --user`) so an unprivileged
+/// Future: support the per-user systemd bus so an unprivileged
 /// local serve can still get scopes.
 pub fn is_available() -> bool {
     // systemd scopes are a Linux-only concept; never available elsewhere.
@@ -468,25 +368,11 @@ pub fn is_available() -> bool {
     {
         // SAFETY: geteuid() is always-safe (no args, no global state mutation).
         let is_root = unsafe { libc::geteuid() } == 0;
-        is_root && Path::new("/run/systemd/system").is_dir() && busctl_path().is_some()
+        is_root
+            && Path::new("/run/systemd/system").is_dir()
+            && (std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some()
+                || Path::new("/run/dbus/system_bus_socket").exists())
     }
-}
-
-/// Locate `busctl` (PATH, then the usual absolute locations — serve may run with
-/// a minimal `PATH`).
-fn busctl_path() -> Option<PathBuf> {
-    for cand in ["/usr/bin/busctl", "/bin/busctl", "/usr/local/bin/busctl"] {
-        let p = Path::new(cand);
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-    }
-    // Fall back to PATH resolution via the shell-less which-equivalent.
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join("busctl"))
-            .find(|p| p.exists())
-    })
 }
 
 /// systemd unit names allow `[A-Za-z0-9:_.\-]`; sanitize the machine id and clamp
@@ -547,6 +433,18 @@ fn deep_scope_dir_owned(dir: &Path, instance: &str, machine: Option<&str>) -> bo
         })
 }
 
+#[cfg(target_os = "linux")]
+fn verify_exact_scope(groups: &str, slice: &str, scope: &str) -> Result<()> {
+    let wanted = format!("0::/{slice}/{scope}");
+    if groups.lines().any(|line| line == wanted) {
+        return Ok(());
+    }
+    Err(Error::agent(
+        "VM scope",
+        "the VM is outside its exact systemd scope",
+    ))
+}
+
 #[cfg(feature = "deep-runtime")]
 pub(crate) fn verify_boot_scope(scope: &str) -> Result<()> {
     let instance = crate::deep_state::require_instance()?;
@@ -556,195 +454,141 @@ pub(crate) fn verify_boot_scope(scope: &str) -> Result<()> {
             "boot scope does not belong to this deep runtime",
         ));
     }
-    let wanted = format!("0::/{}/{scope}", vm_slice()?);
-    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if std::fs::read_to_string("/proc/self/cgroup")?
-            .lines()
-            .any(|line| line == wanted)
-        {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= limit {
-            return Err(Error::agent(
-                "VM scope",
-                "the deep VM was not admitted to its systemd scope",
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // The parent gates the boot manifest on the completed scope job and
+    // verifies membership before writing it. A discrepancy here is a fence.
+    verify_exact_scope(
+        &std::fs::read_to_string("/proc/self/cgroup")?,
+        vm_slice()?,
+        scope,
+    )
 }
 
-/// Adopt an already-forked VM `pid` into its own transient scope with `caps`.
-///
-/// Returns `Err` if systemd rejects the request (e.g. the PID already exited, or
-/// the bus call failed); the caller should fall back to plain cgroup placement
-/// rather than failing the launch.
+/// Adopt an already-forked VM into its own transient scope and wait for
+/// systemd's start job to finish. Local callers can fall back to direct
+/// cgroup placement if scopes are unavailable.
 pub fn adopt_into_scope(machine_id: &str, pid: i32, caps: &ScopeCaps) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (machine_id, pid, caps);
+        Err(Error::agent(
+            "VM scope",
+            "systemd is unavailable on this host",
+        ))
+    }
+    #[cfg(target_os = "linux")]
     adopt_scope(machine_id, pid, caps, false)
 }
 
 #[cfg(feature = "deep-runtime")]
-pub(crate) fn adopt_managed_scope(machine_id: &str, pid: i32, caps: &ScopeCaps) -> Result<()> {
-    adopt_scope(machine_id, pid, caps, true)
+pub(crate) fn adopt_managed_scope(
+    machine_id: &str,
+    child: &mut std::process::Child,
+    caps: &ScopeCaps,
+) -> Result<()> {
+    let pid = child.id() as i32;
+    adopt_scope(machine_id, pid, caps, true)?;
+    verify_managed_adoption(machine_id, child)
 }
 
 #[cfg(feature = "deep-runtime")]
-pub(crate) fn wait_for_managed_adoption(
+pub(crate) fn verify_managed_adoption(
     machine_id: &str,
     child: &mut std::process::Child,
 ) -> Result<()> {
-    let scope = scope_name(machine_id);
-    let wanted = format!("0::/{}/{scope}", vm_slice()?);
-    let groups = format!("/proc/{}/cgroup", child.id());
-    let deadline = Instant::now() + BUSCTL_TIMEOUT;
-    loop {
-        // The unreaped Child also prevents PID reuse until after this check.
-        if child.try_wait()?.is_some() {
-            return Err(Error::agent(
-                "VM scope",
-                "managed launch process exited before scope adoption",
-            ));
-        }
-        if std::fs::read_to_string(&groups)?.lines().any(|line| line == wanted) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::agent(
-                "VM scope",
-                "managed launch process did not enter its exact scope",
-            ));
-        }
-        std::thread::sleep(BUSCTL_POLL_INTERVAL);
+    // The unreaped Child prevents PID reuse. A parked boot cannot proceed
+    // until the caller finishes preparing it and supplies its stdin manifest.
+    if child.try_wait()?.is_some() {
+        return Err(Error::agent(
+            "VM scope",
+            "managed process exited before scope adoption",
+        ));
     }
+    verify_exact_scope(
+        &std::fs::read_to_string(format!("/proc/{}/cgroup", child.id()))?,
+        vm_slice()?,
+        &scope_name(machine_id),
+    )
 }
 
+#[cfg(target_os = "linux")]
 fn adopt_scope(machine_id: &str, pid: i32, caps: &ScopeCaps, managed: bool) -> Result<()> {
     #[cfg(feature = "deep-runtime")]
     crate::deep_state::require_instance()?;
-    let busctl = busctl_path()
-        .ok_or_else(|| Error::agent("vm scope", "busctl not found; cannot create scope"))?;
+    let pid = u32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| Error::agent("VM scope", "invalid VM process ID"))?;
     let name = scope_name(machine_id);
-    let args = scope_start_args(machine_id, pid, caps, vm_slice()?);
-    let mut cmd = Command::new(&busctl);
-    cmd.args(&args);
-    let mut out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if !out.status.success() && scope_start_collided(&out.stderr) {
-        // Failed and empty active units can both outlast their original VM.
-        #[cfg(feature = "deep-runtime")]
-        let retry = if managed {
-            stop_empty_managed_scope(machine_id)?
-        } else {
-            reset_failed_scope(&busctl, &name)?;
-            true
-        };
-        #[cfg(not(feature = "deep-runtime"))]
-        let retry = {
-            debug_assert!(!managed);
-            reset_failed_scope(&busctl, &name)?;
-            true
-        };
-        if retry {
-            let mut cmd = Command::new(&busctl);
-            cmd.args(&args);
-            out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
+    let slice = vm_slice()?;
+    let properties = scope_start_properties(machine_id, pid, caps, slice);
+    let aux: [(&str, &[bus::Property<'_>]); 0] = [];
+    let started = std::time::Instant::now();
+    bus::transact(async {
+        let manager = bus::manager().await?;
+        let start = (&name, "fail", &properties, &aux[..]);
+        let mut result = bus::unit_job(&manager, "StartTransientUnit", &name, &start).await;
+        if matches!(&result, Err(error) if bus::collided(error)) {
+            // Failed and empty active units can outlast their original VM.
+            #[cfg(feature = "deep-runtime")]
+            let retry = if managed {
+                empty_managed_scope(&manager, machine_id, &name, slice).await?
+            } else {
+                reset_failed_scope(&manager, &name).await;
+                true
+            };
+            #[cfg(not(feature = "deep-runtime"))]
+            let retry = {
+                debug_assert!(!managed);
+                reset_failed_scope(&manager, &name).await;
+                true
+            };
+            if retry {
+                result = bus::unit_job(&manager, "StartTransientUnit", &name, &start).await;
+            }
+        }
+        result
+            .map_err(|e| bus::failed("StartTransientUnit", e))?
+            .map_err(|e| Error::agent("VM scope", e))
+    })?;
+    tracing::info!(scope = %name, pid, scope_ready_us = started.elapsed().as_micros() as u64,
+        "adopted VM into systemd transient scope");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn reset_failed_scope(manager: &zbus::Proxy<'_>, name: &str) {
+    // The retried start reports a still-active scope or any other real failure.
+    if let Err(error) = manager.call::<_, _, ()>("ResetFailedUnit", &(name,)).await {
+        tracing::debug!(scope = %name, %error, "ResetFailedUnit declined");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scope_start_properties<'a>(
+    machine_id: &str,
+    pid: u32,
+    caps: &ScopeCaps,
+    slice: &'a str,
+) -> Vec<bus::Property<'a>> {
+    let mut properties = vec![
+        ("PIDs", Value::from(vec![pid])),
+        (
+            "Description",
+            Value::from(format!("smolvm VM {machine_id}")),
+        ),
+        ("Slice", Value::from(slice)),
+    ];
+    for (property, value) in [
+        ("MemoryHigh", caps.memory_high_bytes),
+        ("MemoryMax", caps.memory_max_bytes),
+        ("CPUQuotaPerSecUSec", caps.cpu_quota_usec_per_sec),
+        ("TasksMax", caps.tasks_max),
+    ] {
+        if let Some(value) = value {
+            properties.push((property, Value::from(value)));
         }
     }
-    if !out.status.success() {
-        return Err(Error::agent(
-            "vm scope",
-            format!(
-                "StartTransientUnit {name} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
-    }
-    tracing::info!(scope = %name, pid, "adopted VM into systemd transient scope");
-    Ok(())
-}
-
-/// Whether a StartTransientUnit failure was a name collision with a loaded unit.
-fn scope_start_collided(stderr: &[u8]) -> bool {
-    let stderr = String::from_utf8_lossy(stderr);
-    stderr.contains("already loaded") || stderr.contains("UnitExists")
-}
-
-fn reset_failed_scope(busctl: &std::path::Path, name: &str) -> Result<()> {
-    let mut cmd = Command::new(busctl);
-    cmd.args([
-        "call",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "ResetFailedUnit",
-        "s",
-        name,
-    ]);
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if out.status.success() {
-        tracing::info!(scope = %name, "reset failed VM scope left by a previous run");
-    } else {
-        // Not failed (e.g. still active): the retried start reports the real error.
-        tracing::debug!(scope = %name, stderr = %String::from_utf8_lossy(&out.stderr).trim(), "ResetFailedUnit declined");
-    }
-    Ok(())
-}
-
-fn scope_start_args(machine_id: &str, pid: i32, caps: &ScopeCaps, slice: &str) -> Vec<String> {
-    let name = scope_name(machine_id);
-
-    // Build the a(sv) property list in busctl's positional encoding:
-    //   <prop-name> <variant-type> <variant-value...>
-    // PIDs is an array of u32 (`au`): "au <count> <elem...>".
-    let mut props: Vec<String> = Vec::new();
-    let mut nprops: u32 = 0;
-
-    props.extend(["PIDs".into(), "au".into(), "1".into(), pid.to_string()]);
-    nprops += 1;
-    props.extend([
-        "Description".into(),
-        "s".into(),
-        format!("smolvm VM {machine_id}"),
-    ]);
-    nprops += 1;
-    props.extend(["Slice".into(), "s".into(), slice.into()]);
-    nprops += 1;
-    if let Some(m) = caps.memory_high_bytes {
-        props.extend(["MemoryHigh".into(), "t".into(), m.to_string()]);
-        nprops += 1;
-    }
-    if let Some(m) = caps.memory_max_bytes {
-        props.extend(["MemoryMax".into(), "t".into(), m.to_string()]);
-        nprops += 1;
-    }
-    if let Some(q) = caps.cpu_quota_usec_per_sec {
-        props.extend(["CPUQuotaPerSecUSec".into(), "t".into(), q.to_string()]);
-        nprops += 1;
-    }
-    if let Some(t) = caps.tasks_max {
-        props.extend(["TasksMax".into(), "t".into(), t.to_string()]);
-        nprops += 1;
-    }
-
-    // StartTransientUnit(name: s, mode: s, properties: a(sv), aux: a(sa(sv))).
-    // mode "fail": error if the unit already exists. A scope whose VM exited
-    // cleanly is GC'd by systemd; a *failed* one is not, and adopt_into_scope
-    // resets it and retries.
-    let mut args: Vec<String> = vec![
-        "call".into(),
-        "org.freedesktop.systemd1".into(),
-        "/org/freedesktop/systemd1".into(),
-        "org.freedesktop.systemd1.Manager".into(),
-        "StartTransientUnit".into(),
-        "ssa(sv)a(sa(sv))".into(),
-        name.clone(),
-        "fail".into(),
-        nprops.to_string(),
-    ];
-    args.extend(props);
-    args.push("0".into()); // empty aux array
-
-    args
+    properties
 }
 
 /// Change the reclaim threshold and hard memory ceiling of an existing VM scope.
@@ -761,42 +605,27 @@ pub fn set_scope_memory_max(
 ) -> Result<()> {
     #[cfg(feature = "deep-runtime")]
     crate::deep_state::require_instance()?;
-    let busctl = busctl_path()
-        .ok_or_else(|| Error::agent("vm scope", "busctl not found; cannot update scope"))?;
-    let name = scope_name(machine_id);
-
-    // SetUnitProperties(name: s, runtime: b, properties: a(sv)).  Runtime=true
-    // keeps the transient scope transient while making the new limit effective
-    // immediately in memory.max.
-    let args = [
-        "call".to_string(),
-        "org.freedesktop.systemd1".to_string(),
-        "/org/freedesktop/systemd1".to_string(),
-        "org.freedesktop.systemd1.Manager".to_string(),
-        "SetUnitProperties".to_string(),
-        "sba(sv)".to_string(),
-        name.clone(),
-        "true".to_string(),
-        "2".to_string(),
-        "MemoryHigh".to_string(),
-        "t".to_string(),
-        memory_high_bytes.to_string(),
-        "MemoryMax".to_string(),
-        "t".to_string(),
-        memory_max_bytes.to_string(),
-    ];
-    let mut cmd = Command::new(&busctl);
-    cmd.args(args);
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(Error::agent(
-            "vm scope",
-            format!("SetUnitProperties {name} failed: {}", stderr.trim()),
-        ));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (machine_id, memory_max_bytes, memory_high_bytes);
+        Err(Error::agent(
+            "VM scope",
+            "systemd is unavailable on this host",
+        ))
     }
-    tracing::debug!(scope = %name, memory_max_bytes, "updated VM scope memory ceiling");
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        let name = scope_name(machine_id);
+        bus::transact(bus::set_properties(
+            &name,
+            &[
+                ("MemoryHigh", Value::from(memory_high_bytes)),
+                ("MemoryMax", Value::from(memory_max_bytes)),
+            ],
+        ))?;
+        tracing::debug!(scope = %name, memory_max_bytes, "updated VM scope memory ceiling");
+        Ok(())
+    }
 }
 
 /// Update the CPU quota of an existing transient VM scope without restarting it.
@@ -816,34 +645,19 @@ pub fn set_scope_cpu_quota(machine_id: &str, usec_per_sec: u64) -> Result<()> {
     if usec_per_sec == 0 {
         return Err(Error::config("CPU quota", "CPU quota must be nonzero"));
     }
-    let busctl = busctl_path()
-        .ok_or_else(|| Error::agent("vm scope", "busctl not found; cannot update CPU quota"))?;
-    let mut cmd = Command::new(busctl);
-    cmd.args([
-        "call",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "SetUnitProperties",
-        "sba(sv)",
-        &scope_name(machine_id),
-        "true",
-        "1",
-        "CPUQuotaPerSecUSec",
-        "t",
-        &usec_per_sec.to_string(),
-    ]);
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if !out.status.success() {
-        return Err(Error::agent(
-            "CPU resize",
-            format!(
-                "scope quota update failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = machine_id;
+        Err(Error::agent(
+            "VM scope",
+            "systemd is unavailable on this host",
+        ))
     }
-    Ok(())
+    #[cfg(target_os = "linux")]
+    bus::transact(bus::set_properties(
+        &scope_name(machine_id),
+        &[("CPUQuotaPerSecUSec", Value::from(usec_per_sec))],
+    ))
 }
 
 /// Stop the scope a failed launch created once its VM process is gone.
@@ -856,62 +670,78 @@ pub fn set_scope_cpu_quota(machine_id: &str, usec_per_sec: u64) -> Result<()> {
 pub fn stop_scope(machine_id: &str) -> Result<()> {
     #[cfg(feature = "deep-runtime")]
     crate::deep_state::require_instance()?;
-    stop_named_scope(&scope_name(machine_id), "replace")
-}
-
-fn stop_named_scope(name: &str, mode: &str) -> Result<()> {
-    let busctl = busctl_path()
-        .ok_or_else(|| Error::agent("vm scope", "busctl not found; cannot stop scope"))?;
-    let mut cmd = Command::new(&busctl);
-    cmd.args(scope_stop_args(name, mode));
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if out.status.success() || scope_already_gone(&out.stderr) {
-        tracing::info!(scope = %name, "stopped VM scope left by a failed launch");
-        return Ok(());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = machine_id;
+        Err(Error::agent(
+            "VM scope",
+            "systemd is unavailable on this host",
+        ))
     }
-    Err(Error::agent(
-        "vm scope",
-        format!(
-            "StopUnit {name} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-    ))
+    #[cfg(target_os = "linux")]
+    bus::transact(async {
+        stop_named_scope(&bus::manager().await?, &scope_name(machine_id), "replace").await
+    })
 }
 
-fn scope_stop_args(name: &str, mode: &str) -> Vec<String> {
-    // StopUnit(name: s, mode: s).
-    [
-        "call",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "StopUnit",
-        "ss",
-        name,
-        mode,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
+#[cfg(target_os = "linux")]
+async fn stop_named_scope(manager: &zbus::Proxy<'_>, name: &str, mode: &str) -> Result<()> {
+    match bus::unit_job(manager, "StopUnit", name, &(name, mode)).await {
+        Ok(Ok(())) => Ok(()),
+        Err(error) if bus::missing(&error) => Ok(()),
+        Ok(Err(error)) => Err(Error::agent("VM scope", error)),
+        Err(error) => Err(bus::failed("StopUnit", error)),
+    }
 }
 
 #[cfg(feature = "deep-runtime")]
-fn managed_scope_matches(properties: &str, machine: &str, name: &str, slice: &str) -> bool {
-    let property = |key| {
-        properties.lines().find_map(|line| {
-            let (field, value) = line.split_once('=')?;
-            (field == key).then_some(value)
+#[derive(Debug, PartialEq, Eq)]
+struct ScopeState {
+    id: String,
+    load: String,
+    active: String,
+    transient: bool,
+    description: String,
+    job: u32,
+    slice: String,
+    group: String,
+}
+
+#[cfg(feature = "deep-runtime")]
+impl ScopeState {
+    fn matches(&self, machine: &str, name: &str, slice: &str) -> bool {
+        self.id == name
+            && self.load == "loaded"
+            && self.transient
+            && self.slice == slice
+            && self.description == format!("smolvm VM {machine}")
+            && matches!(self.active.as_str(), "active" | "inactive" | "failed")
+            && self.job == 0
+            && (self.group.is_empty() || self.group == format!("/{slice}/{name}"))
+    }
+
+    async fn read(manager: &zbus::Proxy<'_>, name: &str) -> zbus::Result<Self> {
+        use zbus::zvariant::OwnedObjectPath;
+        let unit = bus::unit_proxy(manager, name, "org.freedesktop.systemd1.Unit").await?;
+        let scope = zbus::Proxy::new(
+            unit.connection(),
+            unit.destination().clone(),
+            unit.path().clone(),
+            "org.freedesktop.systemd1.Scope",
+        )
+        .await?;
+        let (job, _): (u32, OwnedObjectPath) = unit.get_property("Job").await?;
+        Ok(Self {
+            id: unit.get_property("Id").await?,
+            load: unit.get_property("LoadState").await?,
+            active: unit.get_property("ActiveState").await?,
+            transient: unit.get_property("Transient").await?,
+            description: unit.get_property("Description").await?,
+            job,
+            slice: scope.get_property("Slice").await?,
+            group: scope.get_property("ControlGroup").await?,
         })
-    };
-    let cgroup = format!("/{slice}/{name}");
-    property("Id") == Some(name)
-        && property("LoadState") == Some("loaded")
-        && property("Transient") == Some("yes")
-        && property("Slice") == Some(slice)
-        && property("Description") == Some(format!("smolvm VM {machine}").as_str())
-        && matches!(property("ActiveState"), Some("active" | "inactive" | "failed"))
-        && matches!(property("Job"), None | Some("" | "0"))
-        && property("ControlGroup").is_some_and(|path| path.is_empty() || path == cgroup)
+    }
 }
 
 /// Repair an empty transient scope while the caller holds the launch lock.
@@ -920,46 +750,43 @@ pub(crate) fn stop_empty_managed_scope(machine_id: &str) -> Result<bool> {
     crate::deep_state::require_instance()?;
     let slice = vm_slice()?;
     let name = scope_name(machine_id);
-    let mut cmd = Command::new("systemctl");
-    cmd.args([
-        "show",
-        "--all",
-        "--property=Id,LoadState,Transient,Slice,Description,ActiveState,Job,ControlGroup",
-        &name,
-    ]);
-    let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-    if !out.status.success()
-        || !managed_scope_matches(&String::from_utf8_lossy(&out.stdout), machine_id, &name, slice)
-    {
-        return Ok(false);
+    bus::transact(async {
+        empty_managed_scope(&bus::manager().await?, machine_id, &name, slice).await
+    })
+}
+
+#[cfg(feature = "deep-runtime")]
+async fn empty_managed_scope(
+    manager: &zbus::Proxy<'_>,
+    machine_id: &str,
+    name: &str,
+    slice: &str,
+) -> Result<bool> {
+    match ScopeState::read(manager, name).await {
+        Ok(scope) if scope.matches(machine_id, name, slice) => (),
+        Ok(_) => return Ok(false),
+        Err(error) if bus::missing(&error) => return Ok(false),
+        Err(error) => return Err(bus::failed("scope properties", error)),
     }
     let root = Path::new("/sys/fs/cgroup");
     if !root.join("cgroup.controllers").is_file() {
         return Ok(false);
     }
-    let cgroup = root.join(slice).join(&name);
-    let empty = match std::fs::read_to_string(cgroup.join("cgroup.events")) {
+    let group = root.join(slice).join(name);
+    let empty = match std::fs::read_to_string(group.join("cgroup.events")) {
         Ok(events) => events.lines().any(|line| line == "populated 0"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::symlink_metadata(&cgroup).is_err_and(|error| {
-                error.kind() == std::io::ErrorKind::NotFound
-            })
+            std::fs::symlink_metadata(&group)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         }
         Err(error) => return Err(error.into()),
     };
     if !empty {
         return Ok(false);
     }
-    // A racing job must leave the existing unit alone. StopUnit is asynchronous;
-    // the next dispatch can retry if the empty scope is still unloading.
-    stop_named_scope(&name, "fail")?;
+    // A racing systemd job must leave the existing unit alone.
+    stop_named_scope(manager, name, "fail").await?;
     Ok(true)
-}
-
-/// Whether a unit call failed only because the unit no longer exists.
-fn scope_already_gone(stderr: &[u8]) -> bool {
-    let stderr = String::from_utf8_lossy(stderr);
-    stderr.contains("not loaded") || stderr.contains("NoSuchUnit") || stderr.contains("not found")
 }
 
 /// How many processes are still in a VM's transient scope, or `None` when the
@@ -974,11 +801,22 @@ pub fn scope_process_count(machine_id: &str) -> Option<usize> {
     {
         #[cfg(feature = "deep-runtime")]
         crate::deep_state::instance_id()?;
-        let mut cmd = Command::new("systemctl");
-        cmd.args(["show", "-P", "ControlGroup", &scope_name(machine_id)]);
-        let out = busctl_bounded(cmd, BUSCTL_TIMEOUT).ok()?;
-        let cgroup = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() || cgroup.is_empty() {
+        let cgroup: String = bus::transact(async {
+            let manager = bus::manager().await?;
+            let scope = bus::unit_proxy(
+                &manager,
+                &scope_name(machine_id),
+                "org.freedesktop.systemd1.Scope",
+            )
+            .await
+            .map_err(|e| bus::failed("GetUnit", e))?;
+            scope
+                .get_property("ControlGroup")
+                .await
+                .map_err(|e| bus::failed("ControlGroup", e))
+        })
+        .ok()?;
+        if cgroup.is_empty() {
             return None;
         }
         let cgroup = PathBuf::from(format!("/sys/fs/cgroup{cgroup}"));
@@ -1021,7 +859,7 @@ pub fn scope_process_count(machine_id: &str) -> Option<usize> {
 /// so killing the cgroup is what stops a stuck/crash-looping VM that would
 /// otherwise become an un-deletable orphan (control marks it deleted, the node
 /// keeps running it). Returns `Ok(true)` on a successful kill OR a missing scope
-/// (already gone == teardown done). Non-Linux / no-busctl hosts return `Ok(false)`
+/// (already gone == teardown done). Hosts without systemd return `Ok(false)`
 /// — nothing scope-based to stop; the caller falls back to its pid path.
 pub fn kill_scope(machine_id: &str) -> Result<bool> {
     #[cfg(not(target_os = "linux"))]
@@ -1033,42 +871,24 @@ pub fn kill_scope(machine_id: &str) -> Result<bool> {
     {
         #[cfg(feature = "deep-runtime")]
         crate::deep_state::require_instance()?;
-        let Some(busctl) = busctl_path() else {
+        if !is_available() {
             return Ok(false);
-        };
+        }
         let name = scope_name(machine_id);
-        // KillUnit(name: s, who: s, signal: i): SIGKILL (9) every process in the
-        // scope ("all"). SIGKILL is uncatchable, so a wedged VM dies immediately;
-        // the emptied scope then self-GCs. `ssi` is the busctl arg signature.
-        let mut cmd = Command::new(&busctl);
-        cmd.args([
-            "call",
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "KillUnit",
-            "ssi",
-            &name,
-            "all",
-            "9",
-        ]);
-        let out = busctl_bounded(cmd, BUSCTL_TIMEOUT)?;
-        if out.status.success() {
-            tracing::info!(scope = %name, "SIGKILLed VM transient scope (forced teardown)");
-            return Ok(true);
-        }
-        // A scope that already exited is not loaded — teardown is effectively done.
-        if scope_already_gone(&out.stderr) {
-            tracing::debug!(scope = %name, "scope already gone on kill");
-            return Ok(true);
-        }
-        Err(Error::agent(
-            "vm scope",
-            format!(
-                "KillUnit {name} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ))
+        bus::transact(async {
+            let manager = bus::manager().await?;
+            match manager
+                .call::<_, _, ()>("KillUnit", &(&name, "all", libc::SIGKILL))
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(scope = %name, "SIGKILLed VM transient scope");
+                    Ok(true)
+                }
+                Err(error) if bus::missing(&error) => Ok(true),
+                Err(error) => Err(bus::failed("KillUnit", error)),
+            }
+        })
     }
 }
 
@@ -1076,38 +896,45 @@ pub fn kill_scope(machine_id: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn scope_property_count_matches_every_optional_cap_combination() {
-        for mask in 0..16 {
-            let caps = ScopeCaps {
-                memory_high_bytes: (mask & 1 != 0).then_some(100),
-                memory_max_bytes: (mask & 2 != 0).then_some(200),
-                cpu_quota_usec_per_sec: (mask & 4 != 0).then_some(300),
-                tasks_max: (mask & 8 != 0).then_some(400),
-            };
-            let args = scope_start_args("test", 123, &caps, VM_SLICE);
-            let declared: usize = args[8].parse().unwrap();
-            let mut cursor = 9;
-            for _ in 0..declared {
-                cursor += match args[cursor + 1].as_str() {
-                    "au" => 3 + args[cursor + 2].parse::<usize>().unwrap(),
-                    "s" | "t" => 3,
-                    other => panic!("unexpected variant {other}"),
-                };
-            }
-            assert_eq!(
-                &args[cursor..],
-                &["0"],
-                "mask {mask}: malformed auxiliary array"
-            );
-        }
+    fn scope_properties_encode_pid_slice_and_only_requested_caps() {
+        let caps = ScopeCaps {
+            memory_high_bytes: Some(100),
+            tasks_max: Some(400),
+            ..ScopeCaps::default()
+        };
+        let props = scope_start_properties("test", 123, &caps, VM_SLICE);
+        assert_eq!(
+            props,
+            vec![
+                ("PIDs", Value::from(vec![123u32])),
+                ("Description", Value::from("smolvm VM test")),
+                ("Slice", Value::from(VM_SLICE)),
+                ("MemoryHigh", Value::from(100u64)),
+                ("TasksMax", Value::from(400u64)),
+            ]
+        );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn every_vm_scope_runs_in_the_vm_slice() {
-        let args = scope_start_args("m", 1, &ScopeCaps::default(), VM_SLICE);
-        let at = args.iter().position(|a| a == "Slice").expect("Slice set");
-        assert_eq!(&args[at + 1..at + 3], &["s", VM_SLICE]);
+    fn a_sibling_or_subgroup_does_not_satisfy_exact_boot_scope() {
+        assert!(verify_exact_scope(
+            "0::/vm.slice/child.scope
+",
+            "vm.slice",
+            "child.scope"
+        )
+        .is_ok());
+        for foreign in [
+            "0::/vm.slice/sibling.scope
+",
+            "0::/vm.slice/child.scope/subgroup
+",
+        ] {
+            assert!(verify_exact_scope(foreign, "vm.slice", "child.scope").is_err());
+        }
     }
 
     #[test]
@@ -1144,29 +971,6 @@ mod tests {
         assert!(vm_slice_cpu_mask(&online, 0).is_empty());
         // Gaps in the online list are honored: reserve the two lowest present.
         assert_eq!(vm_slice_cpu_mask(&[0, 2, 9, 10], 2), vec![0, 0b0000_0110]);
-    }
-
-    #[test]
-    fn slice_cpus_args_encode_the_mask_as_a_byte_array() {
-        let args = slice_cpus_args(&[0b1111_1000, 0xff]);
-        assert_eq!(
-            &args[4..],
-            &[
-                "SetUnitProperties",
-                "sba(sv)",
-                VM_SLICE,
-                "true",
-                "1",
-                "AllowedCPUs",
-                "ay",
-                "2",
-                "248",
-                "255"
-            ]
-        );
-        // An empty mask clears any earlier restriction.
-        let cleared = slice_cpus_args(&[]);
-        assert_eq!(&cleared[cleared.len() - 2..], &["ay", "0"]);
     }
 
     #[test]
@@ -1226,39 +1030,6 @@ mod tests {
     }
 
     #[test]
-    fn slice_memory_args_clear_memory_high_with_infinity() {
-        let limits = vm_slice_memory_limits(64 << 30, 8 << 30, None);
-        let args = slice_memory_args(&limits);
-        let at = args.iter().position(|a| a == "MemoryHigh").unwrap();
-        assert_eq!(&args[at + 1..at + 3], &["t", &u64::MAX.to_string()]);
-    }
-
-    #[test]
-    fn slice_memory_args_set_high_and_max_on_the_vm_slice() {
-        let args = slice_memory_args(&VmSliceMemoryLimits {
-            high_bytes: 100,
-            max_bytes: 200,
-            raised_to_current: false,
-        });
-        assert_eq!(
-            &args[4..],
-            &[
-                "SetUnitProperties",
-                "sba(sv)",
-                VM_SLICE,
-                "true",
-                "2",
-                "MemoryHigh",
-                "t",
-                "100",
-                "MemoryMax",
-                "t",
-                "200"
-            ]
-        );
-    }
-
-    #[test]
     fn mem_total_parses_from_meminfo() {
         assert_eq!(
             parse_mem_total_bytes("MemTotal:       16384000 kB\nMemFree: 1 kB\n"),
@@ -1267,104 +1038,85 @@ mod tests {
         assert_eq!(parse_mem_total_bytes("MemFree: 1 kB\n"), None);
     }
 
-    // A wedged busctl (systemd stuck on a dying cgroup) must not pin the thread:
-    // the call is bounded and returns promptly, well under the hang it replaces.
-    #[cfg(unix)]
-    #[test]
-    fn busctl_bounded_kills_a_hung_call() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30"); // stand-in for a busctl call that never returns
-        let start = Instant::now();
-        let out = busctl_bounded(cmd, Duration::from_millis(150));
-        let elapsed = start.elapsed();
-        assert!(
-            out.is_err(),
-            "a call exceeding the bound must error, not hang"
-        );
-        assert!(
-            out.unwrap_err().to_string().contains("timed out"),
-            "the error must identify a timeout"
-        );
-        // Freed in ~the bound, not the child's 30s runtime — a generous ceiling.
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "bounded call took {elapsed:?}; should return near the 150ms bound"
-        );
-    }
-
-    // A fast call returns its real output and status, unaffected by the bound.
-    #[cfg(unix)]
-    #[test]
-    fn busctl_bounded_returns_fast_call_output() {
-        let mut cmd = Command::new("printf");
-        cmd.arg("ok");
-        let out = busctl_bounded(cmd, Duration::from_secs(5)).expect("fast call");
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
-    }
-
-    #[test]
-    fn scope_start_collision_is_recognized() {
-        assert!(scope_start_collided(
-            b"Call failed: Unit smolvm-vm-x.scope was already loaded or has a fragment file."
-        ));
-        assert!(!scope_start_collided(b"Call failed: Access denied"));
-    }
-
-    #[test]
-    fn scope_stop_targets_only_the_named_unit() {
-        assert_eq!(
-            scope_stop_args("smolvm-vm-m.scope", "replace")[4..],
-            ["StopUnit", "ss", "smolvm-vm-m.scope", "replace"]
-        );
-        assert!(scope_already_gone(
-            b"Call failed: Unit smolvm-vm-m.scope not loaded."
-        ));
-        assert!(!scope_already_gone(b"Call failed: Access denied"));
-    }
-
     #[cfg(feature = "deep-runtime")]
     #[test]
     fn managed_scope_repair_requires_exact_unit_and_no_pending_job() {
         let scope = "smolvmdeep-vm-test.scope";
         let slice = "smolvmdeep.slice";
-        let properties = format!("Id={scope}\nLoadState=loaded\nTransient=yes\nSlice={slice}\n\
-            Description=smolvm VM child\nActiveState=active\nJob=0\nControlGroup=/{slice}/{scope}\n");
-        assert!(managed_scope_matches(&properties, "child", scope, slice));
-        for (field, unexpected) in [
-            ("Transient=yes", "Transient=no"),
-            ("Job=0", "Job=10"),
-            ("ActiveState=active", "ActiveState=activating"),
-            ("Description=smolvm VM child", "Description=smolvm VM sibling"),
-            ("ControlGroup=/smolvmdeep.slice", "ControlGroup=/another.slice"),
-        ] {
-            assert!(!managed_scope_matches(&properties.replace(field, unexpected), "child", scope, slice));
-        }
+        let mut state = ScopeState {
+            id: scope.into(),
+            load: "loaded".into(),
+            active: "active".into(),
+            transient: true,
+            description: "smolvm VM child".into(),
+            job: 0,
+            slice: slice.into(),
+            group: format!("/{slice}/{scope}"),
+        };
+        assert!(state.matches("child", scope, slice));
+        assert!(!state.matches("sibling", scope, slice));
+        assert!(!state.matches("child", scope, "foreign.slice"));
+        state.job = 10;
+        assert!(!state.matches("child", scope, slice));
+        state.job = 0;
+        state.active = "activating".into();
+        assert!(!state.matches("child", scope, slice));
+        state.active = "active".into();
+        state.transient = false;
+        assert!(!state.matches("child", scope, slice));
+        state.transient = true;
+        state.group.push_str("/foreign");
+        assert!(!state.matches("child", scope, slice));
     }
 
-    /// A process that exits before systemd moves it leaves an empty scope
-    /// that stays active; stopping it is what removes it.
-    #[cfg(all(target_os = "linux", not(feature = "deep-runtime")))]
+    /// Exercise exact job completion on a real system bus.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root on a systemd host"]
-    fn stop_scope_removes_a_scope_whose_process_exited_before_adoption() {
-        let active = |id: &str| {
-            Command::new("systemctl")
-                .args(["is-active", "--quiet", &scope_name(id)])
-                .status()
-                .is_ok_and(|status| status.success())
-        };
-        let id = format!("scope-test-{}", std::process::id());
-        let mut child = Command::new("true").spawn().unwrap();
-        // Exited but not yet reaped, like a VM process refused at boot.
-        std::thread::sleep(Duration::from_millis(200));
-        adopt_into_scope(&id, child.id() as i32, &ScopeCaps::default()).unwrap();
-        child.wait().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(active(&id), "the empty scope should still be active");
-        stop_scope(&id).unwrap();
-        assert!(!active(&id));
-        stop_scope(&id).unwrap();
+    fn stops_the_exact_scope_through_the_system_bus() {
+        use std::process::Command;
+
+        let id = format!("smolvmbenchb10scope{}", std::process::id());
+        let slice = format!("{id}.slice");
+        let name = format!("{id}.scope");
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let adopted = bus::transact(async {
+            let manager = bus::manager().await?;
+            let properties = scope_start_properties(&id, child.id(), &ScopeCaps::default(), &slice);
+            let aux: [(&str, &[bus::Property<'_>]); 0] = [];
+            bus::unit_job(
+                &manager,
+                "StartTransientUnit",
+                &name,
+                &(&name, "fail", &properties, &aux[..]),
+            )
+            .await
+            .map_err(|error| bus::failed("StartTransientUnit", error))?
+            .map_err(|error| Error::agent("VM scope", error))?;
+            verify_exact_scope(
+                &std::fs::read_to_string(format!("/proc/{}/cgroup", child.id()))?,
+                &slice,
+                &name,
+            )?;
+            if std::fs::read_to_string(format!("/sys/fs/cgroup/{slice}/memory.high"))?.trim()
+                != "max"
+            {
+                return Err(Error::agent(
+                    "VM scope",
+                    "test VM slice has a finite memory.high",
+                ));
+            }
+            stop_named_scope(&manager, &name, "fail").await
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let stopped = bus::transact(async {
+            let manager = bus::manager().await?;
+            stop_named_scope(&manager, &name, "fail").await?;
+            stop_named_scope(&manager, &slice, "fail").await
+        });
+        adopted.unwrap();
+        stopped.unwrap();
     }
 
     #[cfg(not(feature = "deep-runtime"))]

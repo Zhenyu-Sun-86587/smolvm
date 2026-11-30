@@ -49,6 +49,8 @@ mod kernel_mm_anchor_process;
 #[cfg(target_os = "linux")]
 pub mod managed;
 mod machine_migration;
+#[cfg(target_os = "linux")]
+pub mod migration_preparation;
 mod migration_product_volumes;
 #[cfg(target_os = "linux")]
 pub mod boot_environment;

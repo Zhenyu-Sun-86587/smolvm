@@ -425,6 +425,9 @@ impl Client<'_> {
             json!({"serve_instance":serve}),
         )
     }
+    pub fn migration_preparations(&self, serve: &str) -> Result<Vec<crate::migration_preparation::Preparation>, QueryError> {
+        self.call("PendingFencedMigrationLaunches", None, None, json!({"serve_instance":serve}))
+    }
     pub fn submit_state_restore(&self, input: &Submission) -> Result<OperationReceipt, QueryError> {
         self.recover_and_retry(|| {
             self.receipt(

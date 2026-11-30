@@ -4308,6 +4308,7 @@ name = "smolvm"
 version = "1.37.2"
 dependencies = [
  "anyhow",
+ "async-io",
  "async-stream",
  "axum",
  "axum-server",
@@ -4384,6 +4385,7 @@ dependencies = [
  "windows-sys 0.60.2",
  "wiremock",
  "x509-parser",
+ "zbus",
  "zeroize",
  "zstd",
 ]

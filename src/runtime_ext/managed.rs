@@ -3,6 +3,7 @@ use super::boot_environment;
 use crate::agent::KrunFunctions;
 use crate::{deep_state, process, systemd_scope, Error, Result};
 use smolvm_resourced::managed::Plan;
+use smolvm_resourced::migration_preparation::Preparation;
 use smolvm_resourced::native_client::{Client, ExecutionRef};
 use smolvm_resourced::network_client::WorkerNetworkScope;
 use std::collections::{HashMap, HashSet};
@@ -73,6 +74,34 @@ impl LaunchSlots {
     }
 }
 
+struct ParkedLaunch {
+    preparation: Preparation,
+    child: Option<Child>,
+    pid_start: i64,
+}
+
+impl Drop for ParkedLaunch {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Closing stdin lets an inert bootstrap exit even if SIGKILL is
+            // unnecessary. Always reap this Serve process's own child.
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let preparation = self.preparation.clone();
+            let start = self.pid_start;
+            thread::spawn(move || {
+                if child.wait().is_ok() {
+                    if let Ok(Some(lock)) = preparation.try_lock() {
+                        let _ = lock.clear_process(child.id() as i32, start);
+                    }
+                }
+            });
+        }
+    }
+}
+
+type PreparedLaunches = Arc<Mutex<HashMap<String, ParkedLaunch>>>;
+
 static DISPATCH: Once = Once::new();
 pub(super) fn dispatch(socket: PathBuf) {
     DISPATCH.call_once(move || {
@@ -80,6 +109,8 @@ pub(super) fn dispatch(socket: PathBuf) {
             .name("managed-launches".into())
             .spawn(move || {
                 let slots = Arc::new(Mutex::new(LaunchSlots::default()));
+                let preparing = Arc::new(Mutex::new(LaunchSlots::default()));
+                let prepared = PreparedLaunches::default();
                 let (wake, completed) = mpsc::sync_channel(1);
                 let mut next_scan = Instant::now();
                 loop {
@@ -87,9 +118,47 @@ pub(super) fn dispatch(socket: PathBuf) {
                     boot_environment::reap();
                     if let Ok(serve) = deep_state::require_instance() {
                         if let Ok(client) = super::launch::verified_client(&socket) {
+                            let candidates = client.migration_preparations(&serve);
                             if let Ok(plans) = client.managed_pending(&serve) {
                                 let now = Instant::now();
                                 slots.lock().unwrap().begin_scan(now);
+                                if let Ok(candidates) = candidates {
+                                    let live: HashSet<_> = candidates.iter().map(|p| p.operation_id.as_str())
+                                        .chain(plans.iter().map(|p| p.launch.operation_id.as_str())).collect();
+                                    prepared.lock().unwrap().retain(|id, _| live.contains(id.as_str()));
+                                    preparing.lock().unwrap().begin_scan(now);
+                                    for prep in candidates {
+                                        let prepared_now = prepared.lock().unwrap();
+                                        let mut preparing_now = preparing.lock().unwrap();
+                                        if prepared_now.len() + preparing_now.active.len() >= MAX_MANAGED_LAUNCHES {
+                                            break;
+                                        }
+                                        if prepared_now.contains_key(&prep.operation_id)
+                                            || !preparing_now.try_start(&prep.operation_id, now) {
+                                            continue;
+                                        }
+                                        drop(prepared_now);
+                                        drop(preparing_now);
+                                        let prepared = Arc::clone(&prepared);
+                                        let preparing = Arc::clone(&preparing);
+                                        let socket = socket.clone();
+                                        let bundle = client.bundle.to_string();
+                                        let serve = serve.clone();
+                                        let wake = wake.clone();
+                                        thread::spawn(move || {
+                                            let client = Client { socket: &socket, bundle: &bundle };
+                                            let id = prep.operation_id.clone();
+                                            match prepare_launch(&client, &serve, prep, &prepared) {
+                                                Ok(true) => {
+                                                    let _ = wake.try_send(());
+                                                }
+                                                Ok(false) => (),
+                                                Err(error) => tracing::debug!(operation_id=%id,%error,"Fenced migration preparation"),
+                                            }
+                                            preparing.lock().unwrap().complete(id, Instant::now());
+                                        });
+                                    }
+                                }
                                 for plan in plans {
                                     let id = plan.launch.operation_id.clone();
                                     let mut open = slots.lock().unwrap();
@@ -101,12 +170,13 @@ pub(super) fn dispatch(socket: PathBuf) {
                                     }
                                     drop(open);
                                     let slots = Arc::clone(&slots);
+                                    let prepared = Arc::clone(&prepared);
                                     let socket = socket.clone();
                                     let bundle = client.bundle.to_string();
                                     let wake = wake.clone();
                                     thread::spawn(move || {
                                         let client = Client { socket: &socket, bundle: &bundle };
-                                        if let Err(error) = drive(&client, &plan) {
+                                        if let Err(error) = drive(&client, &plan, &prepared) {
                                             tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
                                         }
                                         if slots.lock().unwrap().complete(id, Instant::now()) {
@@ -161,20 +231,18 @@ fn logs_dir() -> Result<PathBuf> {
     Ok(logs)
 }
 
-fn paths(plan: &Plan, logs: &Path) -> Result<(PathBuf, PathBuf, u32, u32)> {
-    let serve = deep_state::require_instance()?;
-    let incarnation = plan
-        .launch
-        .execution
-        .incarnation_id
-        .as_deref()
-        .ok_or_else(|| failed("missing incarnation"))?;
+fn valid_incarnation(incarnation: &str) -> Result<()> {
     if !incarnation
         .strip_prefix("vmm-")
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(failed("invalid registered incarnation identifier"));
     }
+    Ok(())
+}
+
+fn runtime_namespace() -> Result<PathBuf> {
+    let serve = deep_state::require_instance()?;
     // Long deployment state paths can exceed sockaddr_un. Each namespace gets
     // its own root-owned directory under /run; VMMs can only write their leaf.
     let top = Path::new("/run/smolvm-custom");
@@ -183,7 +251,12 @@ fn paths(plan: &Plan, logs: &Path) -> Result<(PathBuf, PathBuf, u32, u32)> {
     directory(&run, 0o711, 0, 0)?;
     let ns = run.join(&serve);
     directory(&ns, 0o711, 0, 0)?;
-    let work = ns.join(incarnation);
+    Ok(ns)
+}
+
+fn paths(incarnation: &str, logs: &Path) -> Result<(PathBuf, PathBuf, u32, u32)> {
+    valid_incarnation(incarnation)?;
+    let work = runtime_namespace()?.join(incarnation);
     let uid_key = logs.join(incarnation);
     directory(&uid_key, 0o700, 0, 0)?;
     deep_state::prepare_uid_registry()?;
@@ -202,25 +275,111 @@ fn paths(plan: &Plan, logs: &Path) -> Result<(PathBuf, PathBuf, u32, u32)> {
     ))
 }
 
-fn drive(client: &Client<'_>, plan: &Plan) -> Result<()> {
-    let launch = &plan.launch;
-    let logs = logs_dir()?;
-    // Serialize the same scope across Serve processes and retry attempts.
-    let scope = systemd_scope::scope_name(&plan.machine.name);
-    let scope_lock = OpenOptions::new()
+fn launch_lock(logs: &Path, scope: &str) -> Result<Option<File>> {
+    let lock = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(logs.join(format!("{scope}.lock")))?;
-    if unsafe { libc::flock(scope_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock {
-            return Ok(());
+            return Ok(None);
         }
         return Err(error.into());
     }
+    Ok(Some(lock))
+}
+
+fn prepare_launch(
+    client: &Client<'_>, serve: &str, preparation: Preparation, prepared: &PreparedLaunches,
+) -> Result<bool> {
+    let logs = logs_dir()?;
+    let scope = systemd_scope::scope_name(&preparation.machine_name);
+    let Some(_launch_lock) = launch_lock(&logs, &scope)? else { return Ok(false) };
+    let Some(lock) = preparation.try_lock()? else { return Ok(false) };
+    // A scan can race an abort or the real target launch. Recheck the live
+    // durable intent while both sides share the preparation lock.
+    if !client.migration_preparations(serve).map_err(failed)?.contains(&preparation) {
+        return Ok(false);
+    }
+    valid_incarnation(&preparation.incarnation_id)?;
+    runtime_namespace()?;
+    let log = logs.join(format!("{}.log", preparation.incarnation_id));
+    let mut child = spawn_scoped(&preparation.operation_id, &preparation.machine_name,
+        preparation.cpus, preparation.memory_mib, &log)?;
+    let pid_start = match lock.record(child.id() as i32) {
+        Ok(start) => start,
+        Err(error) => {
+            discard_child(&mut child, &preparation.machine_name);
+            return Err(error.into());
+        }
+    };
+    let parked = ParkedLaunch { preparation, child: Some(child), pid_start };
+    tracing::info!(operation_id=%parked.preparation.operation_id, "Fenced migration bootstrap parked");
+    // Publish while holding the same launch lock the consumer uses.
+    prepared.lock().unwrap().insert(parked.preparation.operation_id.clone(), parked);
+    Ok(true)
+}
+
+fn spawn_scoped(operation: &str, machine: &str, cpus: u8, memory_mib: u32, log: &Path) -> Result<Child> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log)?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("_boot-managed")
+        .stdin(Stdio::piped())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .env("SMOLVM_FORKABLE", "1");
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| {
+            k.starts_with("SMOLVM_RESTORE")
+                || k.starts_with("SMOLVM_SNAPSHOT")
+                || k == "SMOLVM_DEEP_ENROLL_FD"
+        }) {
+            cmd.env_remove(key);
+        }
+    }
+    let spawning = Instant::now();
+    let mut child = cmd.spawn()?;
+    let mib = u64::from(memory_mib);
+    let caps = systemd_scope::ScopeCaps {
+        memory_max_bytes: Some((mib + 256) << 20),
+        memory_high_bytes: Some((mib + 192) << 20),
+        cpu_quota_usec_per_sec: Some(u64::from(cpus) * 1_000_000),
+        tasks_max: Some(256),
+    };
+    if let Err(error) = systemd_scope::adopt_managed_scope(machine, &mut child, &caps) {
+        discard_child(&mut child, machine);
+        return Err(error);
+    }
+    tracing::info!(operation_id=%operation, machine=%machine,
+        spawn_to_scope_ready_us=spawning.elapsed().as_micros() as u64, "Managed launch scope ready");
+    Ok(child)
+}
+
+fn discard_child(child: &mut Child, machine: &str) {
+    drop(child.stdin.take());
+    let _ = child.kill();
+    if child.wait().is_ok() {
+        if let Err(error) = systemd_scope::stop_empty_managed_scope(machine) {
+            tracing::warn!(%machine, %error, "Empty managed scope cleanup");
+        }
+    }
+}
+
+fn drive(client: &Client<'_>, plan: &Plan, prepared: &PreparedLaunches) -> Result<()> {
+    let launch = &plan.launch;
+    let logs = logs_dir()?;
+    // Serialize the same scope across Serve processes and retry attempts.
+    let scope = systemd_scope::scope_name(&plan.machine.name);
+    let Some(_scope_lock) = launch_lock(&logs, &scope)? else { return Ok(()) };
     let binding = client
         .binding(&launch.execution.instance_id)
         .map_err(failed)?;
@@ -258,7 +417,8 @@ fn drive(client: &Client<'_>, plan: &Plan) -> Result<()> {
     } else if binding.expected() != launch.execution {
         return Err(failed("active incarnation differs from pending launch"));
     }
-    let (control, log, uid, gid) = paths(plan, &logs)?;
+    let incarnation = launch.execution.incarnation_id.as_deref().ok_or_else(|| failed("missing incarnation"))?;
+    let (control, log, uid, gid) = paths(incarnation, &logs)?;
     let mut child = None;
     if binding.incarnation_id.is_none() {
         let prior = binding.expected();
@@ -277,40 +437,52 @@ fn drive(client: &Client<'_>, plan: &Plan) -> Result<()> {
                 return Err(failed(error));
             }
         };
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(log)?;
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("_boot-managed")
-            .stdin(Stdio::piped())
-            .stdout(file.try_clone()?)
-            .stderr(file)
-            .env("SMOLVM_FORKABLE", "1");
-        for (key, _) in std::env::vars_os() {
-            if key.to_str().is_some_and(|k| {
-                k.starts_with("SMOLVM_RESTORE")
-                    || k.starts_with("SMOLVM_SNAPSHOT")
-                    || k == "SMOLVM_DEEP_ENROLL_FD"
-            }) {
-                cmd.env_remove(key);
+        let preparation = prepared.lock().unwrap().get(&launch.operation_id)
+            .map(|parked| parked.preparation.clone());
+        let prep_lock = if let Some(preparation) = &preparation {
+            let Some(lock) = preparation.try_lock()? else {
+                // The abort path holds this lock only long enough to fence.
+                return Ok(());
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        let mut prepared_child = None;
+        if let Some(mut parked) = prepared.lock().unwrap().remove(&launch.operation_id) {
+            let candidate = Preparation {
+                operation_id: launch.operation_id.clone(),
+                request_digest: launch.request_digest.clone(),
+                instance_id: launch.execution.instance_id.clone(),
+                incarnation_id: incarnation.into(),
+                execution_epoch: launch.execution.execution_epoch,
+                machine_name: plan.machine.name.clone(),
+                cpus: plan.machine.cpus,
+                memory_mib: plan.machine.memory_mib,
+            };
+            let valid = parked.preparation == candidate
+                && systemd_scope::verify_managed_adoption(&plan.machine.name, parked.child.as_mut().unwrap()).is_ok();
+            if valid {
+                prepared_child = parked.child.take();
+                tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
+            } else {
+                discard_child(&mut parked.child.take().unwrap(), &plan.machine.name);
+                prep_lock.as_ref().unwrap().clear()?;
             }
         }
-        let mut proc = cmd.spawn()?;
+        let mut proc = match prepared_child {
+            Some(child) => child,
+            None => spawn_scoped(&launch.operation_id, &plan.machine.name,
+                plan.machine.cpus, plan.machine.memory_mib, &log)?,
+        };
         let setup = (|| -> Result<()> {
             let pid = proc.id() as i32;
-            let mib = u64::from(plan.machine.memory_mib);
-            let caps = systemd_scope::ScopeCaps {
-                memory_max_bytes: Some((mib + 256) << 20),
-                memory_high_bytes: Some((mib + 192) << 20),
-                cpu_quota_usec_per_sec: Some(u64::from(plan.machine.cpus) * 1_000_000),
-                tasks_max: Some(256),
-            };
-            systemd_scope::adopt_managed_scope(&plan.machine.name, pid, &caps)?;
-            systemd_scope::wait_for_managed_adoption(&plan.machine.name, &mut proc)?;
             let permit = client.issue_permit(launch, pid, uid).map_err(failed)?;
+            if let Some(lock) = &prep_lock {
+                // Worker now has an exact launch claim for this PID. The
+                // parked process marker no longer owns its lifecycle.
+                lock.clear()?;
+            }
             let boot = Boot {
                 plan: plan.clone(),
                 worker: client.socket.into(),
@@ -338,10 +510,9 @@ fn drive(client: &Client<'_>, plan: &Plan) -> Result<()> {
             Ok(result?)
         })();
         if let Err(e) = setup {
-            drop(proc.stdin.take());
-            let _ = proc.kill();
-            if proc.wait().is_ok() {
-                repair_empty_scope(plan);
+            discard_child(&mut proc, &plan.machine.name);
+            if let Some(lock) = &prep_lock {
+                let _ = lock.clear();
             }
             return Err(e);
         }
