@@ -2591,7 +2591,7 @@ impl crate::worker::Worker {
                         return Err(fenced("preflight replay changed the original source inspection"));
                     }
                     if phase == "reserved" && (!self.precopy_target.has_ram(&input.ticket().id) ||
-                        !crate::migration_preparation::ready(&self.catalog, &input.ticket().id, &self.boot)?) {
+                        !crate::migration_preparation::ready(&self.catalog, &input.op(), &self.boot)?) {
                         return if self.precopy_target.has_ram(&input.ticket().id) {
                             Err(pending("waiting for the target KVM to register its stopped memory"))
                         } else {
@@ -3404,13 +3404,15 @@ mod tests {
             .unwrap_err().code, "E_CAPTURE_LOST");
         catalog.db.execute(
             "INSERT INTO machine_migration_receipts VALUES(?,'target_kvm',?)",
-            params![input.ticket().id, json!({"boot":"boot","pid":7,"start":8}).to_string()],
+            params![input.ticket().id, json!({"boot":"boot","pid":7,"start":8,"ready":true}).to_string()],
         ).unwrap();
+        assert_eq!(migration_preparation::pending(&catalog, serve, bundle).unwrap(), [recipe.clone()]);
         assert!(migration_preparation::require_process(&catalog, &recipe.operation_id, "boot", 7, 8).is_ok());
         for (boot, pid, start) in [("other", 7, 8), ("boot", 9, 8), ("boot", 7, 9)] {
             assert_eq!(migration_preparation::require_process(&catalog, &recipe.operation_id, boot, pid, start)
                 .unwrap_err().code, "E_CAPTURE_LOST");
         }
+        catalog.db.execute("DELETE FROM machine_migration_receipts WHERE step='target_kvm'", []).unwrap();
         catalog.db.execute("UPDATE machine_migration_prewarms SET reserved_until=0", []).unwrap();
         assert!(migration_preparation::pending(&catalog, serve, bundle).unwrap().is_empty());
         catalog.db.execute("UPDATE machine_migration_prewarms SET reserved_until=unixepoch()+60", []).unwrap();

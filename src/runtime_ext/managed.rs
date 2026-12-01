@@ -113,7 +113,6 @@ impl LaunchSlots {
 struct ParkedLaunch {
     preparation: Preparation,
     child: Option<Child>,
-    pid_start: i64,
     ids: (u32, u32),
 }
 
@@ -124,15 +123,7 @@ impl Drop for ParkedLaunch {
             // unnecessary. Always reap this Serve process's own child.
             drop(child.stdin.take());
             let _ = child.kill();
-            let preparation = self.preparation.clone();
-            let start = self.pid_start;
-            thread::spawn(move || {
-                if child.wait().is_ok() {
-                    if let Ok(Some(lock)) = preparation.try_lock() {
-                        let _ = lock.clear_process(child.id() as i32, start);
-                    }
-                }
-            });
+            thread::spawn(move || { let _ = child.wait(); });
         }
     }
 }
@@ -521,9 +512,7 @@ fn prepare_launch(
 ) -> Result<bool> {
     let scope = host.scope(&preparation.machine_name);
     let Some(_launch_lock) = launch_lock(&host.logs, &scope)? else { return Ok(false) };
-    let Some(lock) = preparation.try_lock()? else { return Ok(false) };
-    // A scan can race an abort or the real target launch. Recheck the live
-    // durable intent while both sides share the preparation lock.
+    // Only the Worker can claim the boot PID for this durable intent.
     if !client.migration_preparations(&host.serve).map_err(failed)?.contains(&preparation) {
         return Ok(false);
     }
@@ -533,16 +522,10 @@ fn prepare_launch(
     let (uid, gid) = prepare_workdir(&work, &host.logs.join(&preparation.incarnation_id))?;
     let mut child = spawn_scoped(&preparation.operation_id, &preparation.machine_name, &scope,
         preparation.cpus, preparation.memory_mib, &log, true)?;
-    let pid_start = match lock.record(child.id() as i32) {
-        Ok(start) => start,
-        Err(error) => {
-            discard_child(&mut child, &preparation.machine_name, &scope);
-            return Err(error.into());
-        }
-    };
     let preboot = BootFrame::Prepare(Preboot { preparation: preparation.clone(), uid, gid, scope: scope.clone() });
     let mut stdout = child.stdout.take().ok_or_else(|| failed("lost preparation readiness channel"))?;
     let result = (|| -> Result<_> {
+        client.confirm_migration_kvm(&preparation, child.id(), false).map_err(failed)?;
         write_boot(child.stdin.as_mut().ok_or_else(|| failed("lost preparation input"))?, &preboot)?;
         let mut fd = [poll_fd(stdout.as_raw_fd(), libc::POLLIN)];
         if !poll_until(&mut fd, Some(Instant::now() + Duration::from_secs(10)))? {
@@ -553,17 +536,16 @@ fn prepare_launch(
         if ready != [1] {
             return Err(failed("invalid target KVM readiness"));
         }
-        client.confirm_migration_kvm(&preparation).map_err(failed)?;
+        client.confirm_migration_kvm(&preparation, child.id(), true).map_err(failed)?;
         Ok(())
     })();
     if let Err(error) = result {
         discard_child(&mut child, &preparation.machine_name, &scope);
-        lock.clear()?;
         return Err(error);
     }
     let log = OpenOptions::new().append(true).custom_flags(libc::O_NOFOLLOW).open(log)?;
     thread::spawn(move || { let _ = std::io::copy(&mut stdout, &mut &log); });
-    let parked = ParkedLaunch { preparation, child: Some(child), pid_start, ids: (uid, gid) };
+    let parked = ParkedLaunch { preparation, child: Some(child), ids: (uid, gid) };
     tracing::info!(operation_id=%parked.preparation.operation_id, "Fenced migration bootstrap parked");
     // Publish while holding the same launch lock the consumer uses.
     prepared.lock().unwrap().insert(parked.preparation.operation_id.clone(), parked);
@@ -653,21 +635,19 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
         }
     }
 
-    let (parked, prep_lock) = if let Some(preparation) = preparation {
-        let Some(lock) = preparation.try_lock()? else { return Ok(()) };
+    let parked = if let Some(preparation) = preparation {
         let Some(mut parked) = prepared.lock().unwrap().remove(&launch.operation_id) else {
             return abort_launch(client, plan, &scope, prior);
         };
         let mut child = parked.child.take().unwrap();
         if &parked.preparation != preparation || systemd_scope::verify_managed_adoption(&scope, &mut child).is_err() {
             discard_child(&mut child, machine, &scope);
-            lock.clear()?;
             return abort_launch(client, plan, &scope, prior);
         }
         tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
-        (Some((child, parked.ids)), Some(lock))
+        Some((child, parked.ids))
     } else {
-        (None, None)
+        None
     };
 
     let prepare = || -> Result<_> {
@@ -717,9 +697,6 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
                 return Err(failed(error));
             }
         };
-        if let Some(lock) = &prep_lock {
-            lock.clear()?; // The Worker now owns the exact launch claim.
-        }
         let boot = Boot {
             plan: plan.clone(), worker: client.socket.into(), bundle: client.bundle.into(),
             permit, control: control.clone(), helper: super::launch::measured_helper()?,
@@ -735,12 +712,8 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
     })();
     if let Err(error) = startup {
         discard_child(&mut proc, machine, &scope);
-        if let Some(lock) = &prep_lock {
-            let _ = lock.clear();
-        }
         return Err(error);
     }
-    drop(prep_lock);
     let (socket, bundle) = (client.socket.to_owned(), client.bundle.to_owned());
     let (launch, machine, logs) = (launch.clone(), machine.clone(), host.logs.clone());
     thread::spawn(move || {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const HEADER_LIMIT: usize = 32 << 20;
 const MEMBER_LIMIT: u64 = 5 << 40;
+const DISK_FRAME: usize = 64 << 10;
 const PREFIX: &str = ".receive-";
 
 fn invalid(error: impl ToString) -> Fault {
@@ -171,6 +172,7 @@ pub(super) fn receive_with_precopy(
     let mut precopy_reused_chunks = 0usize;
     let mut precopy_reused_bytes = 0u64;
     let mut buffer = vec![0u8; 256 << 10];
+    let zeros = vec![0u8; DISK_FRAME];
     let mut stamps = Vec::with_capacity(members.len());
     for member in &members {
         let target = stage.path().join(&member.name);
@@ -210,20 +212,27 @@ pub(super) fn receive_with_precopy(
             .map_err(invalid)?;
         let (mut remaining, mut digest) = (member.bytes, Sha256::new());
         let sparse = member.name.starts_with("blocks/");
+        let max = if sparse { DISK_FRAME } else { buffer.len() };
         while remaining > 0 {
-            let length = remaining.min(buffer.len() as u64) as usize;
-            let chunk = &mut buffer[..length];
-            stream.read_exact(chunk).map_err(invalid)?;
-            digest.update(&*chunk);
-            if sparse && chunk.iter().all(|byte| *byte == 0) {
-                out.seek(SeekFrom::Current(length as i64))
-                    .map_err(invalid)?;
-            } else {
-                crate::admission::require_storage_write(&out, length as u64)?;
-                out.write_all(chunk).map_err(invalid)?;
-                written = written
-                    .checked_add(length as u64)
-                    .ok_or_else(|| invalid("stream size overflow"))?;
+            let length = remaining.min(max as u64) as usize;
+            let mut marker = [1];
+            if sparse {
+                stream.read_exact(&mut marker).map_err(invalid)?;
+            }
+            match marker[0] {
+                0 => {
+                    digest.update(&zeros[..length]);
+                    out.seek(SeekFrom::Current(length as i64)).map_err(invalid)?;
+                }
+                1 => {
+                    let chunk = &mut buffer[..length];
+                    stream.read_exact(chunk).map_err(invalid)?;
+                    digest.update(&*chunk);
+                    crate::admission::require_storage_write(&out, length as u64)?;
+                    out.write_all(chunk).map_err(invalid)?;
+                    written = written.checked_add(length as u64).ok_or_else(|| invalid("stream size overflow"))?;
+                }
+                _ => return Err(invalid("invalid sparse disk frame")),
             }
             remaining -= length as u64;
         }
@@ -274,7 +283,12 @@ mod tests {
             .write_all(&(header.len() as u32).to_be_bytes())
             .unwrap();
         writer.write_all(&header).unwrap();
-        writer.write_all(disk).unwrap();
+        if disk.iter().all(|byte| *byte == 0) {
+            writer.write_all(&[0]).unwrap();
+        } else {
+            writer.write_all(&[1]).unwrap();
+            writer.write_all(disk).unwrap();
+        }
         writer.write_all(native).unwrap();
         writer.write_all(end).unwrap();
         drop(writer);

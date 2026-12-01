@@ -969,7 +969,7 @@ impl crate::worker::Worker {
             ));
         }
         if !matches!(state(&self.catalog, &input)?, Some((phase, None)) if phase == "reserved")
-            || !crate::migration_preparation::ready(&self.catalog, &ticket.id, &self.boot)? {
+            || !crate::migration_preparation::ready(&self.catalog, &super::native_id(&ticket.id, "target"), &self.boot)? {
             return Err(fenced("target migration has no prepared KVM and open precopy reservation"));
         }
         let mut stream = unix_stream_from_fd(descriptors.into_iter().next().unwrap())?;
