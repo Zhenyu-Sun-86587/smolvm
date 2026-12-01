@@ -247,7 +247,8 @@ fn recovery_settles_the_original_lost_cut_across_boot_without_launching() {
     assert!(helper.0.try_wait().unwrap().is_none(), "must not signal an earlier boot's PID");
     crate::managed_fork::Actor::new(crate::capture_wake::Wake::new().unwrap())
         .tick(&mut catalog, &fs::File::open(tmp.path()).unwrap(), &mut crate::escrow::Escrow::default(),
-            &mut std::collections::HashMap::new(), "boot-b")
+            &mut std::collections::HashMap::new(),
+            &mut crate::statepoints::StatePoints::new(tmp.path().to_path_buf()), "boot-b")
         .unwrap();
     assert_eq!(catalog.resource("cut").unwrap()["state"], "lost");
     let operation = catalog.operation("op").unwrap();

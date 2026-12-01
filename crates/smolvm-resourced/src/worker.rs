@@ -3216,7 +3216,7 @@ fn serve(
     crate::kernel_mm_anchor::reconcile(&worker.catalog)
         .map_err(|fault| io::Error::other(fault.message))?;
     worker
-        .reconcile_statepoints()
+        .reconcile_captures()
         .map_err(|fault| io::Error::other(fault.message))?;
 
     let socket = ipc::new_socket()?;
