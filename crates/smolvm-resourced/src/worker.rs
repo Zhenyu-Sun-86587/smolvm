@@ -872,29 +872,22 @@ impl Worker {
                 });
             }
             "AcquireManagedKernelCow" => return self.acquire_managed_kernel_cow(request, peer),
-            "PrepareManagedForkAuthority" | "AcquireManagedForkAuthority" => {
+            "AcquireManagedForkAuthority" => {
                 let execution = self.authenticated_execution(request, peer)?;
                 let op = self.catalog.active_operation(request)?;
                 let input = match crate::managed_state_restore::plan(&self.catalog, &op)? {
                     Some(restore) => crate::managed_state_restore::activation_input(&self.catalog, &op, &restore)?,
                     None => crate::managed_fork::activation_input(&self.catalog, &op)?,
                 };
-                let prepared = self.activation.prepare(
-                    &self.catalog,
-                    &execution,
-                    &request.derived("PrepareTargetActivation", input)
+                let (record, descriptors) = self.activation.acquire(
+                    &self.catalog, &execution, request, input,
                 )?;
-                if request.method == "PrepareManagedForkAuthority" {
-                    return Ok(json!(prepared).into());
-                }
-                let (record, authority) = self.activation.private_offer(prepared)?;
-                let event = self.activation.duplicate_event(&record)?;
                 return Ok(Reply {
                     table: ["target_authority", "target_event"].into_iter().enumerate()
                         .map(|(index, role)| ipc::FdEntry {
                             index, resource_id: execution.incarnation_id.clone(), role: role.into(),
                         }).collect(),
-                    result: json!(record), descriptors: vec![authority, event], delivered: None,
+                    result: json!(record), descriptors: descriptors.into(), delivered: None,
                 });
             }
             "AckBootEnvironment" => {
@@ -991,21 +984,6 @@ impl Worker {
                     &execution,
                     descriptors,
                 )
-            }
-            "AcquireTargetAuthority" => {
-                let execution = self.authenticated_execution(request, peer)?;
-                let (record, descriptor) =
-                    self.activation.offer(&self.catalog, &execution, request)?;
-                return Ok(Reply {
-                    table: vec![ipc::FdEntry {
-                        index: 0,
-                        resource_id: execution.incarnation_id,
-                        role: "target_authority".to_owned(),
-                    }],
-                    result: json!(record),
-                    descriptors: vec![descriptor],
-                    delivered: None,
-                });
             }
             "AcquireNetworkAttachment" => {
                 let execution = self.authenticated_execution(request, peer)?;
@@ -1397,75 +1375,8 @@ impl Worker {
                 if request.method=="StopCommit" {self.stop_statepoint(request)} else {self.abort_statepoint(request)}
             },
             "ProgressManagedForkTarget" => {
-                const IMMEDIATE_ACTIVATION_BUDGET: Duration = Duration::from_millis(20);
-                let execution = self.scoped_execution(request)?;
-                self.verify_registered_handle(&execution)?;
-                let op = self.catalog.active_operation(request)?;
-                let durable = crate::managed_state_restore::plan(&self.catalog, &op)?.is_some();
-                if !durable && crate::managed_fork::restore(&self.catalog, &op.operation_id)?.is_none() {
-                    return Err(Fault::invalid("missing managed target"));
-                }
-                if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
-                    return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
-                }
-                let start = Instant::now();
-                let record = self.activation.current(&self.catalog, &execution, request)?;
-                let outcome = match record.phase.as_str() {
-                    "offered" => {
-                        let frame = if durable {
-                            crate::managed_state_restore::identity_frame(&self.catalog, &op, &record)?
-                        } else {
-                            crate::managed_fork::identity_frame(&self.catalog, &op, &record)?
-                        };
-                        self.activation.begin(
-                            &self.catalog,
-                            &execution,
-                            &request.derived(
-                                "BeginTargetIdentity",
-                                json!({"frame_hex":frame,"expected_revision":record.revision}),
-                            ),
-                        )?
-                    }
-                    "applying" | "policy_armed" | "committing" => self.activation.poll(
-                        &self.catalog,
-                        &self.network,
-                        &execution,
-                        request,
-                        || self.verify_live_execution(&execution),
-                    )?,
-                    "identity_ready" | "released" | "failed_held" => record,
-                    _ => {
-                        return Err(Fault::new(
-                            "E_FENCE_UNPROVEN",
-                            "target has no releasable scoped authority",
-                        ))
-                    }
-                };
-                // A durable identity-ready receipt can authorize the next
-                // local step immediately. Applying and releasing still wait
-                // for the measured VMM, and migration waits for its owner CAS.
-                let outcome = if outcome.phase == "identity_ready"
-                    && start.elapsed() < IMMEDIATE_ACTIVATION_BUDGET
-                    && !crate::network_transfer::awaiting_owner(&self.catalog, &op.operation_id)?
-                    && !crate::machine_migration::requires_owner(&self.catalog, &op.operation_id)?
-                {
-                    if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
-                        return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
-                    }
-                    self.activation.commit(
-                        &self.catalog,
-                        &self.network,
-                        &execution,
-                        &request.derived(
-                            "CommitActivation",
-                            json!({"expected_revision":outcome.revision}),
-                        ),
-                        || self.verify_live_execution(&execution),
-                    )?
-                } else {
-                    outcome
-                };
-                Ok(json!({"phase":outcome.phase,"execution":execution}))
+                let phase = self.progress_managed_target(request)?;
+                Ok(json!({"phase":phase,"execution":request.scope()?.2}))
             }
             "SubmitManagedFork" | "SubmitManagedStatePoint" => {
                 #[derive(serde::Deserialize)]
@@ -1600,47 +1511,6 @@ impl Worker {
             "ReleaseNetworkReservation" => Ok(json!(self
                 .catalog
                 .release_network_reservation(request, &request.payload()?)?)),
-            "QueryTargetActivation" => {
-                let execution = self.scoped_execution(request)?;
-                Ok(json!(self.activation.current(
-                    &self.catalog,
-                    &execution,
-                    request
-                )?))
-            }
-            "PrepareTargetActivation"
-            | "BeginTargetIdentity"
-            | "PollTargetIdentity"
-            | "CommitActivation" => {
-                let execution = self.scoped_execution(request)?;
-                self.verify_live_execution(&execution)?;
-                let record = match request.method.as_str() {
-                    "PrepareTargetActivation" => {
-                        self.activation
-                            .prepare(&self.catalog, &execution, request)?
-                    }
-                    "BeginTargetIdentity" => {
-                        self.activation.begin(&self.catalog, &execution, request)?
-                    }
-                    "PollTargetIdentity" => self.activation.poll(
-                        &self.catalog,
-                        &self.network,
-                        &execution,
-                        request,
-                        || self.verify_live_execution(&execution),
-                    )?,
-                    "CommitActivation" => self.activation.commit(
-                        &self.catalog,
-                        &self.network,
-                        &execution,
-                        request,
-                        || self.verify_live_execution(&execution),
-                    )?,
-                    _ => unreachable!(),
-                };
-                self.verify_live_execution(&execution)?;
-                Ok(json!(record))
-            }
             "PrepareTransfer" | "CheckReady" | "CommitTransfer" | "AbortTransfer" => {
                 let execution = self.scoped_execution(request)?;
                 let catalog = &self.catalog;
@@ -1799,41 +1669,7 @@ impl Worker {
             }
             "FinishOperation" => {
                 let outcome: Finish = request.payload()?;
-                let operation =
-                    self.catalog
-                        .finish(request, outcome.abort, outcome.expected_revision)?;
-                self.catalog.capture_wakeup |= operation.kind == "restore_target";
-                if operation.launches_execution() {
-                    self.lifecycle_requested |= self.catalog.db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND origin='wake' AND stage IN ('running','dispatching'))",
-                        [&operation.operation_id], |row| row.get::<_,bool>(0),
-                    )?;
-                }
-                if operation.launches_execution() && operation.phase == "COMPLETED" {
-                    if let Some(incarnation) = operation.execution.as_ref().and_then(|ref_| ref_.incarnation_id.as_ref()) {
-                        if let Some(proof) = self.launch_observations.get_mut(incarnation) {
-                            if operation.kind == "restore_target" {
-                                // Finish checked the released activation and its endpoints and writers.
-                                proof["inventory"]["source_disposition"] = json!("RUNNING");
-                            }
-                            // Fork admission requires a completed managed source. The inventory
-                            // taken during BindNativeControl cannot attest that boundary by itself.
-                            if let (Ok(inventory), Ok(execution)) = (
-                                serde_json::from_value(proof["inventory"].clone()), self.catalog.execution(incarnation),
-                            ) {
-                                if let Ok(evidence) = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory) {
-                                    proof["memory_fork"] = evidence;
-                                }
-                            }
-                        }
-                        if operation.kind == "restore_target" {
-                            self.activation.forget_operation(&operation.operation_id);
-                        }
-                    }
-                }
-                self.permits
-                    .retain(|_, permit| permit.operation != operation.operation_id);
-                Ok(json!(operation))
+                Ok(json!(self.finish_operation(request, outcome.abort, outcome.expected_revision)?))
             }
             "IssueLaunchPermit" => self.issue_permit(request),
             "QueryExecution" => Ok(json!(self.scoped_execution(request)?)),
@@ -2119,6 +1955,154 @@ impl Worker {
         Ok(
             json!({"execution":execution,"network_state":"closed","network_enforcement_observed":false}),
         )
+    }
+
+    pub(crate) fn progress_managed_target(&mut self, request: &Request) -> Result<String> {
+        let (route, bundle, expected) = request.scope()?;
+        let op = self.catalog.matching_operation(request)?;
+        if op.phase == "COMPLETED" && op.kind == "restore_target" {
+            let execution = self.catalog.activation(&op.operation_id)?;
+            if execution.phase == "released" && execution.binding.execution.route_id == route
+                && execution.binding.execution.bundle_digest == bundle
+                && execution.binding.execution.instance_id == expected.instance_id
+                && Some(&execution.binding.execution.incarnation_id) == expected.incarnation_id.as_ref()
+                && execution.binding.execution.epoch == expected.execution_epoch
+            {
+                return Ok(execution.phase);
+            }
+            return Err(stale_execution());
+        }
+        let execution = self.scoped_execution(request)?;
+        self.verify_registered_handle(&execution)?;
+        let op = self.catalog.active_operation(request)?;
+        let durable = crate::managed_state_restore::plan(&self.catalog, &op)?.is_some();
+        if !durable && crate::managed_fork::restore(&self.catalog, &op.operation_id)?.is_none() {
+            return Err(Fault::invalid("missing managed target"));
+        }
+        if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
+            return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
+        }
+        let record = self.activation.current(&self.catalog, &execution, request)?;
+        let outcome = match record.phase.as_str() {
+            "offered" => {
+                let frame = if durable {
+                    crate::managed_state_restore::identity_frame(&self.catalog, &op, &record)?
+                } else {
+                    crate::managed_fork::identity_frame(&self.catalog, &op, &record)?
+                };
+                self.activation.begin(
+                    &self.catalog,
+                    &execution,
+                    record,
+                    &frame,
+                )?
+            }
+            "applying" | "policy_armed" | "committing" => self.activation.poll(
+                &self.catalog,
+                &self.network,
+                &execution,
+                request,
+                || self.verify_live_execution(&execution),
+            )?,
+            "identity_ready" | "released" | "failed_held" => record,
+            _ => {
+                return Err(Fault::new(
+                    "E_FENCE_UNPROVEN",
+                    "target has no releasable scoped authority",
+                ))
+            }
+        };
+        // A durable identity-ready receipt can authorize the next
+        // local step immediately. Applying and releasing still wait
+        // for the measured VMM, and migration waits for its owner CAS.
+        let revision = match outcome.phase.as_str() {
+            "identity_ready" => Some(outcome.revision),
+            "committing" | "policy_armed" => outcome.commit_revision,
+            _ => None,
+        };
+        let may_commit = revision.is_some()
+            && !crate::network_transfer::awaiting_owner(&self.catalog, &op.operation_id)?
+            && !crate::machine_migration::requires_owner(&self.catalog, &op.operation_id)?;
+        let outcome = if let Some(revision) = revision.filter(|_| may_commit) {
+            if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
+                return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
+            }
+            self.activation.commit(
+                &self.catalog,
+                &self.network,
+                &execution,
+                request, revision,
+                || self.verify_live_execution(&execution),
+            )?
+        } else {
+            outcome
+        };
+        if outcome.phase == "released" {
+            self.verify_live_execution(&execution)?;
+            self.finish_operation(request, false, op.revision)?;
+            eprintln!("resourced activation operation={} phase=worker_complete unix_ms={}",
+                op.operation_id, crate::boot_environment::wall_ms());
+        }
+        Ok(outcome.phase)
+    }
+
+    fn finish_operation(&mut self, request: &Request, abort: bool, revision: i64) -> Result<crate::catalog::Operation> {
+        let operation =
+            self.catalog
+                .finish(request, abort, revision)?;
+        self.catalog.capture_wakeup |= operation.kind == "restore_target";
+        if operation.launches_execution() {
+            self.lifecycle_requested |= self.catalog.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND origin='wake' AND stage IN ('running','dispatching'))",
+                [&operation.operation_id], |row| row.get::<_,bool>(0),
+            )?;
+        }
+        if operation.launches_execution() && operation.phase == "COMPLETED" {
+            if let Some(incarnation) = operation.execution.as_ref().and_then(|ref_| ref_.incarnation_id.as_ref()) {
+                if let Some(proof) = self.launch_observations.get_mut(incarnation) {
+                    if operation.kind == "restore_target" {
+                        // Finish checked the released activation and its endpoints and writers.
+                        proof["inventory"]["source_disposition"] = json!("RUNNING");
+                    }
+                    // Fork admission requires a completed managed source. The inventory
+                    // taken during BindNativeControl cannot attest that boundary by itself.
+                    if let (Ok(inventory), Ok(execution)) = (
+                        serde_json::from_value(proof["inventory"].clone()), self.catalog.execution(incarnation),
+                    ) {
+                        if let Ok(evidence) = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory) {
+                            proof["memory_fork"] = evidence;
+                        }
+                    }
+                }
+                if operation.kind == "restore_target" {
+                    self.activation.forget_operation(&operation.operation_id);
+                }
+            }
+        }
+        self.permits
+            .retain(|_, permit| permit.operation != operation.operation_id);
+        Ok(operation)
+    }
+
+    fn progress_activation_event(&mut self, id: String) -> Result<()> {
+        let op = self.catalog.operation(&id)?;
+        if op.kind != "restore_target" || op.phase != "NEW" {
+            return Ok(());
+        }
+        let activation = self.catalog.activation(&id)?;
+        let execution = activation.binding.execution;
+        let request = Request {
+            protocol: PROTOCOL.into(), method: "ProgressManagedForkTarget".into(),
+            request_id: "worker-target-event".into(), operation_id: Some(id),
+            request_digest: Some(op.request_digest), route_id: Some(execution.route_id),
+            bundle_digest: Some(execution.bundle_digest), fd_table: Vec::new(), payload: json!({}),
+            expected: Some(crate::ipc::Expected {
+                instance_id: execution.instance_id, incarnation_id: Some(execution.incarnation_id),
+                execution_epoch: execution.epoch,
+            }),
+        };
+        self.progress_managed_target(&request)?;
+        Ok(())
     }
 
     pub(crate) fn scoped_execution(&self, r: &Request) -> Result<Execution> {
@@ -3154,9 +3138,9 @@ fn serve(
     }
     let session = token()?;
     let precopy_target = crate::machine_migration::precopy::TargetPrecopyStore::open(&statepoints)?;
-    let mut closure_imports = crate::disk_closure_import::Actor::with_intake(&migration_intake)?;
-    closure_imports.set_precopy_store(precopy_target.clone());
     let capture_signal = crate::capture_wake::Wake::new()?;
+    let mut closure_imports = crate::disk_closure_import::Actor::with_intake(&migration_intake, capture_signal.clone())?;
+    closure_imports.set_precopy_store(precopy_target.clone());
     let operation_wake = crate::capture_wake::Wake::new()?;
     let mut worker = Worker {
         catalog: Catalog::open(&state.join("catalog.sqlite"), &boot, &session)?,
@@ -3231,9 +3215,12 @@ fn serve(
     let mut prior_operation_changes = worker.catalog.db.total_changes();
     loop {
         let capture_notified = capture_signal.take()?;
-        let mut activation_notified = false;
-        for event in worker.activation.events() {
-            activation_notified |= event.take()?;
+        let activation_events = worker.activation.take_events()?;
+        let activation_notified = !activation_events.is_empty();
+        for operation in activation_events {
+            if let Err(error) = worker.progress_activation_event(operation) {
+                eprintln!("resourced target activation: {}", error.message);
+            }
         }
         let capture_wakeup = std::mem::take(&mut worker.catalog.capture_wakeup)
             | capture_notified | std::mem::take(&mut anchor_ready);
@@ -3267,7 +3254,7 @@ fn serve(
         if (worker.backup_closures.active()
             || worker.closure_imports.active()
             || !deferred.is_empty())
-            && Instant::now() >= next_bulk_check
+            && (capture_notified || Instant::now() >= next_bulk_check)
         {
             // Complete admitted work independently of the client socket.
             // A failed, disconnected or stale reply cannot hold either lane.

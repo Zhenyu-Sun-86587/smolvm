@@ -2,40 +2,18 @@
 
 use super::{Input, conflict, fenced, import_spec, native_id, preflight, remember, reserve};
 use crate::admission::{self, Capacity};
-use crate::blocks::{self, BlockObject, BlockSpec};
+use crate::blocks::{self, BlockObject};
 use crate::catalog::Catalog;
-use crate::disk_closure_import::Actor;
+use crate::disk_closure_import::{Actor, Migration, STREAM_ROLE, TemplateRoot as Root};
 use crate::ipc::{Fault, Request, Result};
 use crate::managed;
 use crate::network_runtime::NetworkRuntime;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::os::fd::OwnedFd;
 
 const LEASE_SECONDS: i64 = 15 * 60;
-
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Root {
-    id: String,
-    digest: String,
-    bytes: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    sealed: bool,
-}
-
-impl Root {
-    fn matches(&self, spec: &BlockSpec) -> bool {
-        spec.resource_id == self.id
-            && !spec.mutable()
-            && spec.backing_id.is_none()
-            && spec.volume_id.is_none()
-            && spec.capacity_bytes == self.bytes
-            && spec.content_sha256.as_ref() == Some(&self.digest)
-            && spec.sealed == self.sealed
-    }
-}
 
 fn base(catalog: &Catalog, plan: &managed::Plan) -> Option<(Root, BlockObject)> {
     let disk = plan
@@ -201,38 +179,10 @@ pub(super) fn target(
             || spec["generation_ids"] != json!([&root.id])
             || wire.fd_table.len() != 1
             || wire.fd_table[0].resource_id != sid
-            || wire.fd_table[0].role != "closure_directory"
+            || wire.fd_table[0].role != STREAM_ROLE
         {
             return Err(Fault::invalid(
                 "prewarm requires exactly the inspected template root",
-            ));
-        }
-        // The Worker verifies the input manifest against the source receipt
-        // before granting the generic immutable importer an exact digest.
-        let archive = File::from(descriptors.into_iter().next().unwrap());
-        let (manifest, _) = crate::backup_closure::load(
-            &archive,
-            spec["worker_manifest_digest"].as_str().unwrap(),
-            &input.endpoint().bundle_digest,
-            &input.endpoint().reader_id,
-        )
-        .map_err(|error| Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string()))?;
-        if manifest.backup_id != sid
-            || !manifest.captures.is_empty()
-            || manifest.generations != [root.id.clone()]
-            || manifest.blocks.len() != 1
-            || manifest.block_digests.len() != 1
-            || manifest.members.len() != 1
-            || !manifest
-                .blocks
-                .get(&root.id)
-                .is_some_and(|block| root.matches(block))
-            || manifest.block_digests.get(&root.id) != Some(&root.digest)
-            || manifest.members.get(&format!("blocks/{}/data", root.id)) != Some(&root.bytes)
-        {
-            return Err(Fault::new(
-                "E_BACKUP_CLOSURE_INVALID",
-                "prewarm closure differs from source inspection",
             ));
         }
         let stored: Option<String> = catalog.db.query_row(
@@ -252,12 +202,10 @@ pub(super) fn target(
             params![encoded, id],
         )?;
         let mut request = input.native(input.endpoint().execution.clone(), spec);
-        request.fd_table = vec![crate::ipc::FdEntry {
-            index: 0,
-            resource_id: sid,
-            role: "closure_directory".into(),
-        }];
-        imports.import(catalog, objects, &request, vec![archive.into()], None)?;
+        request.fd_table = wire.fd_table.clone();
+        imports.import(catalog, objects, &request, descriptors, Some(Migration::Template {
+            migration_id: id.clone(), import_json: encoded, root: root.clone(),
+        }))?;
     }
 
     let transferred: bool = catalog.db.query_row(

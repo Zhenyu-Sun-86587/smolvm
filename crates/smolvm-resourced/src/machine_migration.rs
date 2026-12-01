@@ -3,9 +3,10 @@
 use crate::activation_runtime::ActivationRuntime;
 use crate::boot_environment;
 use crate::catalog::{Catalog, Execution, Operation};
-use crate::ipc::{valid_digest, valid_id, Expected, Fault, FdEntry, Request, Result, PROTOCOL};
+use crate::ipc::{valid_digest, valid_id, Expected, Fault, Request, Result, PROTOCOL};
 use crate::managed::{self, Device, Machine};
 use crate::migration_product_volumes as products;
+use crate::native_control::Endpoint as NativeEndpoint;
 use crate::network_lease_catalog::TapLease;
 use crate::network_memberships::{self, Membership};
 use crate::network_runtime::NetworkRuntime;
@@ -221,23 +222,9 @@ fn native_id(id: &str, side: &str) -> String {
 }
 
 fn proof_payload(receipt: &Value) -> Result<String> {
-    use serde::ser::SerializeMap;
-    struct Historical<'a>(&'a serde_json::Map<String, Value>);
-    impl Serialize for Historical<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            let mut map = serializer.serialize_map(None)?;
-            for (key, value) in self.0 {
-                if !matches!(key.as_str(), "proof" | "proof_scope") {
-                    map.serialize_entry(key, value)?;
-                }
-            }
-            map.end()
-        }
-    }
-    let mut hasher = Sha256::new();
-    let map = receipt.as_object().ok_or_else(|| Fault::invalid("migration receipt must be an object"))?;
-    serde_json::to_writer(&mut hasher, &Historical(map)).map_err(|err| Fault::invalid(err.to_string()))?;
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    let mut body = receipt.clone();
+    body.as_object_mut().ok_or_else(|| Fault::invalid("migration receipt must be an object"))?.remove("proof");
+    Ok(digest(encode(body)?.as_bytes()))
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -393,20 +380,15 @@ impl Input {
             .as_str()
             .filter(|value| valid_digest(value))
             .ok_or_else(|| fenced("invalid migration proof"))?;
-        let scope_matches = match receipt.get("proof_scope") {
-            Some(scope) => {
-                let scope = ProofScope::deserialize(scope)
-                    .map_err(|_| fenced("invalid structured migration proof"))?;
-                let side = if self.ticket().target == *endpoint { "target" } else { "source" };
-                scope == ProofScope::new(side, endpoint, receipt)
-            }
-            None => proof_payload(receipt)? == actual,
-        };
+        let scope = ProofScope::deserialize(&receipt["proof_scope"])
+            .map_err(|_| fenced("invalid structured migration proof"))?;
+        let side = if self.ticket().target == *endpoint { "target" } else { "source" };
         if receipt["migration_id"] != self.ticket().id
             || receipt["step"] != step
             || receipt["ticket_digest"] != self.ticket_digest
             || receipt["execution"] != execution_json(&endpoint.execution)
-            || !scope_matches
+            || scope != ProofScope::new(side, endpoint, receipt)
+            || proof_payload(receipt)? != actual
         {
             return Err(fenced(
                 "migration receipt belongs to another attempt or execution",
@@ -587,8 +569,8 @@ fn make_receipt(input: &Input, mut result: Value) -> Result<Value> {
     result["ticket_digest"] = json!(input.ticket_digest);
     result["step"] = json!(input.request.step);
     result["execution"] = execution_json(&input.endpoint().execution);
-    result["proof"] = json!(proof_payload(&result)?);
     result["proof_scope"] = json!(ProofScope::new(if input.target() { "target" } else { "source" }, input.endpoint(), &result));
+    result["proof"] = json!(proof_payload(&result)?);
     Ok(result)
 }
 
@@ -1212,10 +1194,14 @@ fn hold_source(
 
 fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
     let (execution, plan) = source_plan(catalog, input)?;
-    if input.endpoint().execution.incarnation_id.is_some()
-        && (execution.phase != "registered" || execution.host_boot_id != boot)
-    {
-        return Err(fenced("source execution is unavailable"));
+    if input.endpoint().execution.incarnation_id.is_some() {
+        if execution.phase != "registered" || execution.host_boot_id != boot {
+            return Err(fenced("source execution is unavailable"));
+        }
+        let endpoint = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+        if !endpoint.inventory()?.target_event_v1 {
+            return Err(unsupported("source VMM does not support the target event ABI"));
+        }
     }
     let profile = if input.ticket().mode == "live" {
         if plan.machine.live_compute_growth {
@@ -1627,16 +1613,8 @@ fn prepare_target(
                 params![encoded, input.ticket().id],
             )?;
         }
-        let mut request = input.native(endpoint.execution.clone(), spec.clone());
-        request.fd_table = wire
-            .fd_table
-            .iter()
-            .map(|fd| FdEntry {
-                index: fd.index,
-                resource_id: fd.resource_id.clone(),
-                role: fd.role.clone(),
-            })
-            .collect();
+        let mut request = input.native(endpoint.execution.clone(), spec);
+        request.fd_table = wire.fd_table.clone();
         let capture = if live {
             Some(crate::disk_closure_import::MigrationCapture {
                 points: points.directory().to_owned(),
@@ -1659,16 +1637,10 @@ fn prepare_target(
             objects,
             &request,
             descriptors,
-            Some(crate::disk_closure_import::Migration {
+            Some(crate::disk_closure_import::Migration::Target {
                 import_json: encoded,
                 capture,
             }),
-        )?;
-        catalog.db.execute(
-            // An older Worker may have committed the import before recording
-            // the migration step. The current Worker commits both together.
-            "UPDATE machine_migrations SET state='imported' WHERE migration_id=? AND state='importing'",
-            [&input.ticket().id],
         )?;
     }
 
@@ -2246,10 +2218,8 @@ fn require_local(
     step: &str,
     supplied: Option<&Value>,
 ) -> Result<()> {
-    let expected = input.check(supplied, step, input.endpoint())?;
-    let prior = previous(catalog, input, step)?;
-    if prior.as_ref().and_then(|receipt| receipt["proof"].as_str()) != Some(expected.as_str())
-        || supplied.is_some_and(|given| given.get("proof_scope").is_some() && prior.as_ref() != Some(given)) {
+    input.check(supplied, step, input.endpoint())?;
+    if previous(catalog, input, step)?.as_ref() != supplied {
         return Err(fenced(
             "decision does not cite this Worker’s durable receipt",
         ));
@@ -2784,6 +2754,10 @@ impl crate::worker::Worker {
                         published = Some(receipt);
                     }
                 }
+                let native = input.native(input.endpoint().execution.clone(), json!({}));
+                if input.ticket().mode == "live" && self.catalog.operation(&input.op())?.phase == "NEW" {
+                    self.progress_managed_target(&native)?;
+                }
                 let op = self.catalog.operation(&input.op())?;
                 if op.phase == "ABORTED" {
                     return Err(fenced("committed target launch failed"));
@@ -2791,7 +2765,6 @@ impl crate::worker::Worker {
                 if op.phase != "COMPLETED" {
                     return Err(pending("committed target activation is in progress"));
                 }
-                let native = input.native(input.endpoint().execution.clone(), json!({}));
                 let execution = self.scoped_execution(&native)?;
                 self.verify_live_execution(&execution)?;
                 if let Some(transfer) = transfer.as_ref().filter(|_| input.ticket().mode == "cold")

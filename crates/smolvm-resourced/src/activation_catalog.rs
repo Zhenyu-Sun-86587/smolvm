@@ -824,15 +824,13 @@ impl Catalog {
         record: &ActivationReceipt,
         phase: &str,
         decision: &str,
-        wire: Option<&str>,
     ) -> Result<ActivationReceipt> {
         let id = &record.binding.execution.operation_id;
         let updated = self.db.execute(
-            "UPDATE target_activations SET phase=?1,decision=?2,wire_digest=COALESCE(?3,wire_digest),
-             begin_revision=CASE WHEN ?3 IS NOT NULL THEN COALESCE(begin_revision,revision) ELSE begin_revision END,
+            "UPDATE target_activations SET phase=?1,decision=?2,
              commit_revision=CASE WHEN ?2='commit' THEN COALESCE(commit_revision,revision) ELSE commit_revision END,
-             prior_revision=revision,revision=revision+1 WHERE operation_id=?4 AND revision=?5",
-            params![phase, decision, wire, id, record.revision],
+             prior_revision=revision,revision=revision+1 WHERE operation_id=?3 AND revision=?4",
+            params![phase, decision, id, record.revision],
         )?;
         if updated != 1 {
             return Err(Fault::new(

@@ -416,6 +416,13 @@ impl<'a> FlatRamMap<'a> {
     }
 }
 
+type PrecopyPlan = crate::machine_migration::precopy::SourcePrecopyPlan;
+
+enum MemoryOutput<'a> {
+    Local,
+    Portable(Option<(&'a Capture, &'a PrecopyPlan)>),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_native_with_precopy(
     directory: &Path,
@@ -426,121 +433,12 @@ pub(crate) fn write_native_with_precopy(
     disks: BTreeMap<String, File>,
     verified: &BTreeMap<String, VerifiedDigest>,
     mountinfo: Option<Vec<u8>>,
-    precopy: Option<crate::machine_migration::precopy::SourcePrecopyPlan>,
+    precopy: Option<PrecopyPlan>,
 ) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
-    if let Some(plan) = precopy {
-        let start = Instant::now();
-        let total_chunks = plan.chunks.len();
-        let dirty_count = plan.dirty_chunks.len();
-        let attempt = (|| -> io::Result<Option<(Manifest, Vec<ComputedDiskDigest>)>> {
-            point.validate_checkpoint(&capture.checkpoint)?;
-            require_export_space(directory, &point)?;
-            let memory_bytes = point.memory_bytes()?;
-            let staging = tempfile::Builder::new()
-                .prefix(".statepoint-")
-                .tempdir_in(directory)?;
-            let mut writer = writer(directory, staging.path())?;
-            let cpu = writer.ingest(
-                CHECKPOINT,
-                point.checkpoint_bytes,
-                0o400,
-                &mut Cursor::new(&capture.checkpoint),
-            )?;
-            let ram_map = FlatRamMap::new(&capture);
-            let chunk_size = store::CHUNK_SIZE as u64;
-            let ram = match writer.ingest_precopied(
-                MEMORY,
-                memory_bytes,
-                0o400,
-                &plan.chunks,
-                &plan.dirty_chunks,
-                |chunk_idx, buf| ram_map.read_at(chunk_idx as u64 * chunk_size, buf),
-            ) {
-                Ok(stored) => stored,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    eprintln!(
-                        "resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
-                        point.capture_id
-                    );
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
-            let index_manifest = PackManifest::new(
-                "StatePoint/1".into(),
-                required_bundle.clone(),
-                "linux/amd64".into(),
-                "linux/amd64".into(),
-            );
-            writer.finish(staging.path(), index_manifest, vec![cpu, ram])?;
-            drop(writer);
-            let cloned_disks = disks
-                .iter()
-                .map(|(k, f)| Ok((k.clone(), f.try_clone()?)))
-                .collect::<io::Result<BTreeMap<_, _>>>()?;
-            let (disk_assets, computed) =
-                disk_digests_verified(cloned_disks, true, None, verified, "export")?;
-            let manifest = Manifest {
-                schema: "CaptureManifest/1".into(),
-                closure_digest: digest(&serde_json::to_vec(&point)?),
-                chunk_index_digest: store::index_digest(staging.path())?,
-                local_memory: None,
-                encoding: PORTABLE.into(),
-                durability: "durable".into(),
-                disk_assets,
-                statepoint: point.clone(),
-                required_bundle: required_bundle.clone(),
-                commit_id: commit_id.clone(),
-            };
-            publish_manifest(directory, staging.path(), &manifest, mountinfo.clone())?;
-            eprintln!(
-                "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={} dirty_chunks={} reused_chunks={} duration_us={}",
-                manifest.statepoint.capture_id,
-                plan.session,
-                plan.epoch,
-                total_chunks,
-                dirty_count,
-                total_chunks.saturating_sub(dirty_count),
-                start.elapsed().as_micros(),
-            );
-            Ok(Some((manifest, computed)))
-        })()?;
-        if let Some(done) = attempt {
-            return Ok(done);
-        }
-    }
-    write_native(
-        directory,
-        point,
-        required_bundle,
-        commit_id,
-        capture,
-        disks,
-        verified,
-        mountinfo,
-    )
-}
-
-pub(crate) fn write_native(
-    directory: &Path,
-    point: Point,
-    required_bundle: String,
-    commit_id: String,
-    capture: Capture,
-    disks: BTreeMap<String, File>,
-    verified: &BTreeMap<String, VerifiedDigest>,
-    mountinfo: Option<Vec<u8>>,
-) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
-    write_verified(
-        directory,
-        point,
-        required_bundle,
-        commit_id,
-        &capture.checkpoint,
-        &mut RamReader::new(&capture),
-        disks,
-        verified,
-        mountinfo,
+    write_capture(
+        directory, point, required_bundle, commit_id, &capture.checkpoint,
+        &mut RamReader::new(&capture), disks, verified, mountinfo,
+        MemoryOutput::Portable(precopy.as_ref().map(|plan| (&capture, plan))),
     )
 }
 
@@ -556,21 +454,15 @@ pub(crate) fn write(
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<Manifest> {
     let (manifest, _) = write_verified(
-        directory,
-        point,
-        required_bundle,
-        commit_id,
-        checkpoint,
-        ram,
-        disks,
-        &BTreeMap::new(),
-        mountinfo,
+        directory, point, required_bundle, commit_id, checkpoint, ram,
+        disks, &BTreeMap::new(), mountinfo,
     )?;
     Ok(manifest)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_verified(
+fn write_verified(
     directory: &Path,
     point: Point,
     required_bundle: String,
@@ -581,41 +473,89 @@ pub(crate) fn write_verified(
     verified: &BTreeMap<String, VerifiedDigest>,
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
+    write_capture(
+        directory, point, required_bundle, commit_id, checkpoint, ram,
+        disks, verified, mountinfo, MemoryOutput::Portable(None),
+    )
+}
+
+fn write_portable(
+    directory: &Path,
+    staging: &Path,
+    required_bundle: &str,
+    checkpoint: &[u8],
+    size: u64,
+    mut ram: &mut dyn Read,
+    precopy: Option<(&Capture, &PrecopyPlan)>,
+) -> io::Result<bool> {
+    let mut writer = writer(directory, staging)?;
+    let cpu = writer.ingest(CHECKPOINT, checkpoint.len() as u64, 0o400, &mut Cursor::new(checkpoint))?;
+    let memory = match precopy {
+        Some((capture, plan)) => {
+            let map = FlatRamMap::new(capture);
+            match writer.ingest_precopied(
+                MEMORY, size, 0o400, &plan.chunks, &plan.dirty_chunks,
+                |chunk, buf| map.read_at(chunk as u64 * store::CHUNK_SIZE as u64, buf),
+            ) {
+                Ok(memory) => memory,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        None => writer.ingest(MEMORY, size, 0o400, &mut ram)?,
+    };
+    let index = PackManifest::new(
+        "StatePoint/1".into(), required_bundle.into(), "linux/amd64".into(), "linux/amd64".into(),
+    );
+    writer.finish(staging, index, vec![cpu, memory])?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_capture(
+    directory: &Path,
+    point: Point,
+    required_bundle: String,
+    commit_id: String,
+    checkpoint: &[u8],
+    ram: &mut dyn Read,
+    disks: BTreeMap<String, File>,
+    verified: &BTreeMap<String, VerifiedDigest>,
+    mountinfo: Option<Vec<u8>>,
+    output: MemoryOutput<'_>,
+) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
+    let started = Instant::now();
     point.validate_checkpoint(checkpoint)?;
     require_export_space(directory, &point)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".statepoint-")
-        .tempdir_in(directory)?;
-    let mut writer = writer(directory, staging.path())?;
-    let cpu = writer.ingest(
-        CHECKPOINT,
-        point.checkpoint_bytes,
-        0o400,
-        &mut Cursor::new(checkpoint),
-    )?;
-    let ram = writer.ingest(
-        MEMORY,
-        point.memory_bytes()?,
-        0o400,
-        ram,
-    )?;
-    // This internal chunk index has no bootable OCI payload. Native identity,
-    // disk generations and the exact reader are in CaptureManifest below.
-    let index_manifest = PackManifest::new(
-        "StatePoint/1".into(),
-        required_bundle.clone(),
-        "linux/amd64".into(),
-        "linux/amd64".into(),
-    );
-    writer.finish(staging.path(), index_manifest, vec![cpu, ram])?;
-    drop(writer);
+    let size = point.memory_bytes()?;
+    let make_stage = || tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory);
+    let mut staging = make_stage()?;
+    let mut used_precopy = None;
+    let (encoding, chunk_index_digest, local_memory) = match output {
+        MemoryOutput::Local => {
+            let stamp = write_sparse(staging.path(), checkpoint, size, ram)?;
+            (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
+        }
+        MemoryOutput::Portable(precopy) => {
+            if write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, precopy)? {
+                used_precopy = precopy.map(|(_, plan)| plan);
+            } else {
+                eprintln!("resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
+                    point.capture_id);
+                staging.close()?;
+                staging = make_stage()?;
+                write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, None)?;
+            }
+            (PORTABLE, store::index_digest(staging.path())?, None)
+        }
+    };
     let (disk_assets, computed) = disk_digests_verified(disks, true, None, verified, "export")?;
     let manifest = Manifest {
         schema: "CaptureManifest/1".into(),
         closure_digest: digest(&serde_json::to_vec(&point)?),
-        chunk_index_digest: store::index_digest(staging.path())?,
-        local_memory: None,
-        encoding: PORTABLE.into(),
+        chunk_index_digest,
+        local_memory,
+        encoding: encoding.into(),
         durability: "durable".into(),
         disk_assets,
         statepoint: point,
@@ -623,6 +563,15 @@ pub(crate) fn write_verified(
         commit_id,
     };
     publish_manifest(directory, staging.path(), &manifest, mountinfo)?;
+    if let Some(plan) = used_precopy {
+        let chunks = plan.chunks.len();
+        let dirty = plan.dirty_chunks.len();
+        eprintln!(
+            "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={chunks} dirty_chunks={dirty} reused_chunks={} duration_us={}",
+            manifest.statepoint.capture_id, plan.session, plan.epoch,
+            chunks.saturating_sub(dirty), started.elapsed().as_micros(),
+        );
+    }
     Ok((manifest, computed))
 }
 
@@ -660,16 +609,19 @@ pub(crate) fn write_local(
     verified: &BTreeMap<String, VerifiedDigest>,
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
-    point.validate_checkpoint(checkpoint)?;
-    require_export_space(directory, &point)?;
-    let staging = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory)?;
+    write_capture(
+        directory, point, required_bundle, commit_id, checkpoint, ram,
+        disks, verified, mountinfo, MemoryOutput::Local,
+    )
+}
+
+fn write_sparse(staging: &Path, checkpoint: &[u8], size: u64, ram: &mut dyn Read) -> io::Result<DiskStamp> {
     let create = |name| OpenOptions::new().create_new(true).write(true)
-        .mode(0o400).open(staging.path().join(name));
+        .mode(0o400).open(staging.join(name));
     let mut cpu = create(CHECKPOINT)?;
     cpu.write_all(checkpoint)?;
     cpu.sync_all()?;
     let memory = create(MEMORY)?;
-    let size = point.memory_bytes()?;
     let mut buffer = vec![0; 1 << 20];
     let mut offset = 0;
     while offset < size {
@@ -696,22 +648,7 @@ pub(crate) fn write_local(
     memory.set_len(size)?;
     memory.set_permissions(fs::Permissions::from_mode(0o400))?;
     memory.sync_all()?;
-    let stamp = file_stamp(&memory)?;
-    let (disk_assets, computed) = disk_digests_verified(disks, true, None, verified, "export")?;
-    let manifest = Manifest {
-        schema: "CaptureManifest/1".into(),
-        closure_digest: digest(&serde_json::to_vec(&point)?),
-        chunk_index_digest: digest(&serde_json::to_vec(&stamp)?),
-        local_memory: Some(stamp),
-        encoding: LOCAL.into(),
-        durability: "durable".into(),
-        disk_assets,
-        statepoint: point,
-        required_bundle,
-        commit_id,
-    };
-    publish_manifest(directory, staging.path(), &manifest, mountinfo)?;
-    Ok((manifest, computed))
+    file_stamp(&memory)
 }
 
 fn open_immutable(path: &Path, len: u64) -> io::Result<File> {

@@ -14,7 +14,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFERRED: &str = "E_INTERNAL_BULK_DEFERRED";
-const MAX_AGE: Duration = Duration::from_secs(30 * 60);
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) fn deferred() -> Fault {
     Fault::new(DEFERRED, "waiting for local bulk I/O")
@@ -154,12 +154,13 @@ impl<T: Send + 'static> Job<T> {
         name: &str,
         work: impl FnOnce(&Cancel) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
-        Self::start_with_timeout(name, MAX_AGE, work)
+        Self::start_with_timeout(name, MAX_AGE, None, work)
     }
 
     pub(crate) fn start_with_timeout(
         name: &str,
         timeout: Duration,
+        wake: Option<crate::capture_wake::Wake>,
         work: impl FnOnce(&Cancel) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
         let (sender, result) = mpsc::sync_channel(1);
@@ -168,7 +169,11 @@ impl<T: Send + 'static> Job<T> {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                let _ = sender.send(work(&task_cancel));
+                if sender.send(work(&task_cancel)).is_ok() {
+                    if let Some(wake) = wake {
+                        wake.notify();
+                    }
+                }
             })
             .map_err(|error| Fault::new("E_HOST_IO", error.to_string()))?;
         Ok(Self { result, cancel })

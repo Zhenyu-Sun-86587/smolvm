@@ -566,6 +566,7 @@ pub(crate) fn target_cancelled(c: &Catalog, id: &str) -> Result<bool> {
     Ok(c.db.query_row("SELECT EXISTS(SELECT 1 FROM managed_fork_children WHERE operation_id=? AND cancelled=1)",[id],|r|r.get(0))?)
 }
 
+#[derive(Clone)]
 struct Job {
     id: String,
     inc: String,
@@ -961,6 +962,7 @@ enum PivotCommand {
 enum Completion {
     Pivot(String, PivotCommand, Result<String>),
     Anchor(String, Result<Prepared>),
+    SourceWake(Job, Instant, Result<String>),
 }
 
 enum Anchor {
@@ -1124,6 +1126,26 @@ impl Actor {
         let mut progress = Progress::default();
         while let Ok(completion) = self.rx.try_recv() {
             match completion {
+                Completion::SourceWake(job, started, result) => {
+                    self.active.remove(&job.id);
+                    if current_stage(c, &job.id)? != "waking" {
+                        continue;
+                    }
+                    match result.and_then(|status| serde_json::from_str::<Value>(&status).map_err(invalid)) {
+                        Ok(status) if status["source_disposition"] == "RUNNING" => {
+                            job.capture_timing("source_returned_to_running", started);
+                            release(c, &job)?;
+                            self.pivot_backoff.remove(&job.id);
+                            progress.advanced = true;
+                        }
+                        Ok(_) => (),
+                        Err(error) => {
+                            c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
+                                params![error.message,job.id,error.message])?;
+                            self.pivot_backoff.insert(job.id, (Instant::now() + Duration::from_millis(240), Duration::from_millis(240)));
+                        }
+                    }
+                }
                 Completion::Pivot(id, action, result) => {
                     self.active.remove(&id);
                     let stage = current_stage(c, &id)?;
@@ -1202,7 +1224,7 @@ impl Actor {
             if !uses_prepared_anchor(&next) {
                 self.anchors.remove(&job.id);
             }
-            if !matches!(next.as_str(), "pivoting" | "pivot_aborting") {
+            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "waking") {
                 self.pivot_backoff.remove(&job.id);
             }
             if let Err(error) = result {
@@ -1439,14 +1461,22 @@ impl Actor {
                 }
             }
             "waking" => {
-                let started = Instant::now();
-                let status = ep.command(&format!("STANDBY_WAKE {scope}"))?;
-                if serde_json::from_str::<Value>(&status).map_err(invalid)?["source_disposition"]
-                    == "RUNNING"
+                if self.active.contains(&j.id)
+                    || self.pivot_backoff.get(&j.id).is_some_and(|(deadline, _)| Instant::now() < *deadline)
                 {
-                    j.capture_timing("source_returned_to_running", started);
-                    release(c, j)?
+                    return Ok(());
                 }
+                let job = j.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let started = Instant::now();
+                thread::Builder::new().name("capture-source-wake".into()).spawn(move || {
+                    let reply = ep.command(&format!("STANDBY_WAKE_WAIT {scope}"));
+                    if tx.send(Completion::SourceWake(job, started, reply)).is_ok() {
+                        wake.notify();
+                    }
+                }).map_err(|error| Fault::new("E_RESOURCED_UNAVAILABLE", error.to_string()))?;
+                self.active.insert(j.id.clone());
             }
             _ => return Err(conflict("unknown source capture stage")),
         }

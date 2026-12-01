@@ -835,12 +835,9 @@ pub(crate) fn handle(
                     params![encoded(decision)?, transfer.migration_id],
                 )?;
             }
-            let commit = request.derived(
-                "CommitActivation",
-                json!({"expected_revision":prior.activation_revision}),
-            );
-            let observed =
-                activations.commit(catalog, network, execution, &commit, verify_process)?;
+            let observed = activations.commit(
+                catalog, network, execution, request, prior.activation_revision, verify_process,
+            )?;
             (
                 "committed",
                 prior.activation_revision,

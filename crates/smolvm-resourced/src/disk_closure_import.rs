@@ -8,7 +8,7 @@ use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
 use crate::statepoint_store::{self, DiskStamp};
 use crate::verified_digests::{self, VerifiedDigest};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -212,13 +212,47 @@ pub(crate) struct MigrationCapture {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Migration {
-    pub import_json: String,
-    pub capture: Option<MigrationCapture>,
+pub(crate) enum Migration {
+    Target { import_json: String, capture: Option<MigrationCapture> },
+    Template { migration_id: String, import_json: String, root: TemplateRoot },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct TemplateRoot {
+    pub id: String,
+    pub digest: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
+}
+
+impl TemplateRoot {
+    pub(crate) fn matches(&self, spec: &BlockSpec) -> bool {
+        spec.resource_id == self.id
+            && !spec.mutable()
+            && spec.backing_id.is_none()
+            && spec.volume_id.is_none()
+            && spec.capacity_bytes == self.bytes
+            && spec.content_sha256.as_ref() == Some(&self.digest)
+            && spec.sealed == self.sealed
+    }
+
+    fn verify(&self, manifest: &Manifest, import_id: &str) -> Result<()> {
+        if manifest.backup_id != import_id || manifest.blocks.len() != 1
+            || manifest.generations.as_slice() != [self.id.as_str()]
+            || !manifest.blocks.get(&self.id).is_some_and(|block| self.matches(block))
+            || manifest.block_digests.get(&self.id) != Some(&self.digest)
+            || manifest.members.get(&format!("blocks/{}/data", self.id)) != Some(&self.bytes)
+        {
+            return Err(invalid("prewarm closure differs from source inspection"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Actor {
+    wake: Option<crate::capture_wake::Wake>,
     intake: Option<PathBuf>,
     precopy: Option<crate::machine_migration::precopy::TargetPrecopyStore>,
     receiving: Option<Receiving>,
@@ -475,6 +509,17 @@ fn imported(input: &Import) -> Value {
 }
 
 fn verify_migration(catalog: &Catalog, id: &str, migration: Option<&Migration>) -> Result<()> {
+    if let Some(Migration::Template { migration_id, import_json, .. }) = migration {
+        let scoped: bool = catalog.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM machine_migration_prewarms w JOIN machine_migrations m USING(migration_id)
+                WHERE w.migration_id=? AND w.import_json=? AND w.reserved_until>unixepoch()
+                    AND m.side='target' AND m.state='reserved' AND m.decision_json IS NULL
+            )",
+            params![migration_id, import_json], |row| row.get(0),
+        )?;
+        return if scoped { Ok(()) } else { Err(conflict("prewarm import lost its migration scope")) };
+    }
     let local: Option<(String, Option<String>, Option<String>)> = catalog
         .db
         .query_row(
@@ -486,8 +531,8 @@ fn verify_migration(catalog: &Catalog, id: &str, migration: Option<&Migration>) 
         .optional()?;
     match (migration, local) {
         (None, None) => Ok(()),
-        (Some(migration), Some((phase, Some(intent), None)))
-            if phase == "importing" && migration.import_json == intent =>
+        (Some(Migration::Target { import_json, .. }), Some((phase, Some(intent), None)))
+            if phase == "importing" && *import_json == intent =>
         {
             Ok(())
         }
@@ -654,12 +699,12 @@ fn publish(
             [&capture.point.representation_id],
         )?;
     }
-    if let Some(migration) = &copy.migration {
+    if let Some(Migration::Target { import_json, .. }) = &copy.migration {
         let applied = tx.execute(
             "UPDATE machine_migrations SET state='imported'
              WHERE migration_id=? AND side='target' AND state='importing' AND import_json=?
                AND decision_json IS NULL",
-            params![input.import_id, migration.import_json],
+            params![input.import_id, import_json],
         )?;
         if applied != 1 {
             return Err(conflict(
@@ -687,9 +732,9 @@ fn publish(
 }
 
 impl Actor {
-    pub(crate) fn with_intake(root: &Path) -> io::Result<Self> {
+    pub(crate) fn with_intake(root: &Path, wake: crate::capture_wake::Wake) -> io::Result<Self> {
         receive::clear_interrupted(root)?;
-        Ok(Self { intake: Some(root.to_owned()), ..Self::default() })
+        Ok(Self { intake: Some(root.to_owned()), wake: Some(wake), ..Self::default() })
     }
 
     pub(crate) fn set_precopy_store(
@@ -796,7 +841,7 @@ impl Actor {
                 id: input.import_id.clone(),
                 digest: identity(input),
                 bundle: bundle.to_owned(),
-                state: ReceiveState::Reading(Job::start_with_timeout("receive-migration", Duration::from_secs(3600), move |cancel| {
+                state: ReceiveState::Reading(Job::start_with_timeout("receive-migration", Duration::from_secs(3600), self.wake.clone(), move |cancel| {
                     receive::receive_with_precopy(
                         &root,
                         socket,
@@ -839,8 +884,7 @@ impl Actor {
             || request.fd_table.len() != 1
             || descriptors.len() != 1
             || request.fd_table[0].resource_id != input.import_id
-            || (request.fd_table[0].role != "closure_directory"
-                && !(migration.is_some() && request.fd_table[0].role == STREAM_ROLE))
+            || request.fd_table[0].role != if migration.is_some() { STREAM_ROLE } else { "closure_directory" }
         {
             return Err(Fault::invalid(
                 "invalid disk closure import scope or descriptor",
@@ -863,6 +907,11 @@ impl Actor {
             Err(error) if error.code == "E_NOT_FOUND" => false,
             Err(error) => return Err(error),
         };
+        if completed && matches!(migration, Some(Migration::Template { .. })) {
+            let tx = catalog.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            bulk_work::verify_pins(&tx, KIND, &input.import_id, &op, 1)?;
+            return Ok(imported(&input));
+        }
         if !completed {
             if let Some(copy) = &self.copying {
                 if copy.input.import_id != input.import_id {
@@ -908,9 +957,14 @@ impl Actor {
         if let Some(received) = &archive.received {
             received.check_manifest(&manifest)?;
         }
-        let capture = migration
-            .as_ref()
-            .and_then(|migration| migration.capture.as_ref());
+        let capture = match &migration {
+            Some(Migration::Template { root, .. }) => {
+                root.verify(&manifest, &input.import_id)?;
+                None
+            }
+            Some(Migration::Target { capture, .. }) => capture.as_ref(),
+            None => None,
+        };
         let layers = ordered_blocks(&manifest, &input.generation_ids, capture.is_some())?
             .into_iter()
             .cloned()
@@ -957,7 +1011,7 @@ impl Actor {
             bundle: bundle.to_owned(),
             migration,
             existing_count,
-            job: Job::start("import-closure", move |cancel| plan.execute(cancel))?,
+            job: Job::start_with_timeout("import-closure", bulk_work::MAX_AGE, self.wake.clone(), move |cancel| plan.execute(cancel))?,
         });
         Err(bulk_work::deferred())
     }

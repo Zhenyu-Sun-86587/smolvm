@@ -108,6 +108,8 @@ pub(crate) struct Inventory {
     pub credential_relay_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separate_native_standby_scope: Option<bool>,
+    #[serde(default)]
+    pub target_event_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_precopy_dirty_epoch_v1: Option<PrecopyCoverage>,
     pub devices: Vec<Value>,

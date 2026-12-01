@@ -609,26 +609,13 @@ impl Client<'_> {
             .map_or(restore.capture_id.as_str(), |point| {
                 &point.representation_id
             });
-        let (offer, table, fds) = match self.exchange::<Value>(
+        let (offer, table, fds): (Value, _, _) = self.exchange(
             "AcquireManagedForkAuthority", expected, intent, empty(),
-        ) {
-            Ok(packet) => packet,
-            Err(error) if error.code == "E_CAPABILITY_UNSUPPORTED" => {
-                let ready: Value = self.call("PrepareManagedForkAuthority", expected, intent, empty())?;
-                let (offer, table, fds): (Value, _, _) = self.exchange(
-                    "AcquireTargetAuthority", expected, intent, json!({"expected_revision":ready["revision"]}),
-                )?;
-                if ready["context_digest"] != offer["context_digest"] {
-                    return Err(protocol());
-                }
-                (offer, table, fds)
-            }
-            Err(error) => return Err(error),
-        };
+        )?;
         let scope = launch.execution.incarnation_id.as_deref();
-        if !matches!(table.as_slice(), [authority] | [authority, _] if authority.role == "target_authority")
+        if !matches!(table.as_slice(), [authority, event] if
+            authority.role == "target_authority" && event.role == "target_event")
             || table.iter().any(|entry| Some(entry.resource_id.as_str()) != scope)
-            || table.get(1).is_some_and(|entry| entry.role != "target_event")
             || offer["binding"]["input"]["capture_resource_id"] != resource
             || offer["binding"]["input"]["capture_anchor"] != restore.anchor
             || offer["binding"]["input"]["helper_digest"] != restore.helper_digest
@@ -648,7 +635,7 @@ impl Client<'_> {
             context,
             anchor,
             authority: fds.next().ok_or_else(protocol)?,
-            event: fds.next(),
+            event: fds.next().ok_or_else(protocol)?,
         })
     }
     pub fn progress_fork_target(&self, launch: &Launch) -> Result<bool, QueryError> {
@@ -1049,5 +1036,5 @@ pub struct TargetAuthority {
     pub context: [u8; 32],
     pub anchor: [u8; 16],
     pub authority: OwnedFd,
-    pub event: Option<OwnedFd>,
+    pub event: OwnedFd,
 }

@@ -645,7 +645,7 @@ pub(super) fn inspect_source_capability(
     let endpoint = NativeEndpoint::load(&catalog.db, incarnation_id, boot).ok()?;
     let inventory = endpoint.inventory().ok()?;
     let cov = inventory.ram_precopy_dirty_epoch_v1?;
-    if !cov.supported {
+    if !cov.supported || !cov.manual_protect_available {
         return Some(json!({
             "supported": false,
             "blocker": cov.blocker,

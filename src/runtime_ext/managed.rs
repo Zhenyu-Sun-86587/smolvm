@@ -135,12 +135,7 @@ pub(super) fn dispatch(socket: PathBuf) {
                         let serve = deep_state::require_instance()?;
                         let client = super::launch::verified_client(&socket).map_err(failed)?;
                         if watch.is_none() {
-                            watch = match client.watch_managed_launches() {
-                                Ok(watch) => Some(watch),
-                                Err(error) if matches!(error.code.as_str(),
-                                    "E_CAPABILITY_UNSUPPORTED" | "E_PROTOCOL_UNSUPPORTED" | "E_INVALID_REQUEST") => None,
-                                Err(error) => return Err(failed(error)),
-                            };
+                            watch = Some(client.watch_managed_launches().map_err(failed)?);
                         }
                         // Subscribe before the scan. A commit or a materialization
                         // during the scan remains readable on the eventfd.
@@ -228,8 +223,7 @@ pub(super) fn dispatch(socket: PathBuf) {
                         retry.get_or_insert_with(|| Instant::now() + RETRY_UNAVAILABLE);
                     }
                     let deadline = match next {
-                        Ok(expiry) if watch.is_some() => expiry.into_iter().chain(retry).min(),
-                        Ok(_) => Some(Instant::now() + RETRY_UNAVAILABLE),
+                        Ok(expiry) => expiry.into_iter().chain(retry).min(),
                         Err(error) => {
                             tracing::debug!(%error, "Managed launch discovery unavailable");
                             watch = None;
@@ -629,16 +623,14 @@ fn confirm(
     let deadline = Instant::now() + Duration::from_secs(120);
     let directory = control.parent().ok_or_else(|| failed("missing native control directory"))?;
     let inotify = watch_control_directory(directory)?;
-    let watch = match client.watch_managed_launches() {
-        Ok(watch) => Some(watch),
-        Err(error) if matches!(error.code.as_str(),
-            "E_CAPABILITY_UNSUPPORTED" | "E_PROTOCOL_UNSUPPORTED") => None,
-        Err(error) => return Err(failed(error)),
-    };
-    let pidfd = child.as_ref().and_then(|child| {
+    let watch = client.watch_managed_launches().map_err(failed)?;
+    let pidfd = child.as_ref().map(|child| {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
-        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
-    });
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    }).transpose()?;
     let mut bound = false;
     loop {
         let control_exists = control.exists();
@@ -646,10 +638,11 @@ fn confirm(
             if !bound && client.bind_control(launch, control).is_ok() {
                 bound = true;
             }
-            if bound
-                && (plan.restore.is_none()
-                    || client.progress_fork_target(launch).map_err(failed)?)
-            {
+            if bound && plan.restore.is_some() {
+                if client.progress_fork_target(launch).map_err(failed)? {
+                    return Ok(());
+                }
+            } else if bound {
                 let op = smolvm_resourced::client::query_operation(
                     client.socket,
                     client.bundle,
@@ -690,15 +683,13 @@ fn confirm(
         let mut poll = [
             poll_fd(inotify.as_raw_fd(), libc::POLLIN),
             poll_fd(pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
-            poll_fd(watch.as_ref().map_or(-1, |w| w.event.fd()), libc::POLLIN),
-            poll_fd(watch.as_ref().map_or(-1, ManagedLaunchWatch::connection), 0),
+            poll_fd(watch.event.fd(), libc::POLLIN),
+            poll_fd(watch.connection(), 0),
         ];
         // Linux announces the socket inode as soon as bind finishes. A
         // connection in that narrow window may precede listen.
         let next = if !bound && control_exists {
             deadline.min(now + Duration::from_millis(12))
-        } else if watch.is_none() || (child.is_some() && pidfd.is_none()) {
-            deadline.min(now + Duration::from_millis(100))
         } else {
             deadline
         };
@@ -710,9 +701,7 @@ fn confirm(
             let mut events = [0u8; 4096];
             unsafe { libc::read(inotify.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
         }
-        if let Some(watch) = &watch {
-            watch.event.take()?;
-        }
+        watch.event.take()?;
     }
 }
 

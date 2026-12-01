@@ -11,7 +11,7 @@ pub const PROTOCOL: &str = "WorkerResource/1";
 pub const MAX_PACKET: usize = 64 * 1024;
 pub const MAX_FDS: usize = 64;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FdEntry {
     pub index: usize,
