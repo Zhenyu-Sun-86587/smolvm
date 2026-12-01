@@ -70,30 +70,6 @@ impl Received {
             .filter(|(member, _)| member.bytes == bytes && member.digest == digest)
             .map(|(_, stamp)| stamp)
     }
-
-    pub(super) fn sync_adopted_chunks(
-        &self,
-        prefix: &str,
-        point: &Path,
-        cancel: &Cancel,
-    ) -> Result<()> {
-        for (name, (member, stamp)) in self.members.range(prefix.to_owned()..) {
-            let Some(relative) = name.strip_prefix(prefix) else {
-                break;
-            };
-            if member.precopy_hash.is_none() {
-                continue;
-            }
-            cancel.check().map_err(invalid)?;
-            let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
-                .open(point.join(relative)).map_err(invalid)?;
-            if &statepoint_store::file_stamp(&file).map_err(invalid)? != stamp {
-                return Err(invalid("adopted precopy chunk changed before publication"));
-            }
-            file.sync_all().map_err(invalid)?;
-        }
-        Ok(())
-    }
 }
 
 fn valid_name(name: &str) -> bool {
@@ -163,6 +139,7 @@ pub(super) fn receive_with_precopy(
     cancel: &Cancel,
     precopy: Option<(&str, &crate::machine_migration::precopy::TargetPrecopyStore)>,
 ) -> Result<Received> {
+    let started = crate::boot_environment::wall_ms();
     let mut stream = Stream { socket, cancel };
     let mut prefix = [0; 4];
     stream.read_exact(&mut prefix).map_err(invalid)?;
@@ -264,11 +241,10 @@ pub(super) fn receive_with_precopy(
     if end != [0xa5] || stream.read(&mut end).map_err(invalid)? != 0 {
         return Err(invalid("migration stream completion marker differs"));
     }
-    if precopy_reused_chunks > 0 {
-        eprintln!(
-            "resourced migration receive precopy_reused_chunks={precopy_reused_chunks} precopy_reused_bytes={precopy_reused_bytes} stream_written_bytes={written}"
-        );
-    }
+    eprintln!(
+        "resourced migration receive precopy_reused_chunks={precopy_reused_chunks} precopy_reused_bytes={precopy_reused_bytes} stream_written_bytes={written} started_unix_ms={started} unix_ms={}",
+        crate::boot_environment::wall_ms(),
+    );
     Ok(Received {
         stage,
         members: members

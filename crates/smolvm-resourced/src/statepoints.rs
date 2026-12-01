@@ -4,7 +4,7 @@ use crate::blocks::{self, VerifiedBacking};
 use crate::bulk_work::Cancel;
 use crate::capture_wake::{Job, Wake};
 use crate::catalog::{Catalog, Execution, Operation};
-use crate::disk_closure_import::{self, ImportedStatePoint};
+use crate::disk_closure_import;
 use crate::escrow_catalog::LeaseRecord;
 use crate::ipc::{self, Fault, FdEntry, Request, Result, valid_id};
 use crate::kernel_mm_anchor;
@@ -16,12 +16,12 @@ use crate::statepoint_store::{self, Manifest, MemoryOutput, Point};
 use crate::verified_digests::{self, VerifiedDigest};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 ipc::wire_payload! {
     pub(crate) struct Lookup { pub capture_id: String }
@@ -56,19 +56,12 @@ struct RestoreJob {
     cancel: Cancel,
 }
 
-struct ImportedRestore {
-    point: ImportedStatePoint,
-    verified_at: Instant,
-    issued_to: Option<String>,
-}
-
 pub(crate) struct StatePoints {
     directory: PathBuf,
     exports: HashMap<String, Job<io::Result<ExportOutcome>>>,
     wake: Option<Wake>,
     restores: HashMap<String, RestoreJob>,
     prepared: Option<(String, Materialized)>,
-    imported: Option<ImportedRestore>,
     migration_cut: Option<(String, statepoint_capture::DiskCut)>,
     pub(crate) precopy: crate::machine_migration::precopy::SourcePrecopyState,
 }
@@ -126,7 +119,6 @@ impl StatePoints {
             wake: None,
             restores: HashMap::new(),
             prepared: None,
-            imported: None,
             migration_cut: None,
             precopy: Default::default(),
         }
@@ -153,70 +145,48 @@ impl StatePoints {
         self
     }
 
-    pub(crate) fn remember_imported_restore(&mut self, point: ImportedStatePoint) {
-        // Keep at most one process-local import. Once issued, Serve may
-        // already be starting its VMM and must still be able to acquire it.
-        if self.imported.as_ref().is_none_or(|prior| prior.issued_to.is_none()) {
-            self.imported = Some(ImportedRestore { point, verified_at: Instant::now(), issued_to: None });
-        }
-    }
-
-    pub(crate) fn expire_unissued_import(&mut self) {
-        if self.imported.as_ref().is_some_and(|prior| {
-            prior.issued_to.is_none() && prior.verified_at.elapsed() >= Duration::from_secs(60)
-        }) {
-            self.imported = None;
-        }
-    }
-
-    pub(crate) fn discard_imported_restore(&mut self, migration_id: &str) {
-        if self.imported.as_ref().is_some_and(|p| p.point.migration_id == migration_id) {
-            self.imported = None;
-        }
-    }
-
-    pub(crate) fn discard_unissued_import(&mut self, migration_id: &str) -> bool {
-        if self.imported.as_ref().is_some_and(|prior| {
-            prior.point.migration_id == migration_id && prior.issued_to.is_none()
-        }) {
-            self.imported = None;
-            return true;
-        }
-        false
-    }
-
-    fn verified_import(
-        &self,
-        catalog: &Catalog,
-        operation_id: &str,
-        record: &Record,
-        source: &Operation,
-    ) -> Result<Option<&ImportedRestore>> {
-        let Some(imported) = &self.imported else { return Ok(None) };
-        let verified = &imported.point.verified;
-        if verified.manifest.statepoint != record.point
-            || verified.manifest.commit_id != source.operation_id
-            || verified.manifest.required_bundle != source.bundle_digest
-            || record.manifest_digest.as_ref() != Some(&verified.manifest_digest)
-        {
-            return Ok(None);
-        }
-        let migration_id = &imported.point.migration_id;
-        let import_operation = crate::managed::key(migration_id, disk_closure_import::KIND, 0);
+    fn incoming_restore(
+        &self, catalog: &Catalog, objects: &File, operation_id: &str, record: &Record,
+    ) -> Result<Option<(Materialized, BTreeMap<String, File>)>> {
+        let row: Option<(String, Option<String>)> = catalog.db.query_row(
+            "SELECT m.migration_id,json_extract(i.result,'$.seal') FROM machine_migrations m
+             LEFT JOIN machine_migration_receipts i ON i.migration_id=m.migration_id AND i.step='target_image'
+                 AND json_extract(i.result,'$.capture_id')=? AND json_extract(i.result,'$.manifest_digest')=?
+             WHERE m.side='target' AND m.native_operation_id=?",
+            rusqlite::params![record.point.capture_id, record.manifest_digest, operation_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let Some((id, sealed)) = row else { return Ok(None) };
+        let seal: statepoint_store::IncomingSeal = serde_json::from_str(
+            sealed.as_deref().ok_or_else(|| integrity(io::Error::other("prepared migration image is missing")))?,
+        ).map_err(|err| integrity(err.into()))?;
         let pinned = catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM machine_migrations m
                 JOIN managed_state_restores r ON r.operation_id=m.native_operation_id
                 JOIN operations o ON o.operation_id=r.operation_id
                 JOIN root_refs p ON p.owner_id=m.migration_id
-                WHERE m.migration_id=? AND m.side='target' AND m.state IN ('imported','prepared','active')
+                WHERE m.migration_id=? AND m.state IN ('imported','prepared','active') AND o.phase='NEW'
                   AND p.owner_kind=? AND p.created_by_operation=? AND p.resource_id=? AND p.state='active'
-                  AND o.operation_id=? AND o.phase='NEW' AND r.capture_id=?)",
-            rusqlite::params![
-                migration_id, disk_closure_import::KIND, import_operation,
-                record.point.representation_id, operation_id, record.point.capture_id,
-            ],
+                  AND r.capture_id=?)",
+            rusqlite::params![id, disk_closure_import::KIND, crate::managed::key(&id, disk_closure_import::KIND, 0),
+                record.point.representation_id, record.point.capture_id],
         )?;
-        Ok(pinned.then_some(imported))
+        if !pinned {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "prepared migration image lost its operation pin"));
+        }
+        let disks = statepoint_capture::open_disks(catalog, objects, &record.point.disk_generations)
+            .map_err(statepoint_backing_fault)?;
+        if statepoint_store::disk_stamps(&disks).map_err(host_io)? != seal.disks {
+            eprintln!("resourced incoming StatePoint disk stamp changed capture={}", record.point.capture_id);
+            return Err(integrity(io::Error::other("a verified migration disk changed")));
+        }
+        let (checkpoint, ram) = statepoint_store::incoming_files(&statepoint_store::incoming_path(&self.directory, &id))
+            .map_err(integrity)?;
+        if statepoint_store::file_stamp(&checkpoint).map_err(integrity)? != seal.checkpoint
+            || statepoint_store::file_stamp(&ram).map_err(integrity)? != seal.ram {
+            return Err(integrity(io::Error::other("the prepared migration CPU or RAM inode changed")));
+        }
+        Ok(Some(((record.manifest_digest.clone().unwrap(), checkpoint, ram), disks)))
     }
 
     pub fn begin(
@@ -606,6 +576,11 @@ impl StatePoints {
         }
         let ready = json!({"phase":"prepared", "capture_id":input.capture_id, "manifest_digest":record.manifest_digest,
             "volume_restore_policy":input.volume_restore_policy.as_str(),"exact_heads":exact_heads});
+        if let Some(operation_id) = request.operation_id.as_deref() {
+            if self.incoming_restore(catalog, objects, operation_id, &record)?.is_some() {
+                return Ok(ready);
+            }
+        }
         if let Some(job) = self.restores.get(&input.capture_id) {
             if !job.thread.is_finished() {
                 return Ok(json!({"phase":"preparing", "capture_id":input.capture_id}));
@@ -627,26 +602,6 @@ impl StatePoints {
             id == &input.capture_id && record.manifest_digest.as_ref() == Some(&artifact.0)
         }) {
             return Ok(ready);
-        }
-        if let Some(operation_id) = request.operation_id.as_deref() {
-            if let Some(imported) = self.verified_import(catalog, operation_id, &record, &source)? {
-                let disks = statepoint_capture::open_disks(catalog, objects, &record.point.disk_generations);
-                if disks.is_ok_and(|disks| {
-                    statepoint_store::disk_stamps(&disks)
-                        .is_ok_and(|stamps| stamps == imported.point.verified.disks)
-                }) {
-                    let imported = self.imported.as_mut().unwrap();
-                    if imported.issued_to.is_none() {
-                        eprintln!(
-                            "resourced statepoint reused capture={} migration={} operation={operation_id}",
-                            input.capture_id, imported.point.migration_id,
-                        );
-                        imported.issued_to = Some(operation_id.to_owned());
-                    }
-                    return Ok(ready);
-                }
-                self.imported = None;
-            }
         }
         if !self.restores.is_empty() {
             return Err(limits());
@@ -750,37 +705,25 @@ impl StatePoints {
                 return Err(Fault::new("E_FENCE_UNPROVEN", "same-instance checkpoint restore requires a fenced rollback source"));
             }
         }
-        let imported = self.verified_import(catalog, &operation.operation_id, &point, &source)?
-            .filter(|p| p.issued_to.as_ref() == Some(&operation.operation_id));
-        let (digest, checkpoint, ram) = match imported {
-            Some(p) => {
-                let verified = &p.point.verified;
-                (&verified.manifest_digest, &verified.checkpoint, &verified.ram)
-            }
+        let incoming = self.incoming_restore(catalog, objects, &operation.operation_id, &point)?;
+        let reused = incoming.is_some();
+        let ((digest, checkpoint, ram), disks) = match incoming {
+            Some((ref artifact, disks)) => (artifact, disks),
             None => {
-                let (_, (digest, checkpoint, ram)) = self.prepared.as_ref()
+                let (_, artifact) = self.prepared.as_ref()
                     .filter(|(id, _)| *id == input.capture_id)
                     .ok_or_else(|| Fault::new(
                         "E_RESOURCE_UNAVAILABLE", "verified StatePoint restore preparation is missing",
                     ))?;
-                (digest, checkpoint, ram)
+                let disks = statepoint_capture::open_disks(catalog, objects, &point.point.disk_generations)
+                    .map_err(statepoint_backing_fault)?;
+                (artifact, disks)
             }
         };
         if point.manifest_digest.as_ref() != Some(digest) {
-            return Err(Fault::new(
-                "E_STATEPOINT_CORRUPT",
-                "prepared StatePoint no longer matches the catalog",
-            ));
+            return Err(integrity(io::Error::other("prepared StatePoint no longer matches the catalog")));
         }
         let resource = &point.point.representation_id;
-        let disks = statepoint_capture::open_disks(catalog, objects, &point.point.disk_generations)
-            .map_err(statepoint_backing_fault)?;
-        if let Some(imported) = imported {
-            if statepoint_store::disk_stamps(&disks).map_err(host_io)? != imported.point.verified.disks {
-                return Err(Fault::new("E_STATEPOINT_CORRUPT",
-                    "an imported StatePoint disk changed before restore attachment"));
-            }
-        }
         // The target compares this proof to its attached read-only FDs.
         let disk_identities = disks.into_iter().map(|(id, file)| {
             let (dev, ino) = crate::backing_identity::live(&file).map_err(host_io)?;
@@ -818,6 +761,9 @@ impl StatePoints {
         )? != 1 {
             return Err(conflict("StatePoint restore lease, policy or RAM file changed"));
         }
+        if reused && lease.delivered == 0 {
+            eprintln!("resourced statepoint reused capture={} operation={}", input.capture_id, lease.operation_id);
+        }
         let descriptors = vec![checkpoint.into(), ram.into()];
         Ok(Prepared {
             table: ipc::fd_entries(resource, &["statepoint_checkpoint", "statepoint_ram"]),
@@ -847,12 +793,6 @@ impl StatePoints {
             .is_some_and(|(id, _)| Some(id) == unused.as_ref())
         {
             self.prepared = None;
-        }
-        if self.imported.as_ref().is_some_and(|p|
-            p.issued_to.as_ref() == Some(&lease.operation_id)
-            && Some(&p.point.verified.manifest.statepoint.capture_id) == unused.as_ref()
-        ) {
-            self.imported = None;
         }
         Ok(())
     }

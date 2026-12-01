@@ -227,6 +227,7 @@ struct Plan {
 
 impl Plan {
     fn execute(mut self, cancel: &Cancel) -> Result<Prepared> {
+        let started = crate::boot_environment::wall_ms();
         let mut hashes = BTreeMap::new();
         let mut member_digests = self.require_member_digests.then(BTreeMap::new);
         for capture in &mut self.manifest.captures {
@@ -315,6 +316,12 @@ impl Plan {
             ));
         }
         let file = manifest_file(&raw)?;
+        if self.manifest.backup_id.starts_with("migration-") {
+            eprintln!(
+                "resourced migration pin backup={} started_unix_ms={started} unix_ms={}",
+                self.manifest.backup_id, crate::boot_environment::wall_ms(),
+            );
+        }
         Ok(Prepared {
             digest: digest(raw.as_bytes()),
             raw,

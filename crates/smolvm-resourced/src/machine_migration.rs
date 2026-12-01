@@ -1646,7 +1646,15 @@ fn prepare_target(
             mode: crate::managed_state_restore::RestoreMode::CloneConflicts,
             network_id: None,
         };
-        crate::managed_state_restore::submit_migration(catalog, &native, restore, &input.ticket().id, points)?;
+        let restore = crate::managed_state_restore::submit_migration(catalog, &native, restore)?;
+        if restore.phase == "ABORTED" {
+            if let Some(error) = crate::managed_state_restore::receipt(catalog, &restore)?
+                .filter(|error| error["error_code"] == "E_STATEPOINT_CORRUPT")
+            {
+                return Err(Fault::new("E_STATEPOINT_CORRUPT", error["error"].as_str().unwrap_or("target image rejected")));
+            }
+            return Err(fenced("target rejected the prepared StatePoint"));
+        }
         if let Some((transfer, spec)) = transfer.as_ref().zip(network_spec.as_ref()) {
             reserve_target_tap(catalog, network, input, &native, spec, transfer)?;
         }
@@ -2874,8 +2882,9 @@ impl crate::worker::Worker {
                 }) {
                     return Err(crate::bulk_work::deferred());
                 }
-                self.statepoints.discard_imported_restore(&input.ticket().id);
                 self.precopy_target.remove(&input.ticket().id);
+                crate::statepoint_store::retire_incoming(self.statepoints.directory(), &input.ticket().id)
+                    .map_err(Fault::host_io)?;
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
                 release_import(
                     &mut self.catalog,
@@ -3023,8 +3032,9 @@ impl crate::worker::Worker {
                     input.request.ready.as_ref(),
                 )?;
                 record_decision(&self.catalog, &input, decision.as_deref())?;
-                self.statepoints.discard_imported_restore(&input.ticket().id);
                 self.precopy_target.remove(&input.ticket().id);
+                crate::statepoint_store::retire_incoming(self.statepoints.directory(), &input.ticket().id)
+                    .map_err(Fault::host_io)?;
                 release_import(
                     &mut self.catalog,
                     &mut self.closure_imports,

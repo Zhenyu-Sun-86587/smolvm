@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MANIFEST: &str = "CaptureManifest.json";
@@ -544,9 +544,9 @@ pub(crate) fn write_capture(
         let chunks = plan.chunks.len();
         let dirty = plan.dirty_chunks.len();
         eprintln!(
-            "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={chunks} dirty_chunks={dirty} reused_chunks={} duration_us={}",
+            "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={chunks} dirty_chunks={dirty} reused_chunks={} duration_us={} unix_ms={}",
             manifest.statepoint.capture_id, plan.session, plan.epoch,
-            chunks.saturating_sub(dirty), started.elapsed().as_micros(),
+            chunks.saturating_sub(dirty), started.elapsed().as_micros(), crate::boot_environment::wall_ms(),
         );
     }
     Ok((manifest, computed))
@@ -783,17 +783,45 @@ pub(crate) fn verify_retained_ram(
     Ok(())
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IncomingSeal {
+    pub(crate) checkpoint: DiskStamp,
+    pub(crate) ram: DiskStamp,
+    pub(crate) disks: BTreeMap<String, DiskStamp>,
+}
+
+pub(crate) fn incoming_path(points: &Path, migration: &str) -> PathBuf {
+    points.join(".incoming").join(migration)
+}
+
+pub(crate) fn retire_incoming(points: &Path, migration: &str) -> io::Result<()> {
+    match fs::remove_dir_all(incoming_path(points, migration)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub(crate) fn incoming_files(path: &Path) -> io::Result<(File, File)> {
+    let open = |name| OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path.join(name));
+    Ok((open(CHECKPOINT)?, open(MEMORY)?))
+}
+
 pub(crate) fn finish_migration_import(
     directory: &Path,
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
     cancel: &crate::bulk_work::Cancel,
     verified: &BTreeMap<String, VerifiedDigest>,
-    ram: impl FnOnce(&ChunkedFile) -> crate::ipc::Result<File>,
-) -> crate::ipc::Result<(File, File, Vec<VerifiedDigest>)> {
+    destination: &Path,
+    ram: impl FnOnce(&ChunkedFile, &Path) -> crate::ipc::Result<()>,
+) -> crate::ipc::Result<(IncomingSeal, Vec<VerifiedDigest>)> {
     let invalid_import = |error: io::Error| crate::ipc::Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
-    let (assets, computed) = disk_digests_verified(disks, false, Some(cancel), verified, "import").map_err(invalid_import)?;
-    if assets != manifest.disk_assets {
+    let disk_before = disk_stamps(&disks).map_err(invalid_import)?;
+    let inputs = disks.iter().map(|(id, file)| Ok((id.clone(), file.try_clone()?)))
+        .collect::<io::Result<_>>().map_err(invalid_import)?;
+    let (assets, computed) = disk_digests_verified(inputs, false, Some(cancel), verified, "import").map_err(invalid_import)?;
+    if assets != manifest.disk_assets || disk_stamps(&disks).map_err(invalid_import)? != disk_before {
         return Err(invalid_import(invalid("StatePoint disk generation length or hash changed")));
     }
     let artifact = directory.join(&manifest.statepoint.representation_id);
@@ -815,11 +843,23 @@ pub(crate) fn finish_migration_import(
         }
     }
     manifest.statepoint.validate_checkpoint(&bytes).map_err(invalid_import)?;
-    let mut checkpoint = tempfile::tempfile_in(directory).map_err(invalid_import)?;
-    checkpoint.write_all(&bytes).map_err(invalid_import)?;
-    checkpoint.rewind().map_err(invalid_import)?;
-    let checkpoint = File::open(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&checkpoint))).map_err(invalid_import)?;
-    Ok((checkpoint, ram(&image)?, computed))
+    let parent = destination.parent().unwrap();
+    fs::create_dir_all(parent).map_err(invalid_import)?;
+    let stage = tempfile::tempdir_in(parent).map_err(invalid_import)?;
+    let mut checkpoint = OpenOptions::new().write(true).create_new(true).mode(0o400)
+        .open(stage.path().join(CHECKPOINT)).map_err(invalid_import)?;
+    checkpoint.write_all(&bytes).and_then(|()| checkpoint.sync_all()).map_err(invalid_import)?;
+    ram(&image, &stage.path().join(MEMORY))?;
+    let (checkpoint, ram) = incoming_files(stage.path()).map_err(invalid_import)?;
+    let seal = IncomingSeal {
+        checkpoint: file_stamp(&checkpoint).map_err(invalid_import)?,
+        ram: file_stamp(&ram).map_err(invalid_import)?,
+        disks: disk_before,
+    };
+    File::open(stage.path()).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
+    fs::rename(stage.path(), destination).map_err(invalid_import)?;
+    File::open(parent).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
+    Ok((seal, computed))
 }
 
 pub(crate) fn materialize_in(

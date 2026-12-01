@@ -199,7 +199,6 @@ struct IncomingRam {
     file: File,
     hashes: Vec<Option<String>>,
     bytes: u64,
-    sealed: bool,
     stamp: DiskStamp,
 }
 
@@ -245,23 +244,23 @@ impl TargetPrecopyStore {
         file.set_len(bytes).map_err(precopy_invalid)?;
         let stamp = statepoint_store::file_stamp(&file).map_err(precopy_invalid)?;
         state.ram.insert(migration.into(), IncomingRam {
-            file, bytes, stamp, hashes: vec![None; bytes.div_ceil(CHUNK_SIZE as u64) as usize], sealed: false,
+            file, bytes, stamp, hashes: vec![None; bytes.div_ceil(CHUNK_SIZE as u64) as usize],
         });
         Ok(path)
     }
 
     pub(crate) fn finish_ram(
         &self, migration: &str, index: &checkpoint_store::ChunkedFile,
-        cancel: &crate::bulk_work::Cancel,
-    ) -> Result<File> {
+        cancel: &crate::bulk_work::Cancel, destination: &Path,
+    ) -> Result<()> {
         let mut state = self.inner.lock().unwrap();
-        let ram = state.ram.get_mut(migration).ok_or_else(|| precopy_invalid("missing prepared target RAM"))?;
-        if statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)? != ram.stamp ||
-            ram.bytes != index.size() || ram.hashes.len() != index.chunks() {
+        let ram = state.ram.get(migration).ok_or_else(|| precopy_invalid("missing prepared target RAM"))?;
+        let source = self.root.join(migration).join("memory.raw");
+        if statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)? != ram.stamp
+            || statepoint_store::file_stamp(&File::open(&source).map_err(precopy_invalid)?).map_err(precopy_invalid)? != ram.stamp
+            || ram.bytes != index.size() || ram.hashes.len() != index.chunks()
+        {
             return Err(precopy_invalid("incoming RAM index differs from the target geometry"));
-        }
-        if ram.sealed && ram.hashes != index.hashes() {
-            return Err(precopy_invalid("sealed target RAM differs from the final index"));
         }
         let bytes = index.hashes().iter().zip(&ram.hashes)
             .filter(|(wanted, have)| wanted.is_some() && wanted != have).count() as u64 * CHUNK_SIZE as u64;
@@ -276,11 +275,11 @@ impl TargetPrecopyStore {
                 None => Ok(()),
             }
         }).map_err(precopy_invalid)?;
-        ram.hashes.clone_from_slice(index.hashes());
-        ram.file.sync_data().map_err(precopy_invalid)?;
-        ram.stamp = statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)?;
-        ram.sealed = true;
-        File::open(format!("/proc/self/fd/{}", ram.file.as_raw_fd())).map_err(precopy_invalid)
+        fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o400)).map_err(precopy_invalid)?;
+        ram.file.sync_all().map_err(precopy_invalid)?;
+        fs::rename(&source, destination).map_err(precopy_invalid)?;
+        state.ram.remove(migration);
+        Ok(())
     }
 
     pub(crate) fn remove(&self, migration_id: &str) {
@@ -291,10 +290,7 @@ impl TargetPrecopyStore {
             guard.by_migration.remove(migration_id);
             guard.ram.remove(migration_id);
         }
-        let dir = self.root.join(migration_id);
-        if dir.exists() {
-            let _ = fs::remove_dir_all(dir);
-        }
+        let _ = fs::remove_dir_all(self.root.join(migration_id));
     }
 
     pub(crate) fn store_verified(
@@ -346,6 +342,7 @@ impl TargetPrecopyStore {
             tmp.write_all(compressed).map_err(precopy_invalid)?;
             let perms = std::os::unix::fs::PermissionsExt::from_mode(0o400);
             fs::set_permissions(tmp.path(), perms).map_err(precopy_invalid)?;
+            tmp.as_file().sync_all().map_err(precopy_invalid)?;
             match tmp.persist_noclobber(&dest) {
                 Ok(file) => statepoint_store::file_stamp(&file).map_err(precopy_invalid)?,
                 Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => verify_existing()?,
@@ -356,7 +353,7 @@ impl TargetPrecopyStore {
         let mut guard = self.inner.lock().unwrap();
         if !indices.is_empty() {
             let ram = guard.ram.get_mut(migration_id).ok_or_else(|| precopy_invalid("missing prepared target RAM"))?;
-            if ram.sealed || statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)? != ram.stamp ||
+            if statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)? != ram.stamp ||
                 indices.iter().any(|&slot| ram.chunk_len(slot) != Some(raw.len())) {
                 return Err(precopy_invalid("ram chunk is outside the open target geometry"));
             }
@@ -387,50 +384,21 @@ impl TargetPrecopyStore {
         Ok(inserted)
     }
 
-    /// Return a bounded page of verified precopy chunks for `migration_id` whose
-    /// backing file on disk still matches its verified `DiskStamp`, keeping
-    /// each Worker seqpacket reply safely under `ipc::MAX_PACKET` (64 KiB).
+    /// Offer the recorded hashes. Adoption checks the live file before using it.
     pub(crate) fn query_valid_page(
-        &self,
-        migration_id: &str,
-        after: Option<&str>,
-        limit: usize,
+        &self, migration_id: &str, after: Option<&str>, limit: usize,
     ) -> (BTreeMap<String, String>, Option<String>) {
-        let mut out = BTreeMap::new();
-        if !valid_id(migration_id) {
-            return (out, None);
-        }
-        let limit = limit.clamp(1, 256);
-        let snapshot: Vec<(String, VerifiedTargetChunk)> = {
-            let guard = self.inner.lock().unwrap();
-            match guard.by_migration.get(migration_id) {
-                Some(entries) => entries
-                    .iter()
-                    .filter(|(k, _)| after.is_none_or(|cursor| k.as_str() > cursor))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                None => return (out, None),
-            }
+        use std::ops::Bound::{Excluded, Unbounded};
+        let guard = self.inner.lock().unwrap();
+        let Some(entries) = guard.by_migration.get(migration_id) else {
+            return (BTreeMap::new(), None);
         };
-        let dir = self.root.join(migration_id);
-        let mut last_key = None;
-        for (hash, entry) in snapshot {
-            let path = dir.join(&hash);
-            let ok = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)
-                .and_then(|f| statepoint_store::file_stamp(&f))
-                .is_ok_and(|live| live == entry.stamp);
-            if ok {
-                if out.len() >= limit {
-                    return (out, last_key);
-                }
-                last_key = Some(hash.clone());
-                out.insert(hash, entry.compressed_digest);
-            }
-        }
-        (out, None)
+        let mut page = entries.range((after.map_or(Unbounded, |key| Excluded(key.to_owned())), Unbounded));
+        let out: BTreeMap<_, _> = page.by_ref().take(limit.clamp(1, 256))
+            .map(|(hash, chunk)| (hash.clone(), chunk.compressed_digest.clone()))
+            .collect();
+        let cursor = page.next().and_then(|_| out.last_key_value().map(|(hash, _)| hash.clone()));
+        (out, cursor)
     }
 
     #[cfg(test)]
@@ -440,7 +408,7 @@ impl TargetPrecopyStore {
 
     /// Verify and hard-link one precopied chunk into the target `receive` stage.
     /// Returns `E_MIGRATION_PRECOPY_UNAVAILABLE` if missing or modified so the
-    /// Controller can transparently retry the full transfer.
+    /// source can retransmit the missing class of assets.
     pub(crate) fn adopt_into_stage(
         &self,
         migration_id: &str,

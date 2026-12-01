@@ -131,13 +131,13 @@ pub(crate) fn exact_heads(
 }
 
 pub(crate) fn submit(catalog: &mut Catalog, request: &Request, input: Input) -> Result<Operation> {
-    queue(catalog, request, input, None, None)
+    queue(catalog, request, input, None, false)
 }
 
 pub(crate) fn submit_migration(
-    catalog: &mut Catalog, request: &Request, input: Input, id: &str, points: &mut crate::statepoints::StatePoints,
+    catalog: &mut Catalog, request: &Request, input: Input,
 ) -> Result<Operation> {
-    queue(catalog, request, input, None, Some((id, points)))
+    queue(catalog, request, input, None, true)
 }
 
 pub(crate) fn queue_rollback(
@@ -186,7 +186,7 @@ pub(crate) fn queue_rollback(
         }),
         json!({}),
     );
-    queue(catalog, &request, Input { name: name.into(), capture_id: restore_capture_id.into(), mode, network_id: None }, Some(&parent.operation_id), None)
+    queue(catalog, &request, Input { name: name.into(), capture_id: restore_capture_id.into(), mode, network_id: None }, Some(&parent.operation_id), false)
 }
 
 fn queue(
@@ -194,9 +194,8 @@ fn queue(
     request: &Request,
     input: Input,
     predecessor: Option<&str>,
-    imported_restore: Option<(&str, &mut crate::statepoints::StatePoints)>,
+    migration: bool,
 ) -> Result<Operation> {
-    let migration = imported_restore.is_some();
     let (id, _) = request.operation()?;
     let (route, bundle, expected) = request.scope()?;
     if route != "deep"
@@ -400,17 +399,7 @@ fn queue(
         if migration {
             crate::machine_migration::consume_prewarm_budget(tx, id, capacity)?;
         }
-        let reserve = || crate::admission::reserve(tx, id, &expected.instance_id, capacity);
-        reserve().or_else(|error| {
-            if let Some((migration_id, points)) = imported_restore {
-                if error.code == "E_RESOURCE_LIMIT" && points.discard_unissued_import(migration_id) {
-                    // Reclaim only a disposable reader before rechecking the same
-                    // single admission. The durable portable StatePoint stays pinned.
-                    return reserve();
-                }
-            }
-            Err(error)
-        })?;
+        crate::admission::reserve(tx, id, &expected.instance_id, capacity)?;
         if migration {
             for device in &devices {
                 let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM volume_heads WHERE volume_id=?)",

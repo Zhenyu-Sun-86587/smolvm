@@ -2891,7 +2891,7 @@ fn serve(
     let _catalog_lock = process_lock(&state.join("catalog.lock"))?;
     let objects = state.join("objects");
     let statepoints = state.join("statepoints");
-    let migration_intake = state.join("migration-receive");
+    let migration_intake = statepoints.join(".migration-receive");
     let network_namespaces = state.join("network-namespaces");
     for dir in [&objects, &statepoints, &migration_intake, &network_namespaces] {
         private_dir(dir)?;
@@ -3029,12 +3029,7 @@ fn serve(
             // Complete admitted work independently of the client socket.
             // A failed, disconnected or stale reply cannot hold either lane.
             worker.backup_closures.reap(&mut worker.catalog);
-            if let Some(point) = worker
-                .closure_imports
-                .reap(&mut worker.catalog, &worker.objects)
-            {
-                worker.statepoints.remember_imported_restore(point);
-            }
+            worker.closure_imports.reap(&mut worker.catalog, &worker.objects);
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
         if Instant::now() >= next_guard_check {
@@ -3047,7 +3042,6 @@ fn serve(
             next_guard_check = Instant::now() + guard_interval;
         }
         if Instant::now() >= next_stop_check {
-            worker.statepoints.expire_unissued_import();
             run_step("capture source recovery", worker.reconcile_capture_source_exits());
             run_step("Kernel CoW anchor recovery", crate::kernel_mm_anchor::reconcile(&worker.catalog));
             run_step("native recovery", worker.recover_live_descriptors());
