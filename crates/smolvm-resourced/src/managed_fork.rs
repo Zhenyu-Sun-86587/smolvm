@@ -805,13 +805,16 @@ impl Job {
         let inv = ep.inventory()?;
         match inv.source_disposition.as_str() {
             "HELD" => {
-                crate::kernel_mm_anchor::quiesce_unpublished(c, &self.id, &self.resource)?;
-                ep.command(&format!("CAPTURE_KERNEL_ABANDON {scope}"))?;
+                let status: Value = serde_json::from_str(&ep.command(&format!("CAPTURE_QUERY {scope}"))?).map_err(invalid)?;
+                if status["phase"] == "prepared" {
+                    crate::kernel_mm_anchor::quiesce_unpublished(c, &self.id, &self.resource)?;
+                    ep.command(&format!("CAPTURE_KERNEL_ABANDON {scope}"))?;
+                }
                 let disposition = if self.finishes_in_standby() { "RETURN_STANDBY" } else { "CONTINUE" };
                 ep.command(&format!("CAPTURE_FINISH {scope} {disposition}"))?;
             }
             "STANDBY" | "WAKING" if self.original == "RUNNING" => {
-                ep.command(&format!("STANDBY_WAKE {scope}"))?;
+                ep.command(&format!("STANDBY_WAKE_WAIT {scope}"))?;
             }
             current if current == self.original => {
                 let reason = batch_error(c, &self.id)?;
@@ -1658,14 +1661,6 @@ fn release(c: &mut Catalog, j: &Job) -> Result<()> {
     Ok(())
 }
 fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
-    let parent = c.operation(&j.id)?;
-    let (template, disks, namespace): (String, String, String) = c.db.query_row(
-        "SELECT template,disk_json,serve_instance FROM managed_fork_batches WHERE operation_id=?",
-        [&j.id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let base: Machine = serde_json::from_str(&template).map_err(invalid)?;
-    let disks: BTreeMap<String, (String,String)> = serde_json::from_str(&disks).map_err(invalid)?;
     let mut pending = c.query_vec(
         "SELECT ch.operation_id,ch.name,ch.instance_id,ch.prior_epoch FROM managed_fork_children ch
          LEFT JOIN operations o ON o.operation_id=ch.operation_id
@@ -1694,34 +1689,39 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
             pending.clear();
         }
     }
-    match c.ready() {
-        Ok(()) => (),
-        Err(error) if error.code == "E_RECOVERING" => pending.clear(),
-        Err(error) => return Err(error),
-    }
-    let mut launches = Vec::with_capacity(pending.len());
-    for (op, name, instance, epoch) in pending {
-        let mut machine = base.clone();
-        machine.name = name.clone();
-        machine.memory_fork_profile = j.kernel_cow.then(|| PROFILE.to_owned());
-        for d in &mut machine.disks {
-            d.volume_id = None;
-            d.generation_id = disks.get(&d.device_id).ok_or_else(||conflict("capture omits declared disk"))?.0.clone();
+    if !pending.is_empty() {
+        match c.ready() {
+            Ok(()) => (),
+            Err(error) if error.code == "E_RECOVERING" => return Ok(()),
+            Err(error) => return Err(error),
         }
-        let expected = crate::ipc::Expected { instance_id: instance.clone(), incarnation_id: None, execution_epoch: epoch };
-        let mut devices = machine.devices(c, &op, &parent.route_id, &parent.bundle_digest, &expected)?;
-        for device in &mut devices {
-            if device.disk.read_only {
-                device.volume_id=disks.get(&device.disk.device_id).ok_or_else(||conflict("captured read-only volume missing"))?.1.clone();
+        let parent = c.operation_head(&j.id)?;
+        let (template, disks, namespace): (String, String, String) = c.db.query_row(
+            "SELECT template,disk_json,serve_instance FROM managed_fork_batches WHERE operation_id=?",
+            [&j.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut base: Machine = serde_json::from_str(&template).map_err(invalid)?;
+        let disks: BTreeMap<String, (String, String)> = serde_json::from_str(&disks).map_err(invalid)?;
+        base.memory_fork_profile = j.kernel_cow.then(|| PROFILE.to_owned());
+        for disk in &mut base.disks {
+            disk.volume_id = None;
+            disk.generation_id = disks.get(&disk.device_id)
+                .ok_or_else(|| conflict("capture omits declared disk"))?.0.clone();
+        }
+        let mut launches = Vec::with_capacity(pending.len());
+        for (op, name, instance, epoch) in pending {
+            base.name = name.clone();
+            let expected = crate::ipc::Expected { instance_id: instance.clone(), incarnation_id: None, execution_epoch: epoch };
+            let mut devices = base.devices(c, &op, &parent.route_id, &parent.bundle_digest, &expected)?;
+            for device in devices.iter_mut().filter(|device| device.disk.read_only) {
+                device.volume_id = disks.get(&device.disk.device_id)
+                    .ok_or_else(|| conflict("captured read-only volume missing"))?.1.clone();
             }
+            let inc = key(&op, "vmm", 0);
+            let digest = sha256_digest(format!("{}:{}:{name}", parent.request_digest, j.resource).as_bytes());
+            launches.push((op, name, instance, epoch, inc, digest,
+                serde_json::to_string(&base).map_err(invalid)?, serde_json::to_string(&devices).map_err(invalid)?));
         }
-        let inc = key(&op, "vmm", 0);
-        let digest = sha256_digest(format!("{}:{}:{}", parent.request_digest, j.resource, name).as_bytes());
-        let spec = serde_json::to_string(&machine).map_err(invalid)?;
-        let devices = serde_json::to_string(&devices).map_err(invalid)?;
-        launches.push((op, name, instance, epoch, inc, digest, spec, devices));
-    }
-    if !launches.is_empty() {
         let mut tx = c.db.transaction()?;
         for (op, name, instance, epoch, inc, digest, spec, devices) in launches {
             let child = tx.savepoint()?;
