@@ -1113,12 +1113,12 @@ mod tests {
                 })).unwrap(),
             }),
         ).unwrap();
-        let (outer, inner, closure, mut file) = crate::backup_closure::read_live_cut(
+        let (cut_digest, closure, mut file) = crate::backup_closure::read_live_cut(
             root.path(), "image", "migration", &bundle, "reader:1",
         ).unwrap();
         let mut encoded = Vec::new();
         file.read_to_end(&mut encoded).unwrap();
-        assert_eq!(outer, digest(&encoded));
+        assert_eq!(cut_digest, digest(&encoded));
         assert_eq!(closure.captures[0].point, point);
         assert_eq!(closure.captures[0].manifest_digest, manifest.digest().unwrap());
         assert!(closure.captures[0].origin.is_some());
@@ -1130,15 +1130,12 @@ mod tests {
             let member = crate::backup_closure::open_member(&source, &format!("image/{path}")).unwrap();
             assert_eq!(member.metadata().unwrap().len(), *length);
         }
-        let decoded: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        let native = decoded["closure"].as_str().unwrap();
-        assert_eq!(inner, digest(native.as_bytes()));
-        fs::write(root.path().join("closure.json"), native).unwrap();
+        fs::write(root.path().join("closure.json"), &encoded).unwrap();
         let archive = File::open(root.path()).unwrap();
-        assert!(crate::backup_closure::load(&archive, &inner, &bundle, "reader:1").is_err());
-        assert!(crate::backup_closure::load_with_cut(&archive, &inner, &bundle, "reader:1", Some("migration")).is_ok());
-        assert!(crate::backup_closure::load_with_cut(&archive, &inner, &bundle, "reader:1", Some("other")).is_err());
-        crate::disk_closure_import::check_live_ram_receive(root.path(), &closure, &decoded, &bytes);
+        assert!(crate::backup_closure::load(&archive, &cut_digest, &bundle, "reader:1").is_err());
+        assert!(crate::backup_closure::decode_live_cut(&encoded, &bundle, "reader:1", "migration").is_ok());
+        assert!(crate::backup_closure::decode_live_cut(&encoded, &bundle, "reader:1", "other").is_err());
+        crate::disk_closure_import::check_live_ram_receive(root.path(), &closure, &encoded, &bytes);
     }
 
     #[test]

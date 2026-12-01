@@ -210,7 +210,7 @@ pub(crate) struct MigrationCapture {
     pub operation_id: String,
     pub manifest_digest: String,
     pub source: crate::ipc::Expected,
-    pub cut_closure_digest: String,
+    pub cut_digest: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -886,23 +886,21 @@ impl Actor {
             Some(Migration::Target { capture, .. }) => capture.as_ref(),
             _ => None,
         };
-        if capture.is_some_and(|capture| capture.cut_closure_digest != input.worker_manifest_digest) {
+        if capture.is_some_and(|capture| capture.cut_digest != input.worker_manifest_digest) {
             return Err(invalid("Live cut digest differs from the original source hold"));
         }
         let stream = request.fd_table[0].role == STREAM_ROLE;
-        let archive = self.archive(
+        let mut archive = self.archive(
             descriptors.into_iter().next().unwrap(), stream, &input, bundle,
             capture,
         )?;
-        let (manifest, _) = backup_closure::load_with_cut(
-            &archive.directory,
-            &input.worker_manifest_digest,
-            bundle,
-            &input.state_reader_id,
-            capture.map(|capture| capture.migration_id.as_str()),
-        )
-        .map_err(invalid)?;
-        if let Some(received) = &archive.received {
+        let manifest = if let Some(received) = archive.received.as_mut().filter(|_| capture.is_some()) {
+            received.live_cut.take().ok_or_else(|| invalid("source Live cut is missing"))?
+        } else {
+            backup_closure::load(&archive.directory, &input.worker_manifest_digest, bundle, &input.state_reader_id)
+                .map_err(invalid)?.0
+        };
+        if let Some(received) = archive.received.as_ref().filter(|_| capture.is_none()) {
             received.check_manifest(&manifest)?;
         }
         if let Some(Migration::Template { root, .. }) = &migration {
@@ -912,9 +910,6 @@ impl Actor {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        if let Some(capture) = capture {
-            migration_capture(&manifest, capture, &input.generation_ids)?;
-        }
         if completed {
             let tx = catalog
                 .db

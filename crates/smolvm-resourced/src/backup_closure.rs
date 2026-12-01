@@ -68,6 +68,10 @@ pub(crate) struct Manifest {
     #[serde(default)]
     pub block_digests: BTreeMap<String, String>,
     pub members: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_digests: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    precopied: Vec<String>,
 }
 
 impl Manifest {
@@ -76,6 +80,7 @@ impl Manifest {
             schema: schema.into(), backup_id: id, bundle_digest: bundle,
             state_reader_id: reader, generations, captures: Vec::new(),
             blocks: BTreeMap::new(), block_digests: BTreeMap::new(), members: BTreeMap::new(),
+            member_digests: BTreeMap::new(), precopied: Vec::new(),
         }
     }
 
@@ -90,11 +95,11 @@ impl Manifest {
         self.blocks.insert(id, spec);
     }
 
-    fn encode(&self, digests: Option<BTreeMap<String, String>>, precopied: Vec<String>) -> io::Result<String> {
+    fn encode(&self, digests: Option<BTreeMap<String, String>>) -> io::Result<String> {
         let closure = serde_json::to_string(self)?;
         let raw = match digests {
             Some(member_digests) => serde_json::to_string(&TransferManifest {
-                schema: TRANSFER_SCHEMA.into(), closure, member_digests, precopied,
+                schema: TRANSFER_SCHEMA.into(), closure, member_digests,
             })?,
             None => closure,
         };
@@ -113,8 +118,6 @@ struct TransferManifest {
     schema: String,
     closure: String,
     member_digests: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    precopied: Vec<String>,
 }
 
 fn invalid(message: &str) -> Fault { Fault::new("E_BACKUP_CLOSURE_INVALID", message) }
@@ -255,12 +258,13 @@ impl LiveCut {
         });
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
-        let precopied = precopy.into_iter()
+        closure.precopied = precopy.into_iter()
             .flat_map(|plan| plan.chunks.iter().enumerate()
                 .filter(|(slot, _)| !plan.dirty_chunks.contains(slot))
                 .filter_map(|(_, hash)| hash.as_ref()))
             .collect::<BTreeSet<_>>().into_iter().cloned().collect();
-        file.write_all(closure.encode(digests, precopied)?.as_bytes())?;
+        closure.member_digests = digests.unwrap();
+        file.write_all(closure.encode(None)?.as_bytes())?;
         file.sync_all()
     }
 }
@@ -271,7 +275,7 @@ pub(crate) fn read_live_cut(
     migration: &str,
     bundle: &str,
     reader: &str,
-) -> Result<(String, String, Manifest, File)> {
+) -> Result<(String, Manifest, File)> {
     let mut file = open_member(&File::open(points).map_err(corrupt)?,
         &format!("{representation}/{LIVE_CUT_FILE}")).map_err(corrupt)?;
     let mut raw = Vec::new();
@@ -280,14 +284,8 @@ pub(crate) fn read_live_cut(
         return Err(invalid("Live migration manifest exceeds its supported size"));
     }
     file.rewind().map_err(corrupt)?;
-    let transfer: TransferManifest = serde_json::from_slice(&raw).map_err(corrupt)?;
-    if transfer.schema != TRANSFER_SCHEMA {
-        return Err(invalid("invalid Live migration transfer format"));
-    }
-    let closure_digest = digest(transfer.closure.as_bytes());
-    let closure = decode_closure(transfer.closure.as_bytes(), bundle, reader, Some(migration))
-        .map_err(corrupt)?;
-    Ok((digest(&raw), closure_digest, closure, file))
+    let closure = decode_live_cut(&raw, bundle, reader, migration).map_err(corrupt)?;
+    Ok((digest(&raw), closure, file))
 }
 
 fn pinned_manifest(catalog: &Catalog, backup: &str, bundle: &str) -> Result<String> {
@@ -409,7 +407,7 @@ impl Plan {
             };
             self.manifest.add_block(layer.spec, hash, bytes, &mut member_digests);
         }
-        let raw = self.manifest.encode(member_digests, Vec::new()).map_err(|error| {
+        let raw = self.manifest.encode(member_digests).map_err(|error| {
             if error.kind() == io::ErrorKind::FileTooLarge {
                 Fault::new("E_RESOURCE_LIMIT", error.to_string())
             } else {
@@ -837,16 +835,6 @@ pub(crate) fn load(
     bundle: &str,
     reader: &str,
 ) -> io::Result<(Manifest, Vec<u8>)> {
-    load_with_cut(archive, expected, bundle, reader, None)
-}
-
-pub(crate) fn load_with_cut(
-    archive: &File,
-    expected: &str,
-    bundle: &str,
-    reader: &str,
-    migration: Option<&str>,
-) -> io::Result<(Manifest, Vec<u8>)> {
     let mut raw = Vec::new();
     open_member(archive, "closure.json")?
         .take(MAX_MANIFEST as u64 + 1)
@@ -854,8 +842,18 @@ pub(crate) fn load_with_cut(
     if raw.len() > MAX_MANIFEST || digest(&raw) != expected {
         return Err(io::Error::other("backup closure digest mismatch"));
     }
-    let manifest = decode_closure(&raw, bundle, reader, migration)?;
+    let manifest = decode_closure(&raw, bundle, reader, None)?;
     Ok((manifest, raw))
+}
+
+pub(crate) fn decode_live_cut(raw: &[u8], bundle: &str, reader: &str, migration: &str) -> io::Result<Manifest> {
+    let manifest = decode_closure(raw, bundle, reader, Some(migration))?;
+    if !manifest.members.keys().eq(manifest.member_digests.keys())
+        || !manifest.member_digests.values().all(|hash| valid_digest(hash))
+    {
+        return Err(io::Error::other("Live cut has an incomplete member digest set"));
+    }
+    Ok(manifest)
 }
 
 fn decode_closure(raw: &[u8], bundle: &str, reader: &str, migration: Option<&str>) -> io::Result<Manifest> {
@@ -866,6 +864,7 @@ fn decode_closure(raw: &[u8], bundle: &str, reader: &str, migration: Option<&str
         || !valid_digest(bundle)
         || !valid_id(&manifest.backup_id)
         || migration.is_some_and(|id| manifest.backup_id != id)
+        || migration.is_none() && (!manifest.member_digests.is_empty() || !manifest.precopied.is_empty())
         // Reader contracts are opaque manifest values. Released readers use
         // colons between the family and source revisions.
         || reader.trim().is_empty()
@@ -1107,6 +1106,8 @@ mod tests {
             blocks: BTreeMap::new(),
             block_digests: BTreeMap::new(),
             members: BTreeMap::new(),
+            member_digests: BTreeMap::new(),
+            precopied: Vec::new(),
         };
         let cancel = Cancel::default();
         enumerate(
@@ -1132,7 +1133,6 @@ mod tests {
             schema: TRANSFER_SCHEMA.into(),
             closure: closure.clone(),
             member_digests: digest_map,
-            precopied: Vec::new(),
         })
         .unwrap();
         assert_eq!(decode_pinned(&transfer).unwrap().members, manifest.members);

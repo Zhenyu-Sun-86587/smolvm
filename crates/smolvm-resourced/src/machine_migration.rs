@@ -167,8 +167,6 @@ struct HeldDetails {
     product_volumes: Vec<products::Volume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cut_manifest_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cut_closure_digest: Option<String>,
 }
 
 pub(crate) fn plan_live_cut(
@@ -1015,7 +1013,7 @@ fn source_point(catalog: &Catalog, input: &Input) -> Result<Record> {
     catalog.require_statepoint(&managed::key(&input.op(), "point", 0))
 }
 
-fn read_source_cut(points: &Path, input: &Input, record: &Record) -> Result<(String, String, backup_closure::Manifest, File)> {
+fn read_source_cut(points: &Path, input: &Input, record: &Record) -> Result<(String, backup_closure::Manifest, File)> {
     backup_closure::read_live_cut(
         points, &record.point.representation_id, &input.ticket().id,
         &input.endpoint().bundle_digest, &input.endpoint().reader_id,
@@ -1139,7 +1137,7 @@ fn hold_source(
         [&op.operation_id],
         |row| row.get(0),
     )?;
-    let mut cut_digests = None;
+    let mut cut_manifest_digest = None;
     let (generation_ids, devices, capture_id, manifest_digest, paused_at, profile) = if input.ticket().mode == "cold" {
         if stage != "cold_hold" {
             return Err(pending("source is still entering the disk-only capture boundary"));
@@ -1192,7 +1190,7 @@ fn hold_source(
             [&input.ticket().id],
             |row| row.get(0),
         )?;
-        let (manifest, closure, contents, _) = read_source_cut(points, input, &record)?;
+        let (manifest, contents, _) = read_source_cut(points, input, &record)?;
         check_cut_capture(&contents, &record)?;
         if cut_blocks(catalog, &record.point.disk_generations)? != contents.blocks {
             return Err(fenced("Live cut differs from the sealed source disk ancestry"));
@@ -1200,12 +1198,11 @@ fn hold_source(
         if contents.captures[0].origin.as_ref() != Some(&crate::backup_import::describe(catalog, &record, &op)?) {
             return Err(fenced("Live cut launch or TAP differs from the sealed StatePoint"));
         }
-        cut_digests = Some((manifest, closure));
+        cut_manifest_digest = Some(manifest);
         (record.point.disk_generations, devices, Some(capture), Some(record.manifest_digest), parked_at, profile)
     };
     let product_volumes = product_volumes(catalog, input, &devices)?;
     products::check_held(catalog, &input.ticket().id, &product_volumes)?;
-    let (cut_manifest_digest, cut_closure_digest) = cut_digests.unzip();
     let details = HeldDetails {
         generation_ids,
         capture_operation_id: op.operation_id,
@@ -1214,7 +1211,6 @@ fn hold_source(
         profile,
         product_volumes,
         cut_manifest_digest,
-        cut_closure_digest,
     };
     let mut body = json!({
         "manifest_digest": match manifest_digest { Some(d) => json!(d), None => json!(digest(encode(&details)?.as_bytes())) },
@@ -1603,10 +1599,10 @@ fn prepare_target(
         return Err(fenced("source hold has no eligible immutable disk closure"));
     }
     let live = input.ticket().mode == "live";
-    let cut = match (live, details.cut_manifest_digest.as_deref(), details.cut_closure_digest.as_deref()) {
-        (true, Some(manifest), Some(closure)) if valid_digest(manifest) && valid_digest(closure) => Some(closure),
-        (false, None, None) => None,
-        (true, None, None) => return Err(Fault::new("E_CAPTURE_LOST", "source hold has no transferable Live cut")),
+    let cut = match (live, details.cut_manifest_digest.as_deref()) {
+        (true, Some(manifest)) if valid_digest(manifest) => Some(manifest),
+        (false, None) => None,
+        (true, None) => return Err(Fault::new("E_CAPTURE_LOST", "source hold has no transferable Live cut")),
         _ => return Err(fenced("target import does not carry the source's exact Live cut")),
     };
     let transfer = requested_transfer(input);
@@ -1691,7 +1687,7 @@ fn prepare_target(
                     .ok_or_else(|| Fault::invalid("missing capture digest"))?
                     .into(),
                 source: input.ticket().source.execution.clone(),
-                cut_closure_digest: closure.into(),
+                cut_digest: closure.into(),
             })
         } else {
             None
@@ -2604,17 +2600,12 @@ impl crate::worker::Worker {
         )? {
             return Err(fenced("Live cut lost its original StatePoint root"));
         }
-        let cut_manifest = hold["details"]["cut_manifest_digest"].as_str().filter(|d| valid_digest(d));
-        let cut_closure = hold["details"]["cut_closure_digest"].as_str().filter(|d| valid_digest(d));
-        if cut_manifest.is_none() || cut_closure.is_none()
-        {
-            return Err(fenced("source hold has no Live cut"));
-        }
+        let cut_manifest = hold["details"]["cut_manifest_digest"].as_str().filter(|d| valid_digest(d))
+            .ok_or_else(|| fenced("source hold has no Live cut"))?;
         let id = &input.ticket().id;
         let Some(member) = member else {
-            let (manifest, closure, contents, index) = read_source_cut(points, &input, &record)?;
-            check_cut_capture(&contents, &record)?;
-            if cut_manifest != Some(manifest.as_str()) || cut_closure != Some(closure.as_str()) {
+            let (manifest, _, index) = read_source_cut(points, &input, &record)?;
+            if cut_manifest != manifest {
                 return Err(fenced("Live cut manifest differs from the source hold"));
             }
             return Ok((json!({"migration_id":id,"manifest_digest":manifest}), index));
@@ -3380,7 +3371,6 @@ fn hold_stopped_source(
         profile: None,
         product_volumes,
         cut_manifest_digest: None,
-        cut_closure_digest: None,
     };
     let manifest_digest = digest(encode(&details)?.as_bytes());
     remember(
