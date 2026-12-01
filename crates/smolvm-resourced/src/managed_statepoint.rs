@@ -2,6 +2,7 @@
 use crate::catalog::{Catalog, Operation};
 use crate::ipc::{Expected, Fault, Request, Result, PROTOCOL};
 use crate::managed::key;
+use crate::managed_fork::Job;
 use crate::statepoint_capture::{Export, Purpose};
 use crate::statepoints::StatePoints;
 use rusqlite::{params, OptionalExtension};
@@ -57,36 +58,18 @@ pub(crate) fn request(op: &Operation, payload: Value) -> Request {
     }
 }
 
-struct Job {
-    id: String,
-    stage: String,
-    capture: String,
-    session: u32,
-    token: String,
-    original: String,
-    target: Option<String>,
-    mode: Option<String>,
-    kernel: bool,
-}
-
 impl Job {
-    fn next(&self,c: &mut Catalog,stage:&str) -> Result<()> {
-        let changed = c.db.execute("UPDATE managed_fork_batches SET stage=?,error=NULL WHERE operation_id=? AND stage=?",
-                     params![stage,self.id,self.stage])?;
-        c.capture_wakeup |= changed != 0;
-        Ok(())
-    }
-    fn step(&self, c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str,
+    pub(crate) fn step_durable(&self, c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str,
             anchor: Option<&mut crate::kernel_mm_anchor::Prepared>) -> Result<Option<Request>> {
         let op=c.operation(&self.id)?;
-        let capture=&self.capture;
+        let capture=&self.resource;
         if self.stage=="restore_preflight" {
             let target=self.target.as_ref().ok_or_else(||Fault::invalid("missing rollback target"))?;
             let prepare=request(&op,json!({"capture_id":target,"volume_restore_policy":self.mode}));
             let result=points.prepare_restore(c,objects,&prepare)?;
             if result["phase"]=="prepared" {
                 points.require_rollback_target(c,&prepare,&op,target)?;
-                self.next(c,if self.original=="STANDBY"{"holding"}else{"arming"})?;
+                self.advance(c,if self.original=="STANDBY"{"holding"}else{"arming"})?;
             }
             return Ok(None);
         }
@@ -125,23 +108,22 @@ impl Job {
             tx.commit()?;
             return Ok(None);
         }
-        let cancel:bool=c.db.query_row("SELECT cancel_requested FROM managed_fork_batches WHERE operation_id=?",[&self.id],|r|r.get(0))?;
         if crate::machine_migration::cold_source_operation(c, &self.id)? {
-            if cancel {
+            if self.cancel_requested {
                 let inc = op.expected_incarnation_id.as_deref().ok_or_else(|| Fault::invalid("missing cold source"))?;
                 let endpoint = crate::native_control::Endpoint::load(&c.db, inc, boot)?;
                 endpoint.command(&format!("CAPTURE_STOP_UNRESERVE {} {}", self.session, self.token))?;
-                self.next(c, "source_return")?;
+                self.advance(c, "source_return")?;
             } else if self.stage == "exporting" {
-                self.next(c, "cold_hold")?;
+                self.advance(c, "cold_hold")?;
             }
             return Ok(None);
         }
-        if cancel {
+        if self.cancel_requested {
             if c.statepoint(capture)?.is_none() {
-                self.next(c, if self.kernel { "kernel_abandon" } else { "source_return" })?;
+                self.advance(c, if self.kernel_cow { "kernel_abandon" } else { "source_return" })?;
             } else {
-                self.next(c,"abort_export")?;
+                self.advance(c,"abort_export")?;
             }
             return Ok(None);
         }
@@ -161,7 +143,7 @@ impl Job {
                 {
                     return Err(Fault::new("E_FENCE_UNPROVEN", "rollback has no exact held writer cut"));
                 }
-                self.next(c, "rollback_cut")?;
+                self.advance(c, "rollback_cut")?;
             }
             return Ok(None);
         }
@@ -173,7 +155,7 @@ impl Job {
                            purpose,session:self.session,hold_token:self.token.clone()};
         let req=request(&op,json!(export));
         if record.as_ref().is_none_or(|p|p.phase=="exporting") {
-            if self.kernel && self.stage == "exporting" && !points.export_in_progress(capture) {
+            if self.kernel_cow && self.stage == "exporting" && !points.export_in_progress(capture) {
                 let expired: bool = c.db.query_row(
                     "UPDATE managed_fork_batches
                      SET kernel_export_deadline=coalesce(kernel_export_deadline,unixepoch()+45)
@@ -193,8 +175,8 @@ impl Job {
         }
         let record=record.ok_or_else(||Fault::invalid("missing admitted export"))?;
         match self.stage.as_str() {
-            "exporting" if purpose == Purpose::Checkpoint => self.next(c,"source_return")?,
-            "exporting" => self.next(c,"durable_hold")?,
+            "exporting" if purpose == Purpose::Checkpoint => self.advance(c,"source_return")?,
+            "exporting" => self.advance(c,"durable_hold")?,
             "checkpoint_export" if record.phase=="durable" => {
                 if !crate::bucket_online::require_capture_commit(c,&op,&record)? {return Ok(None)}
                 let tx=c.db.transaction()?;
@@ -213,62 +195,39 @@ impl Job {
         }
         Ok(None)
     }
-}
 
-pub(crate) fn tick(c:&mut Catalog, points:&mut StatePoints, objects:&File, boot:&str,
-                   forks: &mut crate::managed_fork::Actor)->Result<(Vec<Request>, bool)> {
-    let jobs={
-        let mut stmt=c.db.prepare("SELECT b.operation_id,b.stage,b.capture_id,b.session,b.token,b.original,b.restore_capture_id,b.volume_restore_policy,
-          b.selected_memory_fork_backend='kernel_cow'
-          FROM managed_fork_batches b JOIN operations o USING(operation_id)
-          WHERE o.kind IN ('vm_snapshot','hibernate','vm_rollback') AND b.stage IN ('restore_preflight','exporting','checkpoint_export','durable_hold','cold_hold','rollback_target','rollback_activating')")?;
-        let rows=stmt.query_map([],|r|Ok(Job {id:r.get(0)?,stage:r.get(1)?,capture:r.get(2)?,session:r.get(3)?,token:r.get(4)?,
-                                             original:r.get(5)?,target:r.get(6)?,mode:r.get(7)?,kernel:r.get(8)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    let mut stops=Vec::new();
-    let mut active = false;
-    for job in jobs {
-        match job.step(c,points,objects,boot,forks.prepared(&job.id)) {
-            Ok(Some(stop))=>stops.push(stop),
-            // A durable hold can intentionally last through a migration transfer
-            // or a Bucket commit. The fast lane still reaps in-flight exports.
-            Ok(None) => active |= !matches!(job.stage.as_str(), "durable_hold" | "checkpoint_export" | "cold_hold"),
-            Err(error)=>{
-                c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",params![error.message,job.id,error.message])?;
-                if job.kernel && (error.code == "E_CAPTURE_LOST" || job.stage == "exporting"
-                    && matches!(error.code, "E_CAPTURE_TIMEOUT" | "E_KERNEL_ANCHOR_UNAVAILABLE" | "E_STATE_CONFLICT" | "E_INVALID_REQUEST"))
-                {
-                    let (released, phase) = c.db.query_row(
-                        "SELECT b.source_released,p.phase FROM managed_fork_batches b
-                         LEFT JOIN statepoints p USING(capture_id) WHERE b.operation_id=?",
-                        [&job.id], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
-                    )?;
-                    if released {
-                        if phase.as_deref() == Some("exporting") {
-                            let failed = c.require_statepoint(&job.capture)?;
-                            c.abort_statepoint(&failed)?;
-                        }
-                        crate::managed_fork::finish_abort(c, &job.id, Some(&error.message))?;
-                    } else {
-                        let next = if phase.is_some() { "abort_export" } else { "kernel_abandon" };
-                        c.db.execute(
-                            "UPDATE managed_fork_batches SET stage=? WHERE operation_id=? AND stage=?",
-                            params![next, job.id, job.stage],
-                        )?;
-                    }
+    pub(crate) fn reconcile_durable_failure(&self, c: &mut Catalog, error: Fault) -> Result<()> {
+        if self.kernel_cow && (error.code == "E_CAPTURE_LOST" || self.stage == "exporting"
+            && matches!(error.code, "E_CAPTURE_TIMEOUT" | "E_KERNEL_ANCHOR_UNAVAILABLE" | "E_STATE_CONFLICT" | "E_INVALID_REQUEST"))
+        {
+            let (released, phase) = c.db.query_row(
+                "SELECT b.source_released,p.phase FROM managed_fork_batches b
+                 LEFT JOIN statepoints p USING(capture_id) WHERE b.operation_id=?",
+                [&self.id], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?;
+            if released {
+                if phase.as_deref() == Some("exporting") {
+                    let failed = c.require_statepoint(&self.resource)?;
+                    c.abort_statepoint(&failed)?;
                 }
-                if job.stage=="restore_preflight" && (crate::statepoints::terminal_backing_fault(&error)
-                    || matches!(error.code,"E_STATEPOINT_CORRUPT"|"E_VOLUME_GENERATION_MISMATCH"|"E_BUNDLE_UNAVAILABLE")) {
-                    let tx=c.db.transaction()?;
-                    tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1 WHERE operation_id=? AND phase='NEW'",[&job.id])?;
-                    tx.execute("UPDATE managed_fork_batches SET stage='aborted',source_released=1 WHERE operation_id=?",[&job.id])?;
-                    tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?",[&job.id])?;
-                    crate::managed_fork::drop_capture_pins(&tx, &job.id)?;
-                    tx.commit()?;
-                }
+                crate::managed_fork::finish_abort(c, &self.id, Some(&error.message))?;
+            } else {
+                let next = if phase.is_some() { "abort_export" } else { "kernel_abandon" };
+                c.db.execute(
+                    "UPDATE managed_fork_batches SET stage=? WHERE operation_id=? AND stage=?",
+                    params![next, self.id, self.stage],
+                )?;
             }
         }
+        if self.stage=="restore_preflight" && (crate::statepoints::terminal_backing_fault(&error)
+            || matches!(error.code,"E_STATEPOINT_CORRUPT"|"E_VOLUME_GENERATION_MISMATCH"|"E_BUNDLE_UNAVAILABLE")) {
+            let tx=c.db.transaction()?;
+            tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1 WHERE operation_id=? AND phase='NEW'",[&self.id])?;
+            tx.execute("UPDATE managed_fork_batches SET stage='aborted',source_released=1 WHERE operation_id=?",[&self.id])?;
+            tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?",[&self.id])?;
+            crate::managed_fork::drop_capture_pins(&tx, &self.id)?;
+            tx.commit()?;
+        }
+        Ok(())
     }
-    Ok((stops, active))
 }

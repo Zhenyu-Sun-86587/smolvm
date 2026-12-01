@@ -2711,7 +2711,7 @@ impl Worker {
         Ok(())
     }
 
-    fn reconcile_statepoints(&mut self) -> Result<bool> {
+    fn reconcile_captures(&mut self) -> Result<crate::managed_fork::Progress> {
         for record in self
             .statepoints
             .complete_exports(&mut self.catalog, &self.objects)?
@@ -2767,11 +2767,11 @@ impl Worker {
                 Err(_) => {}
             }
         }
-        let (stops, active) = crate::managed_statepoint::tick(
-            &mut self.catalog, &mut self.statepoints, &self.objects, &self.boot, &mut self.forks,
+        let mut progress = self.forks.tick(
+            &mut self.catalog, &self.objects, &mut self.escrow, &mut self.reserved, &mut self.statepoints, &self.boot,
         )?;
-        let stopping = !stops.is_empty();
-        for stop in stops {
+        let stopping = !progress.stops.is_empty();
+        for stop in progress.stops.drain(..) {
             if let Err(error)=self.stop_statepoint(&stop) {
                 self.catalog.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",rusqlite::params![error.message,stop.operation_id,error.message])?;
             }
@@ -2786,7 +2786,8 @@ impl Worker {
                 );
             }
         }
-        Ok(cutting || cancelling || active || stopping || awaiting_stop || self.statepoints.has_pending_exports())
+        progress.active |= cutting || cancelling || stopping || awaiting_stop || self.statepoints.has_pending_exports();
+        Ok(progress)
     }
 
     fn open_backing(&self, resource: &str) -> Result<(File, String)> {
@@ -3258,12 +3259,9 @@ fn serve(
             | capture_notified | std::mem::take(&mut anchor_ready);
         let capture_pass_started = Instant::now();
         if capture_wakeup || capture_pass_started >= next_capture_check {
-            let forks = worker.forks
-                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &mut worker.reserved, &worker.boot)
+            let progress = worker.reconcile_captures()
                 .map_err(|fault| io::Error::other(fault.message))?;
-            let points_active = worker.reconcile_statepoints()
-                .map_err(|fault| io::Error::other(fault.message))?;
-            let advanced = forks.advanced | std::mem::take(&mut worker.catalog.capture_wakeup);
+            let advanced = progress.advanced | std::mem::take(&mut worker.catalog.capture_wakeup);
             let now = Instant::now();
             let continued = capture_burst.has_progress();
             next_capture_check = if capture_burst.continue_after(advanced, capture_pass_started, now) {
@@ -3276,8 +3274,8 @@ fn serve(
                 // advancing capture for the asynchronous retry interval.
                 capture_delay = capture_interval;
                 now + Duration::from_millis(1)
-            } else if forks.active || points_active {
-                capture_delay = if advanced || capture_wakeup || continued {
+            } else if progress.active {
+                capture_delay = if capture_wakeup || continued {
                     capture_interval
                 } else {
                     (capture_delay * 2).min(Duration::from_millis(240))

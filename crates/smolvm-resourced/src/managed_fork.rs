@@ -576,43 +576,42 @@ pub(crate) fn capture_span(id: &str, capture: &str, phase: &str, started: Instan
 }
 
 #[derive(Clone)]
-struct Job {
-    id: String,
+pub(crate) struct Job {
+    pub(crate) id: String,
     inc: String,
-    resource: String,
-    session: u32,
-    token: String,
+    pub(crate) resource: String,
+    pub(crate) session: u32,
+    pub(crate) token: String,
     anchor: String,
-    stage: String,
-    original: String,
+    pub(crate) stage: String,
+    pub(crate) original: String,
     kind: String,
     network: bool,
     pivot: Option<String>,
-    kernel_cow: bool,
-    cancel_requested: bool,
+    pub(crate) kernel_cow: bool,
+    pub(crate) cancel_requested: bool,
     credential_relay_hold: Option<String>,
+    pub(crate) target: Option<String>,
+    pub(crate) mode: Option<String>,
 }
 impl Job {
     fn scope(&self) -> String {
         format!("{} {}", self.session, self.token)
     }
     fn capture_timing(&self, phase: &str, started: Instant) {
-        let mut ended = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ended) } == 0 {
-            let monotonic_us = ended.tv_sec * 1_000_000 + ended.tv_nsec / 1000;
-            let backend = if self.kernel_cow { "kernel_cow" } else { "native" };
-            eprintln!(
-                "resourced managed capture operation={} capture={} backend={backend} phase={phase} monotonic_us={monotonic_us} duration_us={}",
-                self.id, self.resource, started.elapsed().as_micros()
-            );
-        }
+        capture_span(&self.id, &self.resource, phase, started);
     }
-    fn advance(&self, c: &Catalog, next: &str) -> Result<()> {
+    pub(crate) fn advance(&self, c: &Catalog, next: &str) -> Result<()> {
         c.db.execute(
             "UPDATE managed_fork_batches SET stage=?,error=NULL WHERE operation_id=? AND stage=?",
             params![next, self.id, self.stage],
         )?;
         Ok(())
+    }
+    fn durable_step(&self) -> bool {
+        matches!(self.kind.as_str(), "vm_snapshot" | "hibernate" | "vm_rollback")
+            && matches!(self.stage.as_str(), "restore_preflight" | "exporting" | "checkpoint_export"
+                | "durable_hold" | "cold_hold" | "rollback_target" | "rollback_activating")
     }
     fn fail_capture(&self, c: &Catalog, reason: &str) -> Result<()> {
         c.db.execute(
@@ -1012,6 +1011,7 @@ enum Anchor {
 pub(crate) struct Progress {
     pub active: bool,
     pub advanced: bool,
+    pub stops: Vec<Request>,
 }
 
 pub(crate) struct Actor {
@@ -1162,7 +1162,8 @@ fn record_pivot_reply(
 
 impl Actor {
     pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow,
-                       parked: &mut HashMap<String, Vec<File>>, boot: &str) -> Result<Progress> {
+                       parked: &mut HashMap<String, Vec<File>>, points: &mut crate::statepoints::StatePoints,
+                       boot: &str) -> Result<Progress> {
         let mut progress = Progress::default();
         while let Ok(completion) = self.rx.try_recv() {
             match completion {
@@ -1247,14 +1248,18 @@ impl Actor {
             // Keep the original command stable across reconnects. The running
             // VMM may already have accepted it even before the first catalog write.
             let mut q=c.db.prepare("SELECT operation_id,source_incarnation,capture_id,session,token,anchor,stage,original,network_gate,
-                json_remove(pivot_json,'$.admitted_grant_id','$.reconciled_writer'),(SELECT kind FROM operations o WHERE o.operation_id=b.operation_id),
-                selected_memory_fork_backend='kernel_cow',credential_relay_hold,cancel_requested
-                FROM managed_fork_batches b WHERE stage IN ('failure_return','cancel_preflight','children','cancel_gate','arming','parking','standby','holding','pivoting','pivot_aborting','source_return','waking','kernel_confirming','kernel_abandon')
-                OR (stage='exporting' AND EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=b.operation_id AND o.kind IN ('independent_fork','fork_batch')))
+                json_remove(pivot_json,'$.admitted_grant_id','$.reconciled_writer'),o.kind,
+                selected_memory_fork_backend='kernel_cow',credential_relay_hold,cancel_requested,restore_capture_id,volume_restore_policy
+                FROM managed_fork_batches b JOIN operations o USING(operation_id)
+                WHERE stage IN ('failure_return','cancel_preflight','children','cancel_gate','arming','parking','standby','holding',
+                                'pivoting','pivot_aborting','source_return','waking','kernel_confirming','kernel_abandon')
+                OR (stage='exporting' AND o.kind IN ('independent_fork','fork_batch'))
+                OR (o.kind IN ('vm_snapshot','hibernate','vm_rollback') AND stage IN ('restore_preflight','exporting',
+                        'checkpoint_export','durable_hold','cold_hold','rollback_target','rollback_activating'))
                 ORDER BY CASE
                     WHEN stage IN ('kernel_abandon','failure_return','source_return','waking') THEN 0
                     WHEN stage IN ('standby','holding','pivoting','pivot_aborting','exporting','kernel_confirming') THEN 1
-                    WHEN stage='children' THEN 3 ELSE 2 END, rowid")?;
+                    WHEN stage='children' THEN 3 ELSE 2 END, b.rowid")?;
             let result = q
                 .query_map([], |r| {
                     Ok(Job {
@@ -1272,22 +1277,24 @@ impl Actor {
                         kernel_cow: r.get(11)?,
                         credential_relay_hold: r.get(12)?,
                         cancel_requested: r.get(13)?,
+                        target: r.get(14)?,
+                        mode: r.get(15)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             result
         };
         for job in jobs {
-            progress.active = true;
-            let result = self.step(c, objects, escrow, parked, boot, &job);
-            let next = current_stage(c, &job.id)?;
-            progress.advanced |= next != job.stage;
-            if !uses_prepared_anchor(&next) {
-                self.anchors.remove(&job.id);
-            }
-            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "arming" | "parking" | "waking") {
-                self.pivot_backoff.remove(&job.id);
-            }
+            let durable = job.durable_step();
+            // The capture can stay parked while a transfer or Bucket commit owns the next action.
+            progress.active |= !durable || !matches!(job.stage.as_str(), "checkpoint_export" | "durable_hold" | "cold_hold");
+            let result = if durable {
+                job.step_durable(c, points, objects, boot, self.prepared(&job.id)).map(|stop| {
+                    progress.stops.extend(stop);
+                })
+            } else {
+                self.step(c, objects, escrow, parked, boot, &job)
+            };
             if let Err(error) = result {
                 if job.stage == "kernel_abandon" {
                     eprintln!("resourced Kernel CoW source return {}: {}", job.id, error.message);
@@ -1295,6 +1302,17 @@ impl Actor {
                     c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
                         params![error.message,job.id,error.message])?;
                 }
+                if durable {
+                    job.reconcile_durable_failure(c, error)?;
+                }
+            }
+            let next = current_stage(c, &job.id)?;
+            progress.advanced |= next != job.stage;
+            if !uses_prepared_anchor(&next) {
+                self.anchors.remove(&job.id);
+            }
+            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "arming" | "parking" | "waking") {
+                self.pivot_backoff.remove(&job.id);
             }
         }
         if let Err(fault) = pivots::discard_unoffered(c, objects, parked) {
