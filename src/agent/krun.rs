@@ -316,129 +316,67 @@ impl KrunFunctions {
             .map_err(|e| format!("failed to load {}: {}", lib_path.display(), e))?;
 
         macro_rules! load_sym {
-            ($name:ident) => {{
-                let sym: libloading::Symbol<*mut std::ffi::c_void> = handle
-                    .get(concat!(stringify!($name), "\0").as_bytes())
-                    .map_err(|_| format!("symbol not found: {}", stringify!($name)))?;
-                // The raw pointer outlives the `Symbol` borrow; the backing
-                // `Library` is kept resident in `_handle`/`_fw_handle`.
-                #[allow(clippy::missing_transmute_annotations)]
-                std::mem::transmute(*sym)
-            }};
+            ($name:ident) => {
+                *handle.get(concat!(stringify!($name), "\0").as_bytes())
+                    .map_err(|_| format!("symbol not found: {}", stringify!($name)))?
+            };
         }
-
         macro_rules! load_optional_sym {
-            ($name:literal) => {{
-                match handle.get::<*mut std::ffi::c_void>(concat!($name, "\0").as_bytes()) {
-                    Ok(sym) =>
-                    {
-                        #[allow(clippy::missing_transmute_annotations)]
-                        Some(std::mem::transmute(*sym))
-                    }
-                    Err(_) => None,
-                }
-            }};
+            ($name:literal) => {
+                handle.get(concat!($name, "\0").as_bytes()).ok().map(|sym| *sym)
+            };
         }
-
-        // Resolve all symbols (borrowing `handle`) before moving the libraries
-        // into the struct, so the moves don't conflict with the borrows.
-        let set_log_level = load_sym!(krun_set_log_level);
-        let create_ctx = load_sym!(krun_create_ctx);
-        let free_ctx = load_sym!(krun_free_ctx);
-        let set_vm_config = load_sym!(krun_set_vm_config);
-        let set_cpu_template = load_sym!(krun_set_cpu_template);
-        let set_live_resize = load_optional_sym!("krun_set_live_resize");
-        let set_workdir = load_sym!(krun_set_workdir);
-        let set_exec = load_sym!(krun_set_exec);
-        let set_port_map = load_sym!(krun_set_port_map);
-        let add_disk2 = load_sym!(krun_add_disk2);
-        let add_disk4 = load_optional_sym!("krun_add_disk4");
-        let add_vsock_port2 = load_sym!(krun_add_vsock_port2);
-        let add_virtiofs = load_sym!(krun_add_virtiofs);
-        let add_virtiofs3 = load_optional_sym!("krun_add_virtiofs3");
-        let add_virtiofs4 = load_optional_sym!("krun_add_virtiofs4");
-        let set_virtiofs_owner = load_optional_sym!("krun_set_virtiofs_owner");
-        let start_enter = load_sym!(krun_start_enter);
-        let get_last_error = load_optional_sym!("krun_get_last_error");
-        let add_vsock = load_sym!(krun_add_vsock);
-        let get_host_network_abi = load_optional_sym!("krun_get_host_network_abi");
-        let add_virtio_console_default = load_sym!(krun_add_virtio_console_default);
-        let set_egress_policy = load_optional_sym!("krun_set_egress_policy");
-        let set_stream_intercept = load_optional_sym!("krun_set_stream_intercept");
-        let add_net_unixstream = load_optional_sym!("krun_add_net_unixstream");
-        #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
-        let add_net_tap_fd = load_optional_sym!("krun_add_net_tap_fd_v1");
-        let get_egress_handle = load_optional_sym!("krun_get_egress_handle");
-        let set_gpu_options2 = load_optional_sym!("krun_set_gpu_options2");
-        let set_nested_virt = load_optional_sym!("krun_set_nested_virt");
-        let check_nested_virt = load_optional_sym!("krun_check_nested_virt");
-        let add_display = load_optional_sym!("krun_add_display");
-        let set_display_backend = load_optional_sym!("krun_set_display_backend");
-        let add_input_device = load_optional_sym!("krun_add_input_device");
-        let get_guest_ram = load_optional_sym!("krun_get_guest_ram");
-        let set_control_socket = load_optional_sym!("krun_set_control_socket");
-        #[cfg(feature = "deep-runtime")]
-        let set_control_ready_fd = load_optional_sym!("krun_set_control_ready_fd");
-        #[cfg(feature = "deep-runtime")]
-        let enable_guest_gate = load_optional_sym!("krun_enable_guest_gate_v1");
-        #[cfg(feature = "deep-runtime")]
-        let set_guest_identity_helper = load_optional_sym!("krun_set_guest_identity_helper_v1");
-        let set_dns_forwarder = load_optional_sym!("krun_set_dns_forwarder");
-        let set_snapshot = load_optional_sym!("krun_set_snapshot");
-        let set_snapshot_memory_fd = load_optional_sym!("krun_set_snapshot_memory_fd");
-        let set_snapshot_memory_fd2 = load_optional_sym!("krun_set_snapshot_memory_fd2");
-        let create_disk_overlay = load_optional_sym!("krun_create_disk_overlay");
 
         Ok(Self {
+            set_log_level: load_sym!(krun_set_log_level),
+            create_ctx: load_sym!(krun_create_ctx),
+            free_ctx: load_sym!(krun_free_ctx),
+            set_vm_config: load_sym!(krun_set_vm_config),
+            set_cpu_template: load_sym!(krun_set_cpu_template),
+            set_live_resize: load_optional_sym!("krun_set_live_resize"),
+            set_workdir: load_sym!(krun_set_workdir),
+            set_exec: load_sym!(krun_set_exec),
+            set_port_map: load_sym!(krun_set_port_map),
+            add_disk2: load_sym!(krun_add_disk2),
+            add_disk4: load_optional_sym!("krun_add_disk4"),
+            add_vsock_port2: load_sym!(krun_add_vsock_port2),
+            add_virtiofs: load_sym!(krun_add_virtiofs),
+            add_virtiofs3: load_optional_sym!("krun_add_virtiofs3"),
+            add_virtiofs4: load_optional_sym!("krun_add_virtiofs4"),
+            set_virtiofs_owner: load_optional_sym!("krun_set_virtiofs_owner"),
+            start_enter: load_sym!(krun_start_enter),
+            get_last_error: load_optional_sym!("krun_get_last_error"),
+            add_vsock: load_sym!(krun_add_vsock),
+            get_host_network_abi: load_optional_sym!("krun_get_host_network_abi"),
+            add_virtio_console_default: load_sym!(krun_add_virtio_console_default),
+            set_egress_policy: load_optional_sym!("krun_set_egress_policy"),
+            set_stream_intercept: load_optional_sym!("krun_set_stream_intercept"),
+            add_net_unixstream: load_optional_sym!("krun_add_net_unixstream"),
+            #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
+            add_net_tap_fd: load_optional_sym!("krun_add_net_tap_fd_v1"),
+            get_egress_handle: load_optional_sym!("krun_get_egress_handle"),
+            set_gpu_options2: load_optional_sym!("krun_set_gpu_options2"),
+            set_nested_virt: load_optional_sym!("krun_set_nested_virt"),
+            check_nested_virt: load_optional_sym!("krun_check_nested_virt"),
+            add_display: load_optional_sym!("krun_add_display"),
+            set_display_backend: load_optional_sym!("krun_set_display_backend"),
+            add_input_device: load_optional_sym!("krun_add_input_device"),
+            get_guest_ram: load_optional_sym!("krun_get_guest_ram"),
+            set_control_socket: load_optional_sym!("krun_set_control_socket"),
+            #[cfg(feature = "deep-runtime")]
+            set_control_ready_fd: load_optional_sym!("krun_set_control_ready_fd"),
+            #[cfg(feature = "deep-runtime")]
+            enable_guest_gate: load_optional_sym!("krun_enable_guest_gate_v1"),
+            #[cfg(feature = "deep-runtime")]
+            set_guest_identity_helper: load_optional_sym!("krun_set_guest_identity_helper_v1"),
+            set_dns_forwarder: load_optional_sym!("krun_set_dns_forwarder"),
+            set_snapshot: load_optional_sym!("krun_set_snapshot"),
+            set_snapshot_memory_fd: load_optional_sym!("krun_set_snapshot_memory_fd"),
+            set_snapshot_memory_fd2: load_optional_sym!("krun_set_snapshot_memory_fd2"),
+            create_disk_overlay: load_optional_sym!("krun_create_disk_overlay"),
+            _lib_dir: lib_dir.to_path_buf(),
             _handle: handle,
             _fw_handle: Some(fw_handle),
-            _lib_dir: lib_dir.to_path_buf(),
-            set_log_level,
-            create_ctx,
-            free_ctx,
-            set_vm_config,
-            set_cpu_template,
-            set_live_resize,
-            set_workdir,
-            set_exec,
-            set_port_map,
-            add_disk2,
-            add_disk4,
-            add_vsock_port2,
-            add_virtiofs,
-            add_virtiofs3,
-            add_virtiofs4,
-            set_virtiofs_owner,
-            start_enter,
-            get_last_error,
-            add_vsock,
-            get_host_network_abi,
-            add_virtio_console_default,
-            set_egress_policy,
-            set_stream_intercept,
-            add_net_unixstream,
-            #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
-            add_net_tap_fd,
-            get_egress_handle,
-            set_gpu_options2,
-            set_nested_virt,
-            check_nested_virt,
-            add_display,
-            set_display_backend,
-            add_input_device,
-            get_guest_ram,
-            set_control_socket,
-            #[cfg(feature = "deep-runtime")]
-            set_control_ready_fd,
-            #[cfg(feature = "deep-runtime")]
-            enable_guest_gate,
-            #[cfg(feature = "deep-runtime")]
-            set_guest_identity_helper,
-            set_dns_forwarder,
-            set_snapshot,
-            set_snapshot_memory_fd,
-            set_snapshot_memory_fd2,
-            create_disk_overlay,
         })
     }
 }
