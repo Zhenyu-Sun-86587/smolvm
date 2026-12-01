@@ -659,10 +659,6 @@ impl Actor {
         self.precopy = Some(store);
     }
 
-    pub(crate) fn active(&self) -> bool {
-        self.receiving.is_some() || self.copying.is_some() || self.cleaning.is_some()
-    }
-
     pub(crate) fn reap(
         &mut self,
         catalog: &mut Catalog,
@@ -695,7 +691,7 @@ impl Actor {
         }
         if self.copying.is_none() {
             if let Some(cleaning) = &mut self.cleaning {
-                if let Some(result) = cleaning.reap(catalog, objects) {
+                if let Some(result) = cleaning.reap(catalog, objects, self.wake.clone()) {
                     let cleaning = self.cleaning.take().unwrap();
                     if let Err(fault) = result {
                         self.release_failure = Some((cleaning.operation, fault));
@@ -754,7 +750,7 @@ impl Actor {
                 id: input.import_id.clone(),
                 digest: identity(input),
                 bundle: bundle.to_owned(),
-                state: ReceiveState::Reading(Job::start_with_timeout("receive-migration", Duration::from_secs(3600), self.wake.clone(), move |cancel| {
+                state: ReceiveState::Reading(Job::start("receive-migration", Duration::from_secs(3600), self.wake.clone(), move |cancel| {
                     receive::receive_with_precopy(
                         &root,
                         socket,
@@ -922,7 +918,7 @@ impl Actor {
             bundle: bundle.to_owned(),
             migration,
             existing_count,
-            job: Job::start_with_timeout("import-closure", bulk_work::MAX_AGE, self.wake.clone(), move |cancel| plan.execute(cancel))?,
+            job: Job::start("import-closure", bulk_work::MAX_AGE, self.wake.clone(), move |cancel| plan.execute(cancel))?,
         });
         Err(bulk_work::deferred())
     }
@@ -1041,6 +1037,9 @@ impl Actor {
                 operation: op,
                 job: None,
             });
+            if let Some(wake) = &self.wake {
+                wake.notify();
+            }
             return Err(bulk_work::deferred());
         }
         let tx = catalog
@@ -1056,13 +1055,13 @@ impl Actor {
 }
 
 impl Cleaning {
-    fn reap(&mut self, catalog: &mut Catalog, objects: &File) -> Option<Result<()>> {
+    fn reap(&mut self, catalog: &mut Catalog, objects: &File, wake: Option<crate::capture_wake::Wake>) -> Option<Result<()>> {
         if let Some(job) = &self.job {
             return job
                 .poll()
                 .map(|result| result.and_then(|()| self.finish(catalog)));
         }
-        match self.start(catalog, objects) {
+        match self.start(catalog, objects, wake) {
             Ok(Some(job)) => {
                 self.job = Some(job);
                 None
@@ -1072,7 +1071,7 @@ impl Cleaning {
         }
     }
 
-    fn start(&self, catalog: &Catalog, objects: &File) -> Result<Option<Job<()>>> {
+    fn start(&self, catalog: &Catalog, objects: &File, wake: Option<crate::capture_wake::Wake>) -> Result<Option<Job<()>>> {
         let staged = catalog.query_vec(
             "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
             [&self.operation],
@@ -1083,7 +1082,7 @@ impl Cleaning {
         }
         let objects = objects.try_clone().map_err(invalid)?;
         let operation = self.operation.clone();
-        Job::start("discard-closure", move |cancel| {
+        Job::start("discard-closure", bulk_work::MAX_AGE, wake, move |cancel| {
             for raw in staged {
                 cancel.check().map_err(invalid)?;
                 let spec = serde_json::from_str(&raw).map_err(invalid)?;

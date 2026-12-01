@@ -2939,7 +2939,7 @@ fn serve(
         lifecycle: Default::default(),
         resize: Default::default(),
         bucket: crate::bucket_online::Actor::new(),
-        backup_closures: Default::default(),
+        backup_closures: crate::backup_closure::Actor::with_wake(capture_signal.clone()),
         closure_imports,
         precopy_target,
     };
@@ -2979,7 +2979,6 @@ fn serve(
     let mut next_stop_check = Instant::now() + maintenance_interval;
     let mut next_guard_check = Instant::now();
     let mut next_capture_check = Instant::now();
-    let mut next_bulk_check = Instant::now();
     let mut deferred = Vec::<DeferredReply>::new();
     let mut operation_waiters = crate::operation_wait::Waiters::default();
     let mut launch_watches = crate::managed_events::Watches::default();
@@ -3024,16 +3023,11 @@ fn serve(
                 now + maintenance_interval
             };
         }
-        let bulk_due = (worker.backup_closures.active()
-            || worker.closure_imports.active()
-            || deferred.iter().any(|reply| reply.exit_fd.is_none()))
-            && (capture_notified || Instant::now() >= next_bulk_check);
-        if bulk_due {
+        if capture_notified {
             // Complete admitted work independently of the client socket.
             // A failed, disconnected or stale reply cannot hold either lane.
             worker.backup_closures.reap(&mut worker.catalog);
             worker.closure_imports.reap(&mut worker.catalog, &worker.objects);
-            next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
         if Instant::now() >= next_guard_check {
             run_step("lifecycle controller", worker.lifecycle.tick(&mut worker.catalog, &worker.boot));
@@ -3085,19 +3079,11 @@ fn serve(
             libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }
         }));
         let maintenance_due = next_stop_check.min(next_capture_check).min(next_guard_check);
-        let deadline = if worker.backup_closures.active()
-            || worker.closure_imports.active()
-            || deferred.iter().any(|reply| reply.exit_fd.is_none())
-        {
-            maintenance_due.min(next_bulk_check)
-        } else {
-            maintenance_due
-        };
         let first_waiter_fd = pending.len();
         let waiter_due = operation_waiters.poll(&mut pending);
-        let deadline = waiter_due.map_or(deadline, |due| deadline.min(due));
+        let deadline = waiter_due.map_or(maintenance_due, |due| maintenance_due.min(due));
         let now = Instant::now();
-        let wait = if next_capture_check <= now || bulk_due {
+        let wait = if next_capture_check <= now || capture_notified {
             0
         } else {
             deadline.saturating_duration_since(now).as_millis().max(1) as i32
@@ -3121,7 +3107,7 @@ fn serve(
         deferred.retain_mut(|reply| {
             let ready = match reply.exit_fd {
                 Some(_) => exits.next().unwrap().revents & (libc::POLLIN | libc::POLLHUP) != 0,
-                None => bulk_due,
+                None => capture_notified,
             };
             if !ready { return true }
             reply.progress(&mut worker).unwrap_or_else(|error| {

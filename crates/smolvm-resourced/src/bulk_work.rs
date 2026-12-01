@@ -159,13 +159,6 @@ pub(crate) struct Job<T> {
 impl<T: Send + 'static> Job<T> {
     pub(crate) fn start(
         name: &str,
-        work: impl FnOnce(&Cancel) -> Result<T> + Send + 'static,
-    ) -> Result<Self> {
-        Self::start_with_timeout(name, MAX_AGE, None, work)
-    }
-
-    pub(crate) fn start_with_timeout(
-        name: &str,
         timeout: Duration,
         wake: Option<crate::capture_wake::Wake>,
         work: impl FnOnce(&Cancel) -> Result<T> + Send + 'static,
@@ -176,10 +169,11 @@ impl<T: Send + 'static> Job<T> {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                if sender.send(work(&task_cancel)).is_ok() {
-                    if let Some(wake) = wake {
-                        wake.notify();
-                    }
+                let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&task_cancel)))
+                    .unwrap_or_else(|_| Err(Fault::new("E_HOST_IO", "local bulk worker panicked")));
+                let _ = sender.send(output);
+                if let Some(wake) = wake {
+                    wake.notify();
                 }
             })
             .map_err(|error| Fault::new("E_HOST_IO", error.to_string()))?;

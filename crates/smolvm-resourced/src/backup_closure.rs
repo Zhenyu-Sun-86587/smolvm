@@ -192,6 +192,7 @@ fn manifest_file(raw: &str) -> Result<File> {
 pub(crate) struct Actor {
     pending: Option<Pending>,
     last: Option<Completed>,
+    wake: Option<crate::capture_wake::Wake>,
 }
 
 struct Pending {
@@ -411,8 +412,8 @@ pub(crate) fn has_pending_pin(catalog: &Catalog, operation: &str, resource_id: &
 }
 
 impl Actor {
-    pub(crate) fn active(&self) -> bool {
-        self.pending.is_some()
+    pub(crate) fn with_wake(wake: crate::capture_wake::Wake) -> Self {
+        Self { wake: Some(wake), ..Self::default() }
     }
 
     pub(crate) fn reap(&mut self, catalog: &mut Catalog) {
@@ -534,7 +535,7 @@ impl Actor {
         )?;
         bulk_work::hold_immutable(&tx, PENDING_PIN, id, &op, &pins)?;
         tx.commit()?;
-        let job = Job::start("backup-closure", move |cancel| plan.execute(cancel))?;
+        let job = Job::start("backup-closure", bulk_work::MAX_AGE, self.wake.clone(), move |cancel| plan.execute(cancel))?;
         self.pending = Some(Pending {
             operation: op,
             id: selection.backup_id,
