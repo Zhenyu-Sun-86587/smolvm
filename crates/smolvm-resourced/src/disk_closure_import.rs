@@ -304,52 +304,24 @@ struct Plan {
 impl Plan {
     fn execute(self, cancel: &Cancel) -> Result<Prepared> {
         let mut verified_to_record = Vec::new();
-        let mut verified_for_capture = self.verified_existing.clone();
-        if self.migration.is_none() {
-            let (mut hashed_count, mut hashed_bytes, mut reused_count, mut reused_bytes) =
-                (0usize, 0u64, 0usize, 0u64);
-            for object in &self.existing {
-                cancel.check().map_err(invalid)?;
-                let id = &object.spec.resource_id;
-                let bytes = self.manifest.members[&format!("blocks/{id}/data")];
-                let digest = &self.manifest.block_digests[id];
-                let file = blocks::open_object(&self.objects, object, false)?;
-                let reused = self
-                    .verified_existing
-                    .get(id)
-                    .is_some_and(|proof| {
-                        proof.bytes == bytes
-                            && proof.digest == *digest
-                            && statepoint_store::file_stamp(&file)
-                                .is_ok_and(|live| live == proof.stamp)
-                    });
-                if reused {
-                    reused_count += 1;
-                    reused_bytes = reused_bytes.saturating_add(bytes);
-                    continue;
-                }
-                let before = statepoint_store::file_stamp(&file).map_err(invalid)?;
-                verify_bytes(file, None, bytes, digest, cancel)?;
-                let reopened = blocks::open_object(&self.objects, object, false)?;
-                let after = statepoint_store::file_stamp(&reopened).map_err(invalid)?;
-                if before != after {
-                    return Err(invalid("existing disk changed during verification"));
-                }
-                hashed_count += 1;
-                hashed_bytes = hashed_bytes.saturating_add(bytes);
+        let mut disks = BTreeMap::new();
+        for object in &self.existing {
+            cancel.check().map_err(invalid)?;
+            let id = &object.spec.resource_id;
+            let bytes = self.manifest.members[&format!("blocks/{id}/data")];
+            let digest = &self.manifest.block_digests[id];
+            let stamp = self.verified_existing.get(id)
+                .filter(|proof| proof.bytes == bytes && &proof.digest == digest)
+                .map(|proof| &proof.stamp);
+            let (stamp, reused) = verify_block(&self.objects, object, bytes, digest, stamp, cancel)?;
+            if !reused {
                 verified_to_record.push(VerifiedDigest {
-                    resource_id: id.clone(),
-                    bytes,
-                    digest: digest.clone(),
-                    stamp: after,
+                    resource_id: id.clone(), bytes, digest: digest.clone(), stamp: stamp.clone(),
                 });
             }
-            if !self.existing.is_empty() {
-                eprintln!(
-                    "resourced existing_block_digests hashed_count={hashed_count} hashed_bytes={hashed_bytes} reused_count={reused_count} reused_bytes={reused_bytes}",
-                );
-            }
+            disks.insert(id.clone(), stamp);
         }
+
         let (mut disk_copy, mut disk_moves) = (0, 0);
         let mut prepared = Vec::new();
         for spec in self.incoming {
@@ -357,23 +329,14 @@ impl Plan {
             let name = format!("blocks/{}/data", spec.resource_id);
             let bytes = self.manifest.members[&name];
             let digest = &self.manifest.block_digests[&spec.resource_id];
-            let (object, verified_stamp) = if let Some(published) = blocks::read_published(&self.objects, &spec)? {
-                let file = blocks::open_object(&self.objects, &published, false)?;
-                let before = statepoint_store::file_stamp(&file).map_err(invalid)?;
-                verify_bytes(file, None, bytes, digest, cancel)?;
+            let (object, stamp) = if let Some(published) = blocks::read_published(&self.objects, &spec)? {
+                let (stamp, _) = verify_block(&self.objects, &published, bytes, digest, None, cancel)?;
                 // Re-sync the parent after replay of a pre-catalog publication.
                 self.objects.sync_all().map_err(invalid)?;
-                let reopened = blocks::open_object(&self.objects, &published, false)?;
-                let after = statepoint_store::file_stamp(&reopened).map_err(invalid)?;
-                (published, (before == after).then_some(after))
-            } else if let Some((object, post_stamp)) = adopt_block(&self.archive, &self.objects, &self.operation, &spec, &name, bytes, digest)? {
+                (published, stamp)
+            } else if let Some((object, received)) = adopt_block(&self.archive, &self.objects, &self.operation, &spec, &name, bytes, digest)? {
                 disk_moves += 1;
-                let stamp = post_stamp.filter(|expected| {
-                    blocks::open_object(&self.objects, &object, false)
-                        .ok()
-                        .and_then(|file| statepoint_store::file_stamp(&file).ok())
-                        .is_some_and(|live| live == *expected)
-                });
+                let (stamp, _) = verify_block(&self.objects, &object, bytes, digest, received.as_ref(), cancel)?;
                 (object, stamp)
             } else {
                 let file = backup_closure::open_member(&self.archive.directory, &name).map_err(invalid)?;
@@ -381,48 +344,24 @@ impl Plan {
                     disk_copy += verify_bytes(file, Some(data), bytes, digest, cancel)?;
                     Ok(())
                 })?;
-                let stamp = blocks::open_object(&self.objects, &object, false)
-                    .ok()
-                    .and_then(|file| statepoint_store::file_stamp(&file).ok());
-                (object, stamp)
+                let opened = blocks::open_object(&self.objects, &object, false)?;
+                (object, statepoint_store::file_stamp(&opened).map_err(invalid)?)
             };
-            if let Some(stamp) = verified_stamp {
-                let proof = VerifiedDigest {
-                    resource_id: object.spec.resource_id.clone(),
-                    bytes,
-                    digest: digest.clone(),
-                    stamp,
-                };
-                verified_for_capture.insert(object.spec.resource_id.clone(), proof.clone());
-                verified_to_record.push(proof);
-            }
+            let id = &object.spec.resource_id;
+            disks.insert(id.clone(), stamp.clone());
+            verified_to_record.push(VerifiedDigest {
+                resource_id: id.clone(), bytes, digest: digest.clone(), stamp,
+            });
             prepared.push(object);
         }
+
         let mut point_moved = false;
         let capture = if let Some(migration) = &self.migration {
-            let disks = self
-                .existing
-                .iter()
-                .chain(&prepared)
-                .map(|object| {
-                    Ok((
-                        object.spec.resource_id.clone(),
-                        blocks::open_object(&self.objects, object, false)?,
-                    ))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            let (verified, moved, computed) = publish_capture(
-                &self.archive,
-                &self.manifest,
-                &migration.points,
-                disks,
-                &verified_for_capture,
-                cancel,
-                &migration.migration_id,
+            let (verified, moved) = publish_capture(
+                &self.archive, &self.manifest, &migration.points, disks, cancel, &migration.migration_id,
                 |ram, destination| self.precopy.as_ref().ok_or_else(|| invalid("target RAM store is missing"))?
                     .finish_ram(&migration.migration_id, ram, cancel, destination),
             )?;
-            verified_to_record.extend(computed);
             point_moved = moved;
             Some((self.manifest, verified))
         } else {
@@ -443,6 +382,23 @@ impl Plan {
             capture,
         })
     }
+}
+
+fn verify_block(
+    objects: &File, object: &BlockObject, bytes: u64, digest: &str,
+    verified: Option<&DiskStamp>, cancel: &Cancel,
+) -> Result<(DiskStamp, bool)> {
+    let file = blocks::open_object(objects, object, false)?;
+    let stamp = statepoint_store::file_stamp(&file).map_err(invalid)?;
+    if verified == Some(&stamp) {
+        return Ok((stamp, true));
+    }
+    verify_bytes(file, None, bytes, digest, cancel)?;
+    let reopened = blocks::open_object(objects, object, false)?;
+    if statepoint_store::file_stamp(&reopened).map_err(invalid)? != stamp {
+        return Err(invalid("immutable disk changed during verification"));
+    }
+    Ok((stamp, false))
 }
 
 fn adopt_block(
@@ -975,12 +931,11 @@ fn publish_capture(
     archive: &Archive,
     manifest: &Manifest,
     points: &std::path::Path,
-    disks: BTreeMap<String, File>,
-    verified_disks: &BTreeMap<String, VerifiedDigest>,
+    disks: BTreeMap<String, DiskStamp>,
     cancel: &Cancel,
     migration: &str,
     ram: impl FnOnce(&smolvm_checkpoint::store::ChunkedFile, &Path) -> Result<()>,
-) -> Result<(IncomingSeal, bool, Vec<VerifiedDigest>)> {
+) -> Result<(IncomingSeal, bool)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
     let received = archive.received.as_ref().ok_or_else(|| invalid("live migration requires a verified stream"))?;
@@ -1001,9 +956,7 @@ fn publish_capture(
     }
     let start = Instant::now();
     let destination_ram = statepoint_store::incoming_path(points, migration);
-    let (seal, computed) = statepoint_store::finish_migration_import(
-        root, &stored, disks, cancel, verified_disks, &destination_ram, ram,
-    )?;
+    let seal = statepoint_store::finish_migration_import(root, &stored, disks, &destination_ram, ram)?;
     eprintln!(
         "resourced statepoint incoming delta capture={} stage=import duration_us={} disk_bytes={} ram_bytes={} unix_ms={}",
         item.point.capture_id, start.elapsed().as_micros(),
@@ -1016,7 +969,7 @@ fn publish_capture(
         fs::rename(from, &destination).map_err(invalid)?;
         File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;
     }
-    Ok((seal, !existing, computed))
+    Ok((seal, !existing))
 }
 
 impl Actor {

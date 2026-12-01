@@ -810,20 +810,11 @@ pub(crate) fn incoming_files(path: &Path) -> io::Result<(File, File)> {
 pub(crate) fn finish_migration_import(
     directory: &Path,
     manifest: &Manifest,
-    disks: BTreeMap<String, File>,
-    cancel: &crate::bulk_work::Cancel,
-    verified: &BTreeMap<String, VerifiedDigest>,
+    disks: BTreeMap<String, DiskStamp>,
     destination: &Path,
     ram: impl FnOnce(&ChunkedFile, &Path) -> crate::ipc::Result<()>,
-) -> crate::ipc::Result<(IncomingSeal, Vec<VerifiedDigest>)> {
+) -> crate::ipc::Result<IncomingSeal> {
     let invalid_import = |error: io::Error| crate::ipc::Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
-    let disk_before = disk_stamps(&disks).map_err(invalid_import)?;
-    let inputs = disks.iter().map(|(id, file)| Ok((id.clone(), file.try_clone()?)))
-        .collect::<io::Result<_>>().map_err(invalid_import)?;
-    let (assets, computed) = disk_digests_verified(inputs, false, Some(cancel), verified, "import").map_err(invalid_import)?;
-    if assets != manifest.disk_assets || disk_stamps(&disks).map_err(invalid_import)? != disk_before {
-        return Err(invalid_import(invalid("StatePoint disk generation length or hash changed")));
-    }
     let artifact = directory.join(&manifest.statepoint.representation_id);
     let image = ChunkedFile::open(&artifact, MEMORY).map_err(invalid_import)?;
     if image.bundle() != manifest.required_bundle || image.size() != manifest.statepoint.memory_bytes().map_err(invalid_import)? {
@@ -854,12 +845,12 @@ pub(crate) fn finish_migration_import(
     let seal = IncomingSeal {
         checkpoint: file_stamp(&checkpoint).map_err(invalid_import)?,
         ram: file_stamp(&ram).map_err(invalid_import)?,
-        disks: disk_before,
+        disks,
     };
     File::open(stage.path()).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
     fs::rename(stage.path(), destination).map_err(invalid_import)?;
     File::open(parent).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
-    Ok((seal, computed))
+    Ok(seal)
 }
 
 pub(crate) fn materialize_in(

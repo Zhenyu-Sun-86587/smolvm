@@ -128,17 +128,13 @@ pub(crate) fn open_member(root: &File, path: &str) -> io::Result<File> {
 
 fn enumerate(
     base: &Path,
-    root: &File,
     sub: &Path,
     depth: usize,
     members: &mut BTreeMap<String, u64>,
-    digests: &mut Option<BTreeMap<String, String>>,
     cancel: &Cancel,
 ) -> io::Result<()> {
     if depth > 6 {
-        return Err(io::Error::other(
-            "StatePoint representation is too deeply nested",
-        ));
+        return Err(io::Error::other("StatePoint representation is too deeply nested"));
     }
     for entry in fs::read_dir(base.join(sub))? {
         cancel.check()?;
@@ -146,32 +142,36 @@ fn enumerate(
         let name = sub.join(entry.file_name());
         let mode = entry.file_type()?;
         if mode.is_dir() {
-            enumerate(base, root, &name, depth + 1, members, digests, cancel)?;
+            enumerate(base, &name, depth + 1, members, cancel)?;
         } else if mode.is_file() {
-            let name = name
-                .to_str()
-                .ok_or_else(|| io::Error::other("non-UTF8 StatePoint member"))?;
-            let member = format!("statepoints/{name}");
-            let bytes = if let Some(digests) = digests {
-                let mut file = open_member(root, name)?;
-                let bytes = file.metadata()?.len();
-                let hash = hash_file(&mut file, Some(cancel))?;
-                if file.stream_position()? != bytes {
-                    return Err(io::Error::other("StatePoint member changed while pinning"));
-                }
-                digests.insert(member.clone(), hash);
-                bytes
-            } else {
-                entry.metadata()?.len()
-            };
-            members.insert(member, bytes);
+            let name = name.to_str().ok_or_else(|| io::Error::other("non-UTF8 StatePoint member"))?;
+            members.insert(format!("statepoints/{name}"), entry.metadata()?.len());
         } else {
-            return Err(io::Error::other(
-                "unexpected type in StatePoint representation",
-            ));
+            return Err(io::Error::other("unexpected type in StatePoint representation"));
         }
     }
     Ok(())
+}
+
+fn digest_members(root: &File, members: &BTreeMap<String, u64>, cancel: &Cancel) -> io::Result<BTreeMap<String, String>> {
+    let members: Vec<_> = members.iter().collect();
+    let hash = |entries: &[(&String, &u64)]| {
+        entries.iter().map(|&(name, bytes)| {
+            let mut file = open_member(root, name.strip_prefix("statepoints/").unwrap())?;
+            let hash = hash_file(&mut file, Some(cancel))?;
+            if file.stream_position()? != *bytes || file.metadata()?.len() != *bytes {
+                return Err(io::Error::other("StatePoint member changed while pinning"));
+            }
+            Ok((name.clone(), hash))
+        }).collect::<io::Result<BTreeMap<_, _>>>()
+    };
+    std::thread::scope(|threads| {
+        let (first, rest) = members.split_at(members.len() / 2);
+        let early = threads.spawn(|| hash(first));
+        let mut digests = hash(rest)?;
+        digests.extend(early.join().map_err(|_| io::Error::other("StatePoint checksum worker exited"))??);
+        Ok(digests)
+    })
 }
 
 fn pinned_manifest(catalog: &Catalog, backup: &str, bundle: &str) -> Result<String> {
@@ -259,16 +259,14 @@ impl Plan {
                     return Err(invalid("durable captures disagree on a disk digest"));
                 }
             }
-            enumerate(
-                point_store,
-                &File::open(point_store).map_err(corrupt)?,
-                Path::new(&capture.point.representation_id),
-                0,
-                &mut self.manifest.members,
-                &mut member_digests,
-                cancel,
-            )
-            .map_err(corrupt)?;
+            let mut members = BTreeMap::new();
+            enumerate(point_store, Path::new(&capture.point.representation_id), 0, &mut members, cancel)
+                .map_err(corrupt)?;
+            if let Some(digests) = &mut member_digests {
+                let root = File::open(point_store).map_err(corrupt)?;
+                digests.extend(digest_members(&root, &members, cancel).map_err(corrupt)?);
+            }
+            self.manifest.members.extend(members);
         }
         for layer in self.layers {
             cancel.check().map_err(corrupt)?;

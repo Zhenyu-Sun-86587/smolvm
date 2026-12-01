@@ -425,21 +425,6 @@ impl Writer {
         if precopied.len() != total_chunks {
             return Err(invalid("precopied chunk table length differs from size"));
         }
-        // Verify every clean non-zero chunk is still present in cache before linking.
-        for (idx, maybe_hash) in precopied.iter().enumerate() {
-            if dirty_chunks.contains(&idx) {
-                continue;
-            }
-            if let Some(hash) = maybe_hash {
-                if !self.cache.join(hash).is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "precopied chunk missing from cache",
-                    ));
-                }
-            }
-        }
-
         let mut final_chunks: Vec<Option<String>> = vec![None; total_chunks];
         for (idx, maybe_hash) in precopied.iter().enumerate() {
             if dirty_chunks.contains(&idx) {
@@ -452,6 +437,9 @@ impl Writer {
                     final_chunks[idx] = None;
                 }
                 Some(hash) => {
+                    if !self.cache.join(hash).is_file() {
+                        return Err(io::Error::new(io::ErrorKind::NotFound, "precopied chunk missing from cache"));
+                    }
                     match fs::hard_link(self.cache.join(hash), self.objects.join(hash)) {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -876,7 +864,18 @@ impl Writer {
         // workers would otherwise hold, leaving tens of thousands of fsyncs
         // to run one at a time.
         self.pool.shutdown();
-        self.publish_pending()?;
+        if !self.pending.is_empty() {
+            let cache = &self.cache;
+            for_each_parallel(worker_threads(), std::mem::take(&mut self.pending).into_iter(), |(path, hash)| {
+                File::open(&path)?.sync_all()?;
+                match fs::hard_link(&path, cache.join(&hash)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                fs::remove_file(&path)
+            })?;
+        }
         let mut file = File::options()
             .write(true)
             .create_new(true)
@@ -895,28 +894,6 @@ impl Writer {
 }
 
 impl Writer {
-    /// Make every object this capture wrote with deferred durability durable
-    /// (all at once, so their journal commits are shared), then publish each
-    /// into the store's cache under its digest. An object is reachable by
-    /// name only once its bytes are on disk.
-    fn publish_pending(&mut self) -> io::Result<()> {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let cache = self.cache.clone();
-        for_each_parallel(worker_threads(), pending.into_iter(), |(path, hash)| {
-            File::open(&path)?.sync_all()?;
-            match fs::hard_link(&path, cache.join(&hash)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-            fs::remove_file(&path)
-        })?;
-        File::open(&self.cache)?.sync_all()
-    }
-
     /// Retain `parent`'s generation, and every generation `parent` retains, in
     /// the checkpoint being written at `directory`: their indexes are copied
     /// under [`GENERATIONS`] and every object they reference is hard-linked
