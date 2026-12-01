@@ -330,17 +330,25 @@ fn pending_path(work: &Path, execution: &ExecutionRef) -> PathBuf {
     work.join(format!("p-{:x}", Sha256::digest(key)))
 }
 
+fn pending_writer(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: name is a NUL-terminated absolute path under the private VMM leaf.
+    if unsafe { libc::mkfifoat(libc::AT_FDCWD, name.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    OpenOptions::new().read(true).write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+}
+
 fn start_guest_ready(work: &Path, execution: &ExecutionRef) -> std::io::Result<()> {
     use std::os::unix::net::UnixListener;
     let bell_path = work.join(READY_BELL);
     let bell = UnixListener::bind(&bell_path)?;
-    let short_path = work.join("p.sock");
-    let pending = UnixListener::bind(&short_path)?;
-    // Bind within sockaddr_un's length limit, then publish the full scoped name.
     let pending_path = pending_path(work, execution);
-    fs::rename(short_path, &pending_path)?;
-    // This VMM owns both FDs. No client is accepted on pending: dropping its
-    // listener wakes every queued stream on the doorbell or on process exit.
+    let pending = pending_writer(&pending_path)?;
+    // Nothing is written. Closing the only writer broadcasts EOF to all
+    // subscribers, including on VMM exit. Cancelling a reader frees it immediately.
     thread::Builder::new().name("guest-ready".into()).spawn(move || {
         loop {
             match bell.accept() {
@@ -364,21 +372,27 @@ pub(super) async fn wait_guest_ready(expected: &ExecutionRef) -> Result<()> {
 
 async fn wait_pending(path: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind;
-    // Pin the inode in the VMM-owned leaf. Serve must never follow a substituted
-    // symlink into another namespace. Restored and already-ready Guests have no gate.
+    use std::os::unix::fs::FileTypeExt;
+    // Restored and already-ready Guests have no gate. Pin the FIFO before
+    // opening it for I/O so a substituted symlink or device is never opened.
     let pending = match OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    use std::os::unix::fs::FileTypeExt;
-    if !pending.metadata()?.file_type().is_socket() {
-        return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid Guest readiness socket"));
+    if !pending.metadata()?.file_type().is_fifo() {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid Guest readiness FIFO"));
     }
-    match tokio::net::UnixStream::connect(format!("/proc/self/fd/{}", pending.as_raw_fd())).await {
-        Ok(stream) => stream.readable().await,
-        Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(()),
-        Err(e) => Err(e),
+    let mut fifo = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pending.as_raw_fd()))?;
+    // A FIFO reopened after its writer was killed already reads EOF. In this
+    // case Linux need not send a new POLLHUP to a later subscriber.
+    match fifo.read(&mut [0]) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            drop(tokio::io::unix::AsyncFd::new(fifo)?.readable().await?);
+            Ok(())
+        }
+        result => result.map(|_| ()),
     }
 }
 
@@ -999,12 +1013,11 @@ mod tests {
 
     #[tokio::test]
     async fn guest_ready_gate_handles_exit_hot_target_and_tamper() {
-        use std::os::unix::{fs::symlink, net::UnixListener};
+        use std::os::unix::fs::symlink;
         let work = tempfile::tempdir().unwrap();
         let pending = work.path().join("p.sock");
         wait_pending(&pending).await.unwrap();
-        let bell = UnixListener::bind(&pending).unwrap();
-        drop(bell); // A killed VMM leaves its socket inode but no listening FD.
+        drop(pending_writer(&pending).unwrap()); // A killed VMM leaves the FIFO inode.
         wait_pending(&pending).await.unwrap();
         fs::remove_file(&pending).unwrap();
         symlink(work.path().join(READY_BELL), &pending).unwrap();
