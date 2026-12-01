@@ -14,7 +14,7 @@ hex = "0.4"
 imago = { version = "0.2.3", features = ["sync-wrappers"] }
 libc = "0.2"
 libloading = "0.8"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "functions"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

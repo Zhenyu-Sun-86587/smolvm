@@ -2986,11 +2986,12 @@ fn serve(
     let mut closure_imports = crate::disk_closure_import::Actor::with_intake(&migration_intake, capture_signal.clone())?;
     closure_imports.set_precopy_store(precopy_target.clone());
     let operation_wake = crate::capture_wake::Wake::new()?;
+    let (publish, native_changes) = std::sync::mpsc::channel();
     let mut worker = Worker {
         catalog: Catalog::open(&state.join("catalog.sqlite"), &boot, &session)?,
         last_gc_row: 0,
         native_signal: crate::native_operations::start(
-            &state.join("catalog.sqlite"), &boot, operation_wake.clone(),
+            &state.join("catalog.sqlite"), &boot, operation_wake.clone(), publish,
         )?,
         objects: File::open(objects)?,
         boot,
@@ -3056,7 +3057,7 @@ fn serve(
     let mut deferred = Vec::<DeferredReply>::new();
     let mut operation_waiters = crate::operation_wait::Waiters::default();
     let mut launch_watches = crate::managed_events::Watches::default();
-    let mut prior_operation_changes = worker.catalog.db.total_changes();
+    let changes = crate::operation_wait::Changes::install(&mut worker.catalog.db)?;
     loop {
         let capture_notified = capture_signal.take()?;
         let activation_events = worker.activation.take_events()?;
@@ -3145,14 +3146,13 @@ fn serve(
             run_step("resource collection", worker.resume_gc());
             next_stop_check = Instant::now() + maintenance_interval;
         }
-        let native_operation_changed = operation_wake.take()?;
-        let operation_changes = worker.catalog.db.total_changes();
-        let operation_changed = native_operation_changed || operation_changes != prior_operation_changes;
-        operation_waiters.progress(&worker.catalog, operation_changed);
-        if operation_changed || capture_notified || activation_notified {
+        let native_changed = operation_wake.take()?;
+        let mut local = changes.take();
+        if native_changed || !local.is_empty() || capture_notified || activation_notified {
             launch_watches.notify();
         }
-        prior_operation_changes = operation_changes;
+        local.extend(native_changes.try_iter().flatten());
+        run_step("operation wait", operation_waiters.progress(&worker.catalog, local));
         let mut pending = vec![
             libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: capture_signal.fd(), events: libc::POLLIN, revents: 0 },
@@ -3173,7 +3173,9 @@ fn serve(
         } else {
             maintenance_due
         };
-        let deadline = operation_waiters.deadline().map_or(deadline, |due| deadline.min(due));
+        let first_waiter_fd = pending.len();
+        let waiter_due = operation_waiters.poll(&mut pending);
+        let deadline = waiter_due.map_or(deadline, |due| deadline.min(due));
         let now = Instant::now();
         let wait = if next_capture_check <= now {
             0
@@ -3181,7 +3183,7 @@ fn serve(
             deadline.saturating_duration_since(now).as_millis().max(1) as i32
         };
         match unsafe { libc::poll(pending.as_mut_ptr(), pending.len() as libc::nfds_t, wait) } {
-            0 => continue,
+            0 => (),
             result if result < 0 => {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -3190,6 +3192,10 @@ fn serve(
                 return Err(error.into());
             }
             _ => (),
+        }
+        let polled_waiters = &pending[first_waiter_fd..];
+        if waiter_due.is_some_and(|at| Instant::now() >= at) || polled_waiters.iter().any(|p| p.revents != 0) {
+            operation_waiters.reap(&worker.catalog, polled_waiters);
         }
         anchor_ready = pending[first_anchor_fd..end_anchor_fd].iter().any(|fd| fd.revents != 0);
         if pending[0].revents & libc::POLLIN == 0 {
@@ -3259,12 +3265,21 @@ fn serve_packet(
         Ok(parsed) => parsed,
         Err(error) => return send_fault(&socket, error.response(None)),
     };
-    let admin = worker.is_admin(peer);
-    if request.method == crate::operation_wait::METHOD {
-        return operation_waiters.add(&worker.catalog, socket, request, descriptors.is_empty(), admin);
-    }
-    if request.method == crate::managed_events::METHOD {
-        return launch_watches.subscribe(socket, request, admin, descriptors.is_empty());
+    if matches!(request.method.as_str(), crate::operation_wait::METHOD | crate::managed_events::METHOD) {
+        let valid = request.check().and_then(|_| {
+            if !worker.is_admin(peer) { return Err(Fault::new("E_PERMISSION_DENIED","Worker watch needs administrator")) }
+            if !descriptors.is_empty() || !request.fd_table.is_empty() || request.route_id.as_deref()!=Some("deep") {
+                return Err(Fault::invalid("invalid Worker watch scope"));
+            }
+            request.bundle_digest.clone().ok_or_else(|| Fault::invalid("Worker watch requires a Bundle"))
+        });
+        let bundle = match valid {
+            Ok(bundle) => bundle,
+            Err(fault) => return send_fault(&socket, fault.response(Some(&request.request_id))),
+        };
+        return if request.method == crate::operation_wait::METHOD {
+            operation_waiters.add(&worker.catalog, socket, request, bundle)
+        } else { launch_watches.subscribe(socket, request) };
     }
     let step = request.payload["request"]["step"].as_str();
     let release = matches!(

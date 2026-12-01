@@ -563,11 +563,11 @@ fn pending(db: &Connection) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(ids)
 }
-fn run(mut db: Connection, boot: String, signals: Receiver<()>, wake: crate::capture_wake::Wake) {
+fn run(mut db: Connection, boot: String, signals: Receiver<()>, wake: crate::capture_wake::Wake,
+       changes: crate::operation_wait::Changes, published: std::sync::mpsc::Sender<crate::operation_wait::Keys>) {
     let mut retry = HashMap::<String, Instant>::new();
     loop {
         let mut wait = Duration::from_secs(1);
-        let previous_changes = db.total_changes();
         match pending(&db) {
             Ok(ids) => {
                 for id in ids {
@@ -596,7 +596,9 @@ fn run(mut db: Connection, boot: String, signals: Receiver<()>, wake: crate::cap
             }
             Err(error) => eprintln!("native transition journal: {error}"),
         }
-        if db.total_changes() != previous_changes {
+        let keys = changes.take();
+        if !keys.is_empty() {
+            if published.send(keys).is_err() { return; }
             wake.notify();
         }
         if signals.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
@@ -608,12 +610,14 @@ pub(crate) fn start(
     path: &Path,
     boot: &str,
     wake: crate::capture_wake::Wake,
+    published: std::sync::mpsc::Sender<crate::operation_wait::Keys>,
 ) -> io::Result<SyncSender<()>> {
-    let db = actor_db(path)?;
+    let mut db = actor_db(path)?;
+    let changes = crate::operation_wait::Changes::install(&mut db).map_err(io::Error::other)?;
     let (tx, rx) = sync_channel(1);
     let boot = boot.to_owned();
     thread::Builder::new()
         .name("native-operations".into())
-        .spawn(move || run(db, boot, rx, wake))?;
+        .spawn(move || run(db, boot, rx, wake, changes, published))?;
     Ok(tx)
 }

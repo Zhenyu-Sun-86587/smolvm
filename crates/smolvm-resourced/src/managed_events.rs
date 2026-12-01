@@ -2,7 +2,7 @@
 //! The event never grants permission. Serve must read the exact scoped plan.
 
 use crate::capture_wake::Wake;
-use crate::ipc::{self, Fault, PROTOCOL, Request, Result};
+use crate::ipc::{self, Fault, PROTOCOL, Request};
 use serde_json::json;
 use socket2::Socket;
 use std::io;
@@ -14,31 +14,14 @@ pub(crate) const METHOD: &str = "WatchManagedLaunches";
 pub(crate) struct Watches(Vec<(Socket, Wake)>);
 
 impl Watches {
-    pub(crate) fn subscribe(
-        &mut self,
-        socket: Socket,
-        request: Request,
-        admin: bool,
-        no_fds: bool,
-    ) -> io::Result<()> {
+    pub(crate) fn subscribe(&mut self, socket: Socket, request: Request) -> io::Result<()> {
         self.0.retain(|(peer, _)| connected(peer));
-        let validate = || -> Result<()> {
-            request.check()?;
-            if !admin {
-                return Err(Fault::new("E_PERMISSION_DENIED", "launch events require Worker administration"));
-            }
-            if !no_fds || !request.fd_table.is_empty() || request.operation_id.is_some()
-                || request.expected.is_some() || request.route_id.as_deref() != Some("deep")
-                || request.bundle_digest.is_none()
-            {
-                return Err(Fault::invalid("invalid managed launch watch scope"));
-            }
-            if self.0.len() >= 32 {
-                return Err(Fault::new("E_RESOURCE_LIMIT", "managed launch watches are full"));
-            }
-            Ok(())
-        };
-        if let Err(fault) = validate() {
+        let fault = if request.operation_id.is_some() || request.expected.is_some() {
+            Some(Fault::invalid("invalid managed launch watch scope"))
+        } else if self.0.len() >= 32 {
+            Some(Fault::new("E_RESOURCE_LIMIT", "managed launch watches are full"))
+        } else { None };
+        if let Some(fault) = fault {
             return ipc::send(&socket, fault.response(Some(&request.request_id)).to_string().as_bytes());
         }
         let wake = Wake::new()?;
