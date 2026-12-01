@@ -193,6 +193,15 @@ impl KrunFunctions {
                 "VM resources",
                 (self.set_vm_config)(ctx, plan.machine.cpus, plan.machine.memory_mib),
             )?;
+            if plan.restore.is_none() {
+                match std::env::var("SMOLVM_MANAGED_CPU_PROFILE").as_deref() {
+                    Ok("amd-zen4-migrate-v1") => self.check_managed(
+                        "AMD Zen 4 migration CPU profile", (self.set_cpu_template)(ctx, 2),
+                    )?,
+                    Err(std::env::VarError::NotPresent) => (),
+                    _ => return Err("unknown managed Guest CPU profile".into()),
+                }
+            }
             self.check_managed("console", (self.add_virtio_console_default)(ctx, 0, 1, 2))?;
             self.check_managed("kernel console", kernel_console(ctx, c"hvc0".as_ptr()))?;
             let root_flags = if plan.machine.disks[0].read_only {

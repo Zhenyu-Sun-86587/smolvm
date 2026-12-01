@@ -599,95 +599,78 @@ fn remember_with(
     Ok(result)
 }
 
-fn cpu_clock_profile(boot: &str) -> Result<String> {
-    static PROFILE: Mutex<Option<(String, String)>> = Mutex::new(None);
-    // Each Worker process belongs to a single installed generation. Cache a
-    // successful measurement only for the same host boot.
-    let mut cache = PROFILE.lock().unwrap();
-    if let Some((measured_boot, profile)) = cache.as_ref() {
-        if measured_boot == boot {
-            return Ok(profile.clone());
+const AMD_CPU_PROFILE: &str = "amd-zen4-migrate-v1:";
+
+fn cpu_clock_profile(boot: &str, cpuid: Option<&[u8; 32]>) -> Result<String> {
+    static CLOCK: Mutex<Option<(String, bool, i32)>> = Mutex::new(None);
+    let mut clock = CLOCK.lock().unwrap();
+    if !clock.as_ref().is_some_and(|(measured_boot, _, _)| measured_boot == boot) {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo")
+            .map_err(|_| unsupported("host TSC stability is unavailable"))?;
+        let mut flags = cpuinfo.lines().filter_map(|line| {
+            let (key, flags) = line.split_once(':')?;
+            (key.trim() == "flags").then_some(flags)
+        }).peekable();
+        if flags.peek().is_none() || !valid_id(boot) {
+            return Err(unsupported("held migration requires a calibrated host clock"));
+        }
+        let constant = flags.clone().all(|flags| has_flags(flags, &["constant_tsc"]));
+        let invariant = constant && flags.clone().all(|flags| has_flags(flags, &["nonstop_tsc"]));
+        let nested = flags.all(|flags| has_flags(flags, &["hypervisor", "tsc_known_freq"]))
+            && std::fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
+                .is_ok_and(|value| value.trim() == "kvm-clock");
+        if !constant && !nested {
+            return Err(unsupported("held migration requires invariant TSC or a calibrated KVM clock within one boot"));
+        }
+        *clock = Some((boot.into(), invariant, measured_kvm_tsc_rate()?));
+    }
+    let (_, invariant, rate) = clock.as_ref().unwrap();
+    match cpuid {
+        Some(cpuid) if *invariant => Ok(format!("{AMD_CPU_PROFILE}{}:{rate}", hex::encode(cpuid))),
+        Some(_) => Err(unsupported("AMD cross-host Live requires invariant TSC")),
+        None => Ok(digest(format!("host-boot:{boot}:{rate}").as_bytes())),
+    }
+}
+
+fn has_flags(flags: &str, names: &[&str]) -> bool {
+    names.iter().all(|name| flags.split_ascii_whitespace().any(|flag| flag == *name))
+}
+
+fn verify_target_cpu(boot: &str, bundle: &str, source: &str) -> Result<()> {
+    let cpuid = source.starts_with(AMD_CPU_PROFILE).then(|| probe_amd_cpu(bundle)).transpose()?;
+    if source != cpu_clock_profile(boot, cpuid.as_ref())? {
+        return Err(unsupported("held migration requires the same Guest CPU and KVM clock contract"));
+    }
+    Ok(())
+}
+
+fn probe_amd_cpu(bundle: &str) -> Result<[u8; 32]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
+        use std::os::fd::AsRawFd;
+        static PROBE: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
+        let mut cache = PROBE.lock().unwrap();
+        if let Some((_, cpuid)) = cache.as_ref().filter(|(measured_bundle, _)| measured_bundle == bundle) {
+            return Ok(*cpuid);
+        }
+        let result = unsafe {
+            (|| -> Option<[u8; 32]> {
+                let (_, assets) = crate::kernel_mm_anchor_process::verified_assets(bundle, None).ok()?;
+                let path = |file: &File| format!("/proc/self/fd/{}", file.as_raw_fd());
+                let _firmware = Library::open(Some(path(&assets[0])), RTLD_GLOBAL | RTLD_LAZY).ok()?;
+                let vmm = Library::open(Some(path(&assets[1])), RTLD_LAZY).ok()?;
+                let probe = vmm.get::<unsafe extern "C" fn(*mut [u8; 32]) -> i32>(b"krun_probe_amd_migration_cpu_v1\0").ok()?;
+                let mut cpuid = [0; 32];
+                (probe(&mut cpuid) == 0).then_some(cpuid)
+            })()
+        };
+        if let Some(cpuid) = result {
+            *cache = Some((bundle.into(), cpuid));
+            return Ok(cpuid);
         }
     }
-    let profile = measure_cpu_clock_profile(boot)?;
-    *cache = Some((boot.to_owned(), profile.clone()));
-    Ok(profile)
-}
-
-fn measure_cpu_clock_profile(boot: &str) -> Result<String> {
-    if !cfg!(target_arch = "x86_64") {
-        return Err(unsupported(
-            "held migration currently requires Linux x86-64 KVM",
-        ));
-    }
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo")
-        .map_err(|_| unsupported("CPU fingerprint is unavailable"))?;
-    let signatures = cpuinfo
-        .split("\n\n")
-        .filter_map(|record| {
-            let data = record
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .filter(|(key, _)| {
-                    matches!(
-                        key.trim(),
-                        "vendor_id" | "cpu family" | "model" | "stepping" | "flags"
-                    )
-                })
-                .map(|(key, value)| {
-                    format!(
-                        "{}={}",
-                        key.trim(),
-                        value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
-                    )
-                })
-                .collect::<Vec<_>>();
-            (!data.is_empty()).then(|| data.join("\n"))
-        })
-        .collect::<BTreeSet<_>>();
-    let Some(signature) = signatures.iter().next().filter(|_| signatures.len() == 1) else {
-        return Err(unsupported(
-            "held migration requires a uniform, measurable CPU fingerprint",
-        ));
-    };
-    let clock_domain = migration_clock_domain(signature, boot)?;
-    let rate = measured_kvm_tsc_rate()?;
-    Ok(digest(
-        format!("{signature}\nclock_domain={clock_domain}\nkvm_tsc_khz={rate}").as_bytes(),
-    ))
-}
-
-fn migration_clock_domain(signature: &str, boot: &str) -> Result<String> {
-    if !signature
-        .lines()
-        .any(|line| line == "vendor_id=GenuineIntel" || line == "vendor_id=AuthenticAMD")
-    {
-        return Err(unsupported(
-            "held migration needs a measured Intel or AMD CPU",
-        ));
-    }
-    let flags = signature
-        .lines()
-        .find_map(|line| line.strip_prefix("flags="))
-        .unwrap_or("");
-    let has = |wanted| flags.split_ascii_whitespace().any(|flag| flag == wanted);
-    if has("constant_tsc") {
-        return Ok("constant_tsc".into());
-    }
-    // Nested KVM can expose a calibrated rate and a usable paravirtual clock
-    // without advertising constant TSC. Limit this clock to the same Linux boot.
-    let clock =
-        std::fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource");
-    if has("hypervisor")
-        && has("tsc_known_freq")
-        && valid_id(boot)
-        && clock.is_ok_and(|value| value.trim() == "kvm-clock")
-    {
-        return Ok(format!("same_boot:{boot}"));
-    }
-    Err(unsupported(
-        "held migration needs constant TSC or a shared calibrated KVM clock within one host boot",
-    ))
+    Err(unsupported("target Bundle or KVM does not support the AMD Zen 4 migration CPU profile"))
 }
 
 fn measured_kvm_tsc_rate() -> Result<i32> {
@@ -1049,7 +1032,8 @@ fn hold_source(
         ));
     }
     let profile = if input.ticket().mode == "live" {
-        Some(cpu_clock_profile(boot)?)
+        let inventory = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?.inventory()?;
+        Some(cpu_clock_profile(boot, inventory.amd_migration_cpu.as_ref())?)
     } else {
         None
     };
@@ -1172,7 +1156,7 @@ fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
                 "the StatePoint reader cannot restore live compute growth",
             ));
         }
-        Some(cpu_clock_profile(boot)?)
+        Some(cpu_clock_profile(boot, inventory.as_ref().and_then(|value| value.amd_migration_cpu.as_ref()))?)
     } else {
         None
     };
@@ -1256,12 +1240,8 @@ fn preflight(
             }
         }
         if input.ticket().mode == "live" {
-            let target = cpu_clock_profile(boot)?;
-            if source["details"]["profile"] != target {
-                return Err(unsupported(
-                    "held migration requires identical CPU fingerprints and KVM TSC support",
-                ));
-            }
+            verify_target_cpu(boot, &endpoint.bundle_digest, source["details"]["profile"].as_str()
+                .ok_or_else(|| fenced("source did not prove its Guest CPU contract"))?)?;
             crate::admission::require_capture_space(
                 &catalog.db,
                 source["details"]["memory_mib"].as_u64().unwrap_or_default(),
@@ -1547,8 +1527,9 @@ fn prepare_target(
         fd.role == crate::disk_closure_import::STREAM_ROLE
             && imports.receiving_stream(&input.ticket().id)
     });
-    if live && !receiving && details.profile.as_deref() != Some(cpu_clock_profile(boot)?.as_str()) {
-        return Err(unsupported("held migration CPU or clock profile changed"));
+    if live && !receiving {
+        verify_target_cpu(boot, &input.endpoint().bundle_digest, details.profile.as_deref()
+            .ok_or_else(|| fenced("held source did not prove its Guest CPU contract"))?)?;
     }
     reserve(catalog, input)?;
     let endpoint = input.endpoint();
