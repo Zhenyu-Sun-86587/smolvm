@@ -119,7 +119,7 @@ impl ActivationRuntime {
         catalog: &Catalog,
         network: &NetworkRuntime,
         execution: &Execution,
-        record: ActivationReceipt,
+        mut record: ActivationReceipt,
         frame_hex: &str,
         verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
@@ -132,27 +132,23 @@ impl ActivationRuntime {
             return Err(Fault::new("E_STALE_EXECUTION", "Guest identity frame differs from the bound activation"));
         }
         verify_binding(catalog, execution, &record)?;
+        let target = self.targets.get_mut(&execution.last_operation_id).ok_or_else(held)?;
+        target.authority.check_frame(&frame)?;
+        record.phase = "applying".into();
+        record.wire_digest = Some(hex::encode(Sha256::digest(&frame)));
+        record.prior_revision = record.revision;
+        record.begin_revision = Some(record.revision);
+        record.revision += 1;
         if record.binding.input.preserve_identity {
             crate::network_transfer::permit_activation(catalog, &execution.last_operation_id)?;
             verify_process()?;
-        }
-        let target = self.targets.get_mut(&execution.last_operation_id).ok_or_else(held)?;
-        target.authority.check_frame(&frame)?;
-        let current = target.private.get_mut().as_mut()
-            .filter(|r| r.phase == "offered" && r.revision == record.revision).ok_or_else(held)?;
-        current.phase = "applying".into();
-        current.wire_digest = Some(hex::encode(Sha256::digest(&frame)));
-        current.begin_revision = Some(current.revision);
-        current.prior_revision = current.revision;
-        current.revision += 1;
-        let record = current.clone();
-        if record.binding.input.preserve_identity {
             let record = catalog.publish_private_activation(&record, "committing")?;
             target.private.take();
             let record = Self::arm(catalog, network, record)?;
             target.authority.begin(&frame)?;
             return Ok(record);
         }
+        *target.private.get_mut() = Some(record.clone());
         let phase = target.authority.begin(&frame)?;
         self.observe_held(catalog, &record, phase)
     }

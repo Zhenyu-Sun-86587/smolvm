@@ -1866,10 +1866,14 @@ pub(crate) fn activation_input(c: &Catalog, op: &Operation) -> Result<Value> {
     let (resource, spec, profile, has_network) = if let Some(spec) = crate::managed_state_restore::plan(c, op)? {
         let durable = spec.durable.as_ref().ok_or_else(|| invalid("missing durable restore"))?;
         let point = c.require_statepoint(&spec.capture_id)?;
-        preserve_identity = durable.mode == crate::managed_state_restore::RestoreMode::Exact
-            && crate::statepoint_catalog::retained_statepoint(&c.db, &op.route_id, &op.instance_id, op.expected_execution_epoch)?.as_ref() == Some(&spec.capture_id)
-            && !c.exists("SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE native_operation_id IN (?1,?2))",
-                params![op.operation_id, point.operation_id])?;
+        preserve_identity = durable.mode == crate::managed_state_restore::RestoreMode::Exact && point.export.purpose == Purpose::Hibernate;
+        if preserve_identity && (crate::statepoint_catalog::retained_statepoint(&c.db, &op.route_id, &op.instance_id, op.expected_execution_epoch)?.as_ref() != Some(&spec.capture_id)
+            || !c.exists("SELECT EXISTS(SELECT 1 FROM operations o JOIN executions e ON e.incarnation_id=o.expected_incarnation_id
+                WHERE o.operation_id=?2 AND o.kind='hibernate' AND o.phase='COMPLETED' AND e.incarnation_id=?3 AND e.phase='exited'
+                AND NOT EXISTS(SELECT 1 FROM machine_migrations WHERE native_operation_id IN (?1,?2)))",
+                params![op.operation_id, point.operation_id, point.point.incarnation_id])?) {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "exact Wake requires its retained hibernation and fenced local owner"));
+        }
         (durable.representation_id.clone(), spec, "durable", point.point.devices.iter().any(|d| d.is_network()))
     } else {
         let spec = restore(c, &op.operation_id)?.ok_or_else(|| invalid("missing fork activation"))?;
@@ -1934,4 +1938,66 @@ fn build_identity_frame(
         frame.extend_from_slice(&network.identity_bytes()?)
     }
     Ok(hex::encode(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::Expected;
+    use crate::statepoint_store::Point;
+
+    #[test]
+    fn exact_wake_requires_retained_local_hibernation_and_rollback_cannot_use_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        catalog.db.execute_batch(
+            "INSERT INTO runtime_bundles VALUES('bundle','reader',1);
+             INSERT INTO operations VALUES
+              ('launch','launch','digest','deep','machine','bundle',0,NULL,'COMPLETED','NONE',1),
+              ('sleep','hibernate','digest','deep','machine','bundle',1,'source','COMPLETED','NONE',1),
+              ('wake','restore_target','digest','deep','machine','bundle',2,NULL,'NEW','NONE',1);
+             INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
+                pid,pid_start_time,uid,phase,last_operation_id)
+                VALUES('source','deep','machine',1,'bundle','boot',10,10,1000,'exited','launch');
+             INSERT INTO resources VALUES('volatile','descriptor','lost','volatile',1,'{}','digest','sleep',1);",
+        ).unwrap();
+        let export = Export {
+            capture_id: "saved".into(), representation_id: "representation".into(), purpose: Purpose::Hibernate,
+            session: 1, hold_token: "01".repeat(16),
+        };
+        let point = Point {
+            schema: "StatePoint/1".into(), capture_id: export.capture_id.clone(), representation_id: export.representation_id.clone(),
+            incarnation_id: "source".into(), execution_epoch: 1, source_ram_digest: "ram".into(),
+            checkpoint_digest: "state".into(), checkpoint_bytes: 1, capture_anchor: "02".repeat(16),
+            helper_digest: "helper".into(), regions: vec![], devices: vec![], disk_generations: vec![],
+        };
+        catalog.db.execute(
+            "INSERT INTO statepoints VALUES('saved','representation','volatile','sleep','source',?1,?2,'hibernated','manifest',NULL,NULL,1)",
+            params![serde_json::to_string(&export).unwrap(), serde_json::to_string(&point).unwrap()],
+        ).unwrap();
+        catalog.db.execute(
+            "INSERT INTO managed_state_restores(operation_id,capture_id,mode,volume_map_json) VALUES('wake','saved','exact','{}')", [],
+        ).unwrap();
+        let wake = catalog.operation("wake").unwrap();
+        assert_eq!(activation_input(&catalog, &wake).unwrap()["preserve_identity"], true);
+
+        for change in [
+            "UPDATE statepoints SET phase='durable' WHERE capture_id='saved'",
+            "UPDATE executions SET phase='unknown' WHERE incarnation_id='source'",
+            "INSERT INTO machine_migrations VALUES('move','ticket','{}','source','machine','sleep','complete',NULL,'{}',NULL)",
+        ] {
+            catalog.db.execute_batch("SAVEPOINT invalid_wake").unwrap();
+            catalog.db.execute_batch(change).unwrap();
+            assert_eq!(activation_input(&catalog, &wake).unwrap_err().code, "E_FENCE_UNPROVEN", "{change}");
+            catalog.db.execute_batch("ROLLBACK TO invalid_wake; RELEASE invalid_wake").unwrap();
+        }
+
+        let request = Request::for_operation(
+            "ManagedStatePoint", Some("rollback".into()), Some("digest".into()), "deep".into(), "bundle".into(),
+            Some(Expected { instance_id: "machine".into(), incarnation_id: Some("source".into()), execution_epoch: 1 }), Value::Null,
+        );
+        let input = serde_json::from_value(json!({"capture_id":"saved", "mode":"exact"})).unwrap();
+        let error = submit(&mut catalog, "boot", &request, "vm_rollback", input).unwrap_err();
+        assert_eq!(error.message, "rollback requires a durable checkpoint of this instance and bundle");
+    }
 }
