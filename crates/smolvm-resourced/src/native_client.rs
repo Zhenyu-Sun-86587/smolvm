@@ -1,5 +1,5 @@
 //! Typed Worker operations used by the local Serve and registered VMM processes.
-use crate::client::{OperationReceipt, QueryError};
+use crate::client::{fault, without_fds, OperationReceipt, QueryError, WorkerReply};
 pub use crate::admission::StorageFloor;
 pub use crate::ipc::Expected as ExecutionRef;
 use crate::ipc::{self, valid_digest, valid_id, PROTOCOL};
@@ -91,13 +91,6 @@ pub struct Launch {
 struct Permit {
     launch_permit: String,
 }
-fn fault(code: &str, msg: impl ToString) -> QueryError {
-    QueryError {
-        code: code.into(),
-        message: msg.to_string(),
-    }
-}
-
 fn boot_environment_error(error: QueryError) -> QueryError {
     match error.code.as_str() {
         "E_CAPABILITY_UNSUPPORTED" | "E_PROTOCOL_UNSUPPORTED" => fault("E_BOOT_ENVIRONMENT_UNSUPPORTED", "Worker does not support boot environment delivery"),
@@ -128,7 +121,7 @@ fn sealed_bytes(fd: OwnedFd, size: &Value, limit: u64) -> Result<Vec<u8>, QueryE
     Ok(value)
 }
 
-fn expect_fds<const N: usize>(
+pub(crate) fn expect_fds<const N: usize>(
     table: &[ipc::FdEntry],
     fds: Vec<OwnedFd>,
     resource: &str,
@@ -153,12 +146,7 @@ impl Client<'_> {
         launch: &Launch,
         payload: Value,
     ) -> Result<T, QueryError> {
-        self.call(
-            method,
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            payload,
-        )
+        without_fds(self.exchange_launch(method, launch, payload)?)
     }
 
     fn exchange_launch<T: DeserializeOwned>(
@@ -166,7 +154,7 @@ impl Client<'_> {
         method: &str,
         launch: &Launch,
         payload: Value,
-    ) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>), QueryError> {
+    ) -> Result<WorkerReply<T>, QueryError> {
         self.exchange(
             method,
             Some(&launch.execution),
@@ -315,14 +303,7 @@ impl Client<'_> {
         id: Option<(&str, &str)>,
         payload: Value,
     ) -> Result<T, QueryError> {
-        let (result, table, fds) = self.exchange(method, expected, id, payload)?;
-        if !table.is_empty() || !fds.is_empty() {
-            return Err(fault(
-                "E_PROTOCOL_UNSUPPORTED",
-                "unexpected Worker descriptors",
-            ));
-        }
-        Ok(result)
+        without_fds(self.exchange(method, expected, id, payload)?)
     }
     pub(crate) fn exchange<T: DeserializeOwned>(
         &self,
@@ -330,18 +311,7 @@ impl Client<'_> {
         expected: Option<&ExecutionRef>,
         id: Option<(&str, &str)>,
         payload: Value,
-    ) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>), QueryError> {
-        self.exchange_with_socket(method, expected, id, payload)
-            .map(|(result, table, fds, _)| (result, table, fds))
-    }
-
-    fn exchange_with_socket<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        expected: Option<&ExecutionRef>,
-        id: Option<(&str, &str)>,
-        payload: Value,
-    ) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>, socket2::Socket), QueryError> {
+    ) -> Result<WorkerReply<T>, QueryError> {
         if !self.socket.is_absolute() || !valid_digest(self.bundle) {
             return Err(fault(
                 "E_INVALID_REQUEST",
@@ -364,7 +334,7 @@ impl Client<'_> {
         crate::client::exchange(self.socket, packet, seconds, true)
     }
     pub fn watch_managed_launches(&self) -> Result<ManagedLaunchWatch, QueryError> {
-        let (_, table, fds, socket) = self.exchange_with_socket::<Value>(
+        let (_, table, fds, socket) = self.exchange::<Value>(
             crate::managed_events::METHOD, None, None, empty(),
         )?;
         let [event] = expect_fds(&table, fds, "managed-launch-events", ["event"], || {
@@ -451,7 +421,7 @@ impl Client<'_> {
     ) -> Result<ForkMemory, QueryError> {
         let launch = &plan.launch;
         let protocol = || fault("E_PROTOCOL_UNSUPPORTED", "invalid captured memory receipt");
-        let (meta, table, files): (Value, _, _) =
+        let (meta, table, files, _): (Value, _, _, _) =
             self.exchange_launch("AcquireManagedForkMetadata", launch, empty())?;
         if meta["capture_id"] != restore.capture_id {
             return Err(protocol());
@@ -477,7 +447,7 @@ impl Client<'_> {
         let mut ram = Vec::new();
         while ram.len() < ordered.len() {
             let offset = ram.len();
-            let (batch, table, fds): (Value, _, _) = self.exchange_launch(
+            let (batch, table, fds, _): (Value, _, _, _) = self.exchange_launch(
                 "AcquireResourceLease",
                 launch,
                 json!({"lease_id":lease_id,"resource_id":restore.capture_id,"access":"ro","offset":offset}),
@@ -522,7 +492,7 @@ impl Client<'_> {
         permit: &str,
     ) -> Result<KernelForkMemory, QueryError> {
         let protocol = || fault("E_PROTOCOL_UNSUPPORTED", "invalid Kernel CoW import receipt");
-        let (meta, table, files): (Value, _, _) =
+        let (meta, table, files, _): (Value, _, _, _) =
             self.exchange_launch("AcquireManagedKernelCow", launch, json!({"launch_permit":permit}))?;
         if meta["capture_id"] != restore.capture_id {
             return Err(protocol());
@@ -551,7 +521,7 @@ impl Client<'_> {
             .map_or(restore.capture_id.as_str(), |point| {
                 &point.representation_id
             });
-        let (offer, table, fds): (Value, _, _) =
+        let (offer, table, fds, _): (Value, _, _, _) =
             self.exchange_launch("AcquireManagedForkAuthority", launch, empty())?;
         let scope = launch.execution.incarnation_id.as_deref().ok_or_else(protocol)?;
         if offer["binding"]["input"]["capture_resource_id"] != resource
@@ -616,7 +586,7 @@ impl Client<'_> {
             storage_floor: Option<StorageFloor>,
         }
         let launch = &plan.launch;
-        let (packet, table, fds): (Disks, _, _) = self.exchange_launch(
+        let (packet, table, fds, _): (Disks, _, _, _) = self.exchange_launch(
             "AcquireManagedLaunchDisks",
             launch,
             json!({"launch_permit":permit,"storage_floor_v1":storage_floor_v1}),
@@ -714,7 +684,7 @@ impl Client<'_> {
                 "Guest Agent requires a live execution",
             ));
         }
-        let (execution, table, descriptors): (Value, _, _) =
+        let (execution, table, descriptors, _): (Value, _, _, _) =
             self.exchange("OpenGuestAgent", Some(expected), None, empty())?;
         let protocol = || {
             fault(

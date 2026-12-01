@@ -1,8 +1,8 @@
 //! Scoped WorkerResource/1 TAP handoff to an authenticated VMM.
 
-use crate::client::QueryError;
+use crate::client::{fault, QueryError};
 use crate::ipc::{self, FdEntry, Expected};
-use crate::native_client::Client;
+use crate::native_client::{expect_fds, Client};
 pub use crate::network_lease_catalog::{AttachmentDescriptor, TapLease};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,24 +24,19 @@ pub struct WorkerNetworkScope {
 
 impl WorkerNetworkScope {
     pub fn acquire(&self) -> Result<(TapLease, OwnedFd), QueryError> {
-        let (lease, table, mut fds) = self.call(
+        let (lease, table, fds) = self.call(
             "AcquireNetworkAttachment",
             json!({"attachment_id":self.attachment_id}),
         )?;
-        if fds.len() != 1
-            || table.len() != 1
-            || table[0].index != 0
-            || table[0].role != "network_tap"
-            || table[0].resource_id != self.attachment_id
-        {
-            return Err(protocol("expected one matching TAP descriptor"));
-        }
+        let [tap] = expect_fds(&table, fds, &self.attachment_id, ["network_tap"], || {
+            protocol("expected one matching TAP descriptor")
+        })?;
         if !matches!(lease.state.as_str(), "offered" | "attached") || lease.gate != "closed" {
             return Err(protocol(
                 "Worker did not offer a quarantined network attachment",
             ));
         }
-        Ok((lease, fds.pop().expect("one checked descriptor")))
+        Ok((lease, tap))
     }
 
     pub fn acknowledge(&self, lease: &TapLease) -> Result<TapLease, QueryError> {
@@ -83,7 +78,7 @@ impl WorkerNetworkScope {
         if self.execution_epoch <= 0 { return Err(protocol("network launch requires an active epoch")); }
         let client = Client { socket: &self.socket, bundle: &self.bundle_digest };
         let scope = Expected { instance_id: self.instance_id.clone(), incarnation_id: Some(self.incarnation_id.clone()), execution_epoch: self.execution_epoch };
-        let (lease, table, fds): (TapLease, _, _) = client.exchange(method, Some(&scope),
+        let (lease, table, fds, _): (TapLease, _, _, _) = client.exchange(method, Some(&scope),
             Some((&self.operation_id, &self.request_digest)), payload)?;
         if lease.route_id != "deep"
             || lease.bundle_digest != self.bundle_digest
@@ -105,8 +100,5 @@ impl WorkerNetworkScope {
 }
 
 fn protocol(message: &str) -> QueryError {
-    QueryError {
-        code: "E_PROTOCOL_UNSUPPORTED".to_owned(),
-        message: message.to_owned(),
-    }
+    fault("E_PROTOCOL_UNSUPPORTED", message)
 }
