@@ -501,27 +501,32 @@ pub(crate) fn write_capture(
     require_export_space(directory, &point)?;
     let size = point.memory_bytes()?;
     let make_stage = || tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory);
-    let mut staging = make_stage()?;
-    let mut used_precopy = None;
-    let (encoding, chunk_index_digest, local_memory) = match output {
-        MemoryOutput::Local => {
-            let stamp = write_sparse(staging.path(), checkpoint, size, ram)?;
-            (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
-        }
-        MemoryOutput::Portable(precopy) => {
-            if write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, precopy)? {
-                used_precopy = precopy.map(|(_, plan)| plan);
-            } else {
-                eprintln!("resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
-                    point.capture_id);
-                staging.close()?;
-                staging = make_stage()?;
-                write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, None)?;
+    let (staging, image, used_precopy, (disk_assets, computed)) = std::thread::scope(|tasks| {
+        let disk_hashes = tasks.spawn(move || disk_digests_verified(disks, true, None, verified, "export"));
+        let mut staging = make_stage()?;
+        let mut used_precopy = None;
+        let image = match output {
+            MemoryOutput::Local => {
+                let stamp = write_sparse(staging.path(), checkpoint, size, ram)?;
+                (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
             }
-            (PORTABLE, store::index_digest(staging.path())?, None)
-        }
-    };
-    let (disk_assets, computed) = disk_digests_verified(disks, true, None, verified, "export")?;
+            MemoryOutput::Portable(precopy) => {
+                if write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, precopy)? {
+                    used_precopy = precopy.map(|(_, plan)| plan);
+                } else {
+                    eprintln!("resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
+                        point.capture_id);
+                    staging.close()?;
+                    staging = make_stage()?;
+                    write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, None)?;
+                }
+                (PORTABLE, store::index_digest(staging.path())?, None)
+            }
+        };
+        let disks = disk_hashes.join().map_err(|_| io::Error::other("StatePoint disk verifier exited"))??;
+        Ok::<_, io::Error>((staging, image, used_precopy, disks))
+    })?;
+    let (encoding, chunk_index_digest, local_memory) = image;
     let manifest = Manifest {
         schema: "CaptureManifest/1".into(),
         closure_digest: digest(&serde_json::to_vec(&point)?),
