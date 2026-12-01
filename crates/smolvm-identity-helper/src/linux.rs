@@ -50,7 +50,8 @@ impl<'a> Identity<'a> {
             || frame[64..96].iter().all(|&v| v == 0)
             || frame[96..112].iter().all(|&v| v == 0)
             || !(1..=63).contains(&name_len)
-            || frame[113 + name_len..].iter().any(|&v| v != 0)
+            || frame[113 + name_len..191].iter().any(|&v| v != 0)
+            || frame[191] > 1
         {
             return Err(invalid());
         }
@@ -144,21 +145,21 @@ fn apply(
     completed: &mut u32,
 ) -> io::Result<()> {
     let identity = Identity::decode(frame)?;
-    install_file(dir, c"machine-id", &identity.machine_id, &frame[8..24])?;
-    *completed |= MACHINE_ID;
-    errno(unsafe {
-        libc::sethostname(identity.hostname.as_ptr().cast(), identity.hostname.len())
-    })?;
-    persist_warm_hostname(dir, identity.hostname, &frame[8..24])?;
-    *completed |= HOSTNAME;
+    if frame[191] == 0 {
+        install_file(dir, c"machine-id", &identity.machine_id, &frame[8..24])?;
+        errno(unsafe { libc::sethostname(identity.hostname.as_ptr().cast(), identity.hostname.len()) })?;
+        persist_warm_hostname(dir, identity.hostname, &frame[8..24])?;
+    }
+    *completed |= MACHINE_ID | HOSTNAME;
     rng.write_all(identity.entropy)?;
     // RNDRESEEDCRNG mixes the fresh host material before userspace is released.
     errno(unsafe { libc::ioctl(rng.as_raw_fd(), 0x5207) })?;
     *completed |= ENTROPY;
     if let Some(net) = extension {
         let dns = network::apply(net, completed)?;
-        let contents = format!("nameserver {dns}\n");
-        install_file(dir, c"resolv.conf", contents.as_bytes(), &frame[8..24])?;
+        if frame[191] == 0 {
+            install_file(dir, c"resolv.conf", format!("nameserver {dns}\n").as_bytes(), &frame[8..24])?;
+        }
         *completed |= 32;
     }
     Ok(())

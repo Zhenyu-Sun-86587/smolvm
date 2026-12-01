@@ -1862,9 +1862,17 @@ pub(crate) fn kernel_metadata(
     ))
 }
 pub(crate) fn activation_input(c: &Catalog, op: &Operation) -> Result<Value> {
+    let mut preserve_identity = false;
     let (spec, resource, profile, has_network) = if let Some(spec) = crate::managed_state_restore::plan(c, op)? {
-        let representation = spec.durable.as_ref().ok_or_else(|| invalid("missing durable restore"))?.representation_id.clone();
-        let network = c.require_statepoint(&spec.capture_id)?.point.devices.iter().any(|d| d.is_network());
+        let durable = spec.durable.as_ref().ok_or_else(|| invalid("missing durable restore"))?;
+        let point = c.require_statepoint(&spec.capture_id)?;
+        preserve_identity = durable.mode == crate::managed_state_restore::RestoreMode::Exact
+            && point.phase == "hibernated"
+            && crate::statepoint_catalog::retained_statepoint(&c.db, &op.route_id, &op.instance_id, op.expected_execution_epoch)?.as_ref() == Some(&spec.capture_id)
+            && !c.exists("SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE native_operation_id IN (?1,?2))",
+                params![op.operation_id, point.operation_id])?;
+        let network = point.point.devices.iter().any(|d| d.is_network());
+        let representation = durable.representation_id.clone();
         (spec, representation, "durable", network)
     } else {
         let spec = restore(c, &op.operation_id)?.ok_or_else(|| invalid("missing fork activation"))?;
@@ -1874,9 +1882,9 @@ pub(crate) fn activation_input(c: &Catalog, op: &Operation) -> Result<Value> {
         (spec, resource, if selected == "kernel_cow" { PROFILE } else { "parked" }, true)
     };
     let digest = sha256_digest(format!("{}:{profile}:{}", op.bundle_digest, spec.helper_digest).as_bytes());
-    let mut input = json!({"capture_resource_id":resource,"capture_anchor":spec.anchor,"profile_digest":digest,"helper_digest":spec.helper_digest});
-    if has_network {
-        if let Some(network) = crate::activation_catalog::captured_network_input(c, &resource, op)? { input["network"] = network; }
+    let mut input = json!({"capture_resource_id":resource,"capture_anchor":spec.anchor,"profile_digest":digest,"helper_digest":spec.helper_digest,"preserve_identity":preserve_identity});
+    if has_network && let Some(network) = crate::activation_catalog::captured_network_input(c, &resource, op)? {
+        input["network"] = network;
     }
     Ok(input)
 }
@@ -1924,6 +1932,7 @@ fn build_identity_frame(
     };
     frame[112] = host.len() as u8;
     frame[113..113 + host.len()].copy_from_slice(host.as_bytes());
+    frame[191] = u8::from(record.binding.input.preserve_identity);
     if let Some(network) = network {
         frame.extend_from_slice(&network.identity_bytes()?)
     }

@@ -15,6 +15,8 @@ pub(crate) struct ActivationInput {
     pub profile_digest: String,
     pub helper_digest: String,
     pub network: Option<NetworkInput>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_identity: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -640,6 +642,7 @@ fn stable_network_rebind(
     if old.attachment != new.attachment || old.lease_id == new.lease_id {
         return Ok(false);
     }
+    let retained = crate::statepoint_catalog::retained_statepoint(&catalog.db, &execution.route_id, &execution.instance_id, execution.execution_epoch - 1)?;
     Ok(catalog.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM managed_state_restores r
           JOIN statepoints captured ON captured.capture_id=r.capture_id
@@ -650,10 +653,9 @@ fn stable_network_rebind(
             AND old.state='retired' AND old.instance_id=?5 AND old.route_id=?6 AND old.bundle_digest=?7
             AND address.state='reserved' AND address.operation_id=r.operation_id AND address.instance_id=?5
             AND predecessor.instance_id=?5 AND predecessor.route_id=?6 AND predecessor.bundle_digest=?7
-            AND predecessor.phase='exited' AND predecessor.execution_epoch=?8-1
-            AND captured.phase='hibernated' AND json_extract(captured.export_json,'$.purpose')='hibernate')",
+            AND predecessor.phase='exited' AND captured.capture_id=?8)",
         params![execution.last_operation_id,resource,old.lease_id,source.incarnation_id,execution.instance_id,
-            execution.route_id,execution.bundle_digest,execution.execution_epoch],
+            execution.route_id,execution.bundle_digest,retained],
         |row| row.get(0),
     )?)
 }
@@ -761,6 +763,9 @@ impl Catalog {
             &source_capture,
             execution,
         )?;
+        if input.preserve_identity && network.as_ref().is_some_and(|n| n.source.attachment != n.target.attachment) {
+            return Err(tap_fence("continuing a hibernated execution requires unchanged Guest network geometry"));
+        }
         Ok(ActivationBinding {
             input,
             source_capture,
@@ -837,9 +842,11 @@ impl Catalog {
         &self, offered: &ActivationReceipt, phase: &str,
     ) -> Result<ActivationReceipt> {
         let id = &offered.binding.execution.operation_id;
-        if !matches!(phase, "identity_ready" | "failed_held")
+        if !matches!(phase, "identity_ready" | "failed_held" | "committing")
             || self.db.execute(
                 "UPDATE target_activations SET phase=?1,wire_digest=?2,begin_revision=?3,
+                   decision=CASE WHEN ?1='committing' THEN 'commit' ELSE decision END,
+                   commit_revision=CASE WHEN ?1='committing' THEN ?4 ELSE commit_revision END,
                    prior_revision=?4,revision=?4+1 WHERE operation_id=?5 AND context_digest=?6
                    AND phase='authority_prepared' AND revision=1 AND decision='none'",
                 params![phase, offered.wire_digest, offered.begin_revision, offered.revision, id, offered.context_digest],

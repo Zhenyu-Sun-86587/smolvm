@@ -1,6 +1,6 @@
 //! Target identity and activation are driven only over the measured VMM's private authority.
 
-use crate::activation_authority::{IdentityPhase, TargetAuthority, FRAME_SIZE, NETWORK_FRAME_SIZE};
+use crate::activation_authority::{IdentityPhase, TargetAuthority, FRAME_SIZE};
 use crate::activation_catalog::{fixed_hex, ActivationReceipt};
 use crate::catalog::{Catalog, Execution, Operation};
 use crate::ipc::{Fault, Request, Result};
@@ -117,24 +117,25 @@ impl ActivationRuntime {
     fn begin(
         &mut self,
         catalog: &Catalog,
+        network: &NetworkRuntime,
         execution: &Execution,
         record: ActivationReceipt,
         frame_hex: &str,
+        verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
-        let frame = match &record.binding.network {
-            None => fixed_hex::<FRAME_SIZE>(frame_hex)?.to_vec(),
-            Some(network) => {
-                let frame = fixed_hex::<NETWORK_FRAME_SIZE>(frame_hex)?;
-                if frame[FRAME_SIZE..] != network.identity_bytes()? {
-                    return Err(Fault::new(
-                        "E_STALE_EXECUTION",
-                        "Guest identity frame differs from the bound source or target network",
-                    ));
-                }
-                frame.to_vec()
-            }
+        let frame = hex::decode(frame_hex).map_err(|_| Fault::invalid("invalid Guest identity frame"))?;
+        let bound_network = match &record.binding.network {
+            None => frame.len() == FRAME_SIZE,
+            Some(network) => frame.get(FRAME_SIZE..) == Some(network.identity_bytes()?.as_slice()),
         };
+        if !bound_network || frame.get(191).copied() != Some(u8::from(record.binding.input.preserve_identity)) {
+            return Err(Fault::new("E_STALE_EXECUTION", "Guest identity frame differs from the bound activation"));
+        }
         verify_binding(catalog, execution, &record)?;
+        if record.binding.input.preserve_identity {
+            crate::network_transfer::permit_activation(catalog, &execution.last_operation_id)?;
+            verify_process()?;
+        }
         let target = self.targets.get_mut(&execution.last_operation_id).ok_or_else(held)?;
         target.authority.check_frame(&frame)?;
         let current = target.private.get_mut().as_mut()
@@ -145,6 +146,13 @@ impl ActivationRuntime {
         current.prior_revision = current.revision;
         current.revision += 1;
         let record = current.clone();
+        if record.binding.input.preserve_identity {
+            let record = catalog.publish_private_activation(&record, "committing")?;
+            target.private.take();
+            let record = Self::arm(catalog, network, record)?;
+            target.authority.begin(&frame)?;
+            return Ok(record);
+        }
         let phase = target.authority.begin(&frame)?;
         self.observe_held(catalog, &record, phase)
     }
@@ -159,19 +167,17 @@ impl ActivationRuntime {
         }
         let private = self.targets.get(&op.operation_id).and_then(|target| target.private.borrow().clone());
         let mut record = bound(match private { Some(record) => record, None => catalog.activation(&op.operation_id)? }, execution)?;
-        let observing_identity = matches!(record.phase.as_str(), "offered" | "applying");
+        let observing_identity = record.phase == "applying";
         match record.phase.as_str() {
             "offered" => {
                 let frame = crate::managed_fork::identity_frame(catalog, op, &record)?;
-                record = self.begin(catalog, execution, record, &frame)?;
+                return self.begin(catalog, network, execution, record, &frame, verify_process);
             }
             "applying" | "committing" | "policy_armed" => {
                 verify_binding(catalog, execution, &record)?;
                 let phase = self.authority(&record)?.status()?;
                 record = self.observe_activation(catalog, network, &record, phase, &verify_process)?;
-                // RELEASE already reached the VMM. The Guest thaw and transport
-                // reset acknowledgements own the next observed transition.
-                if phase == IdentityPhase::Activating { return Ok(record); }
+                if record.binding.input.preserve_identity || phase == IdentityPhase::Activating { return Ok(record); }
             }
             "released" => verify_process()?,
             "identity_ready" | "failed_held" => (),
@@ -222,16 +228,19 @@ impl ActivationRuntime {
             // The caller's decision is durable before policy installation or Guest release.
             record = catalog.transition_activation(&record, "committing", "commit")?;
         }
-        if let Some(binding) = &record.binding.network {
-            if record.phase == "committing" {
-                verify_process()?;
-                network.arm_target(binding)?;
-                record = catalog.transition_activation(&record, "policy_armed", "commit")?;
-            }
+        if record.phase == "committing" && record.binding.network.is_some() {
+            verify_process()?;
+            record = Self::arm(catalog, network, record)?;
         }
         verify_process()?;
         let phase = authority.release()?;
         self.observe_activation(catalog, network, &record, phase, verify_process)
+    }
+
+    fn arm(catalog: &Catalog, network: &NetworkRuntime, record: ActivationReceipt) -> Result<ActivationReceipt> {
+        let Some(binding) = &record.binding.network else { return Ok(record); };
+        network.arm_target(binding)?;
+        catalog.transition_activation(&record, "policy_armed", "commit")
     }
 
     fn observe_activation(
@@ -278,6 +287,7 @@ impl ActivationRuntime {
         let phase = match (record.phase.as_str(), observed) {
             ("applying", IdentityPhase::IdentityReady) => "identity_ready",
             (_, IdentityPhase::FailedHeld) => "failed_held",
+            (_, IdentityPhase::Applying) if record.binding.input.preserve_identity => return Ok(record.clone()),
             ("applying", IdentityPhase::Applying)
             | ("identity_ready", IdentityPhase::IdentityReady)
             | (

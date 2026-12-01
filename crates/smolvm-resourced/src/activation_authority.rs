@@ -74,7 +74,6 @@ impl TargetAuthority {
     }
 
     pub(crate) fn begin(&mut self, frame: &[u8]) -> Result<IdentityPhase> {
-        self.check_frame(frame)?;
         self.vmm = None;
         let mut packet = [0; NETWORK_FRAME_SIZE + 1];
         packet[0] = 1;
@@ -158,7 +157,7 @@ mod tests {
         frame[8..64].copy_from_slice(&authority.binding);
         let mut old = frame;
         old[24] = 6;
-        assert_eq!(authority.begin(&old).unwrap_err().code, "E_STALE_EXECUTION");
+        assert_eq!(authority.check_frame(&old).unwrap_err().code, "E_STALE_EXECUTION");
         let peer = thread::spawn(move || {
             for (command, answer) in [
                 (1, b"OK applying".as_slice()),
