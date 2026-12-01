@@ -285,13 +285,7 @@ impl StatePoints {
         );
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
             let precopy = precopy_plan.as_ref().map(|plan| (&capture, plan));
-            let output = if local {
-                MemoryOutput::Local
-            } else if let Some(cut) = live_cut {
-                MemoryOutput::Live(precopy, cut)
-            } else {
-                MemoryOutput::Portable(precopy)
-            };
+            let output = MemoryOutput::capture(local, live_cut, precopy);
             statepoint_store::write_capture(
                 &directory, point, bundle, commit_id, &capture.checkpoint,
                 &mut statepoint_store::RamReader::new(&capture), opened, &verified_disks, mounts, output,
@@ -359,6 +353,7 @@ impl StatePoints {
         crate::activation_catalog::pin_statepoint_tap(
             catalog, &record, source, record.point.devices.iter().any(|device| device.is_network()),
         )?;
+        let live_cut = crate::machine_migration::plan_live_cut(catalog, &operation, &record)?;
         if let Some(endpoint) = endpoint {
             endpoint.command(&format!("CAPTURE_KERNEL_IMPORTED {} {}", export.session, export.hold_token))?;
         }
@@ -377,7 +372,7 @@ impl StatePoints {
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
-            let output = if local { MemoryOutput::Local } else { MemoryOutput::Portable(None) };
+            let output = MemoryOutput::capture(local, live_cut, None);
             statepoint_store::write_capture(
                 &directory, point, operation.bundle_digest, operation.operation_id,
                 &checkpoint, &mut ram, opened, &verified_disks, mounts, output,

@@ -442,6 +442,18 @@ pub(crate) enum MemoryOutput<'a> {
     Live(Option<(&'a Capture, &'a PrecopyPlan)>, crate::backup_closure::LiveCut),
 }
 
+impl<'a> MemoryOutput<'a> {
+    pub(crate) fn capture(
+        local: bool, live: Option<crate::backup_closure::LiveCut>, precopy: Option<(&'a Capture, &'a PrecopyPlan)>,
+    ) -> Self {
+        match (local, live) {
+            (_, Some(cut)) => Self::Live(precopy, cut),
+            (true, None) => Self::Local,
+            (false, None) => Self::Portable(precopy),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn write(
     directory: &Path,
