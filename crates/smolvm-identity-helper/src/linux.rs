@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The coordinator supplies one fixed-length identity request to its own helper.
 //! The helper never accepts an identity, pathname or executable from argv or env.
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, MaybeUninit};
@@ -79,76 +79,60 @@ impl<'a> Identity<'a> {
     }
 }
 
-// Use an unnamed file and a challenge-derived temporary link within the pinned
-// Guest directory. A partial write cannot truncate the installed machine ID.
+fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o444 as libc::mode_t) };
+    errno(fd)?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+// Apply a complete, synced inode to the pinned Guest directory.
 fn install_file(dir: &File, destination: &CStr, desired: &[u8], nonce: &[u8]) -> io::Result<()> {
-    let raw = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            destination.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if raw >= 0 {
-        let mut old = unsafe { File::from_raw_fd(raw) };
-        if !old.metadata()?.is_file() {
-            return Err(invalid());
+    match open_at(dir, destination, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(old) => {
+            if !old.metadata()?.is_file() { return Err(invalid()); }
+            let mut bytes = Vec::new();
+            old.take(desired.len() as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes == desired { return Ok(()); }
         }
-        let mut bytes = vec![0; desired.len() + 1];
-        let mut count = 0;
-        while count < bytes.len() {
-            match old.read(&mut bytes[count..])? {
-                0 => break,
-                n => count += n,
-            }
-        }
-        if count == desired.len() && bytes[..count] == desired[..] {
-            return Ok(());
-        }
-    } else if io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-        return Err(io::Error::last_os_error());
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c".".as_ptr(),
-            libc::O_TMPFILE | libc::O_CLOEXEC | libc::O_RDWR,
-            0o444 as libc::mode_t,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut temp = unsafe { File::from_raw_fd(fd) };
+    let mut temp = open_at(dir, c".", libc::O_TMPFILE | libc::O_RDWR)?;
     temp.write_all(desired)?;
     temp.sync_all()?;
-    let mut label = *b".smolvm-identity-00000000000000000000000000000000\0";
-    let digits = b"0123456789abcdef";
-    for (i, b) in nonce.iter().enumerate() {
-        label[17 + i * 2] = digits[(b >> 4) as usize];
-        label[18 + i * 2] = digits[(b & 15) as usize];
+    let nonce = u128::from_be_bytes(nonce.try_into().map_err(|_| invalid())?);
+    let name = CString::new(format!(".smolvm-identity-{nonce:032x}")).unwrap();
+    let fd = dir.as_raw_fd();
+    errno(unsafe { libc::linkat(temp.as_raw_fd(), c"".as_ptr(), fd, name.as_ptr(), libc::AT_EMPTY_PATH) })?;
+    if let Err(e) = errno(unsafe { libc::renameat(fd, name.as_ptr(), fd, destination.as_ptr()) }) {
+        unsafe { libc::unlinkat(fd, name.as_ptr(), 0) };
+        return Err(e);
     }
-    let name = CStr::from_bytes_with_nul(&label).map_err(|_| invalid())?;
-    errno(unsafe {
-        libc::linkat(
-            temp.as_raw_fd(),
-            c"".as_ptr(),
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::AT_EMPTY_PATH,
-        )
-    })?;
-    if let Err(error) = errno(unsafe {
-        libc::renameat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            dir.as_raw_fd(),
-            destination.as_ptr(),
-        )
-    }) {
-        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
-        return Err(error);
+    dir.sync_all()
+}
+
+const GOLDEN: &CStr = c".smolvm-warm-template";
+
+pub fn prepare_warm() -> io::Result<()> {
+    let dir = identity_directory()?;
+    let marker = open_at(&dir, GOLDEN, libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK)?;
+    if !marker.metadata()?.is_file() { return Err(invalid()); }
+    dir.sync_all()?;
+    io::copy(&mut open_at(&dir, c"machine-id", libc::O_RDONLY | libc::O_NONBLOCK)?.take(34), &mut io::stdout())?;
+    Ok(())
+}
+
+fn persist_warm_hostname(dir: &File, hostname: &[u8], nonce: &[u8]) -> io::Result<()> {
+    match open_at(dir, GOLDEN, libc::O_PATH) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(marker) if marker.metadata()?.is_file() => (),
+        Ok(_) => return Err(invalid()),
+        Err(e) => return Err(e),
     }
+    let mut text = hostname.to_vec();
+    text.push(b'\n');
+    install_file(dir, c"hostname", &text, nonce)?;
+    errno(unsafe { libc::unlinkat(dir.as_raw_fd(), GOLDEN.as_ptr(), 0) })?;
     dir.sync_all()
 }
 
@@ -165,6 +149,7 @@ fn apply(
     errno(unsafe {
         libc::sethostname(identity.hostname.as_ptr().cast(), identity.hostname.len())
     })?;
+    persist_warm_hostname(dir, identity.hostname, &frame[8..24])?;
     *completed |= HOSTNAME;
     rng.write_all(identity.entropy)?;
     // RNDRESEEDCRNG mixes the fresh host material before userspace is released.
@@ -259,4 +244,26 @@ pub fn run() -> io::Result<()> {
     frame.zeroize();
     control.write_all(&ack)?;
     result
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_marker_is_consumed_and_ordinary_fork_leaves_the_hostname_file_intact() {
+        let path = std::env::temp_dir().join(format!("smolvm-warm-identity-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = File::open(&path).unwrap();
+        std::fs::write(path.join("hostname"), b"prepared\n").unwrap();
+        persist_warm_hostname(&dir, b"ordinary", &[0; 16]).unwrap();
+        assert_eq!(std::fs::read(path.join("hostname")).unwrap(), b"prepared\n");
+        std::fs::write(path.join(".smolvm-warm-template"), b"").unwrap();
+        persist_warm_hostname(&dir, b"prepared", &[1; 16]).unwrap();
+        assert!(!path.join(".smolvm-warm-template").exists());
+        persist_warm_hostname(&dir, b"ordinary-child", &[2; 16]).unwrap();
+        assert_eq!(std::fs::read(path.join("hostname")).unwrap(), b"prepared\n");
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
