@@ -154,6 +154,9 @@ impl ActivationRuntime {
         op: &Operation, verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
         checked_target(op, execution)?;
+        if crate::managed_fork::target_cancelled(catalog, &op.operation_id)? {
+            return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
+        }
         let private = self.targets.get(&op.operation_id).and_then(|target| target.private.borrow().clone());
         let mut record = bound(match private { Some(record) => record, None => catalog.activation(&op.operation_id)? }, execution)?;
         let observing_identity = matches!(record.phase.as_str(), "offered" | "applying");
@@ -170,13 +173,11 @@ impl ActivationRuntime {
                 // reset acknowledgements own the next observed transition.
                 if phase == IdentityPhase::Activating { return Ok(record); }
             }
-            "identity_ready" | "released" | "failed_held" => (),
+            "released" => verify_process()?,
+            "identity_ready" | "failed_held" => (),
             _ => return Err(held()),
         }
         if !matches!(record.phase.as_str(), "identity_ready" | "committing" | "policy_armed") { return Ok(record); }
-        if crate::managed_fork::target_cancelled(catalog, &op.operation_id)? {
-            return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
-        }
         self.commit(catalog, network, execution, record, observing_identity, None, verify_process)
     }
 
@@ -218,12 +219,12 @@ impl ActivationRuntime {
                     return Err(held());
                 }
             }
-            verify_process()?;
             // The caller's decision is durable before policy installation or Guest release.
             record = catalog.transition_activation(&record, "committing", "commit")?;
         }
         if let Some(binding) = &record.binding.network {
             if record.phase == "committing" {
+                verify_process()?;
                 network.arm_target(binding)?;
                 record = catalog.transition_activation(&record, "policy_armed", "commit")?;
             }

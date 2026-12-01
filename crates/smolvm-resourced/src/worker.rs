@@ -1918,14 +1918,10 @@ impl Worker {
         let execution = self.scoped_execution(request)?;
         self.verify_registered_handle(&execution)?;
         self.catalog.check_active_binding(request, &op)?;
-        if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
-            return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
-        }
         let outcome = self.activation.advance(&self.catalog, &self.network, &execution, &op, || {
             Self::verify_live_execution_at(&self.catalog, &self.boot, &self.executions, &execution)
         })?;
         if outcome.phase == "released" {
-            self.verify_live_execution(&execution)?;
             self.finish_operation(request, false, op.revision)?;
             eprintln!("resourced activation operation={} phase=worker_complete unix_ms={}",
                 op.operation_id, crate::boot_environment::wall_ms());
