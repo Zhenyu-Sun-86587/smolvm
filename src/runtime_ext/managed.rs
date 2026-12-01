@@ -114,6 +114,7 @@ struct ParkedLaunch {
     preparation: Preparation,
     child: Option<Child>,
     pid_start: i64,
+    ids: (u32, u32),
 }
 
 impl Drop for ParkedLaunch {
@@ -562,7 +563,7 @@ fn prepare_launch(
     }
     let log = OpenOptions::new().append(true).custom_flags(libc::O_NOFOLLOW).open(log)?;
     thread::spawn(move || { let _ = std::io::copy(&mut stdout, &mut &log); });
-    let parked = ParkedLaunch { preparation, child: Some(child), pid_start };
+    let parked = ParkedLaunch { preparation, child: Some(child), pid_start, ids: (uid, gid) };
     tracing::info!(operation_id=%parked.preparation.operation_id, "Fenced migration bootstrap parked");
     // Publish while holding the same launch lock the consumer uses.
     prepared.lock().unwrap().insert(parked.preparation.operation_id.clone(), parked);
@@ -618,7 +619,7 @@ fn discard_child(child: &mut Child, machine: &str, scope: &str) {
 }
 
 fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepared: &PreparedLaunches) -> Result<()> {
-    let PendingLaunch { plan, current: prior } = pending;
+    let PendingLaunch { plan, current: prior, preparation } = pending;
     let launch = &plan.launch;
     let machine = &plan.machine.name;
     let scope = host.scope(machine);
@@ -652,39 +653,22 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
         }
     }
 
-    let preparation = prepared.lock().unwrap().get(&launch.operation_id)
-        .map(|parked| parked.preparation.clone());
-    let prep_lock = match &preparation {
-        Some(preparation) => match preparation.try_lock()? {
-            Some(lock) => Some(lock),
-            None => return Ok(()), // Abort holds this lock while fencing the parked process.
-        },
-        None => None,
-    };
-    let mut parked = prepared.lock().unwrap().remove(&launch.operation_id);
-    let mut proc = None;
-    if let Some(parked) = &mut parked {
-        let mut child = parked.child.take().unwrap();
-        let candidate = Preparation {
-            operation_id: launch.operation_id.clone(),
-            request_digest: launch.request_digest.clone(),
-            instance_id: launch.execution.instance_id.clone(),
-            incarnation_id: incarnation.into(),
-            execution_epoch: launch.execution.execution_epoch,
-            machine_name: machine.clone(),
-            cpus: plan.machine.cpus,
-            memory_mib: plan.machine.memory_mib,
-            ram_path: parked.preparation.ram_path.clone(),
-            ram_regions: parked.preparation.ram_regions.clone(),
+    let (parked, prep_lock) = if let Some(preparation) = preparation {
+        let Some(lock) = preparation.try_lock()? else { return Ok(()) };
+        let Some(mut parked) = prepared.lock().unwrap().remove(&launch.operation_id) else {
+            return abort_launch(client, plan, &scope, prior);
         };
-        if parked.preparation == candidate && systemd_scope::verify_managed_adoption(&scope, &mut child).is_ok() {
-            tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
-            proc = Some(child);
-        } else {
+        let mut child = parked.child.take().unwrap();
+        if &parked.preparation != preparation || systemd_scope::verify_managed_adoption(&scope, &mut child).is_err() {
             discard_child(&mut child, machine, &scope);
-            prep_lock.as_ref().unwrap().clear()?;
+            lock.clear()?;
+            return abort_launch(client, plan, &scope, prior);
         }
-    }
+        tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
+        (Some((child, parked.ids)), Some(lock))
+    } else {
+        (None, None)
+    };
 
     let prepare = || -> Result<_> {
         let watch = if plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some()) {
@@ -696,8 +680,11 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
         let ids = prepare_workdir(&work, &host.logs.join(incarnation))?;
         Ok((watch, ids))
     };
-    let (mut proc, assets) = if let Some(proc) = proc {
-        (proc, prepare())
+    let (mut proc, assets) = if let Some((proc, ids)) = parked {
+        let assets = client.prepare_state_restore(launch, prior).map_err(failed).and_then(|ready| {
+            if ready { Ok((None, ids)) } else { Err(failed("verified migration image is unavailable")) }
+        });
+        (proc, assets)
     } else {
         let log = host.logs.join(format!("{incarnation}.log"));
         // The persisted plan supplied the exact cgroup and quota. Its child

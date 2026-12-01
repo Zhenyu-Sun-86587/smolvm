@@ -525,6 +525,8 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
 pub struct PendingLaunch {
     pub plan: Plan,
     pub current: crate::ipc::Expected,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<crate::migration_preparation::Preparation>,
 }
 
 pub(crate) fn pending(c: &Catalog, serve: &str, bundle: &str) -> Result<Vec<PendingLaunch>> {
@@ -564,7 +566,8 @@ pub(crate) fn pending(c: &Catalog, serve: &str, bundle: &str) -> Result<Vec<Pend
             return Err(Fault::new("E_STALE_EXECUTION", "active incarnation differs from pending launch"));
         }
         let plan = plan(c, &c.operation_head(&id)?)?.ok_or_else(|| Fault::invalid("missing managed launch"))?;
-        launches.push(PendingLaunch { plan, current });
+        let preparation = crate::migration_preparation::lookup(c, &id)?;
+        launches.push(PendingLaunch { plan, current, preparation });
     }
     Ok(launches)
 }

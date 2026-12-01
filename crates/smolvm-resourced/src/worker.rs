@@ -1683,6 +1683,9 @@ impl Worker {
         let (start, pidfd) = observe_pid(target.pid)?;
         verify_executable(target.pid, start, &pidfd, &self.catalog.bundle(bundle)?)?;
         self.verify_execution_scope(&op.operation_id, target.pid)?;
+        if op.kind == "restore_target" {
+            crate::migration_preparation::require_process(&self.catalog, &op.operation_id, &self.boot, target.pid, start)?;
+        }
         let machine = crate::managed::machine(&self.catalog, &op.operation_id, "NEW")?;
         if machine.as_ref().is_some_and(crate::managed::Machine::kernel_cow) {
             if let Some(restore) = crate::managed_fork::restore(&self.catalog, &op.operation_id)? {

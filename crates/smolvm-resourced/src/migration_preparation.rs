@@ -131,6 +131,25 @@ pub(crate) fn ready(catalog: &Catalog, migration: &str, boot: &str) -> Result<bo
     Ok(true)
 }
 
+pub(crate) fn require_process(
+    catalog: &Catalog, operation: &str, boot: &str, pid: i32, start: i64,
+) -> Result<()> {
+    let record: Option<Option<String>> = catalog.db.query_row(
+        "SELECT r.result FROM machine_migrations m
+         LEFT JOIN machine_migration_receipts r ON r.migration_id=m.migration_id AND r.step='target_kvm'
+         WHERE m.side='target' AND m.native_operation_id=? AND json_extract(m.ticket_json,'$.mode')='live'",
+        [operation], |row| row.get(0),
+    ).optional()?;
+    if let Some(record) = record {
+        let exact = record.and_then(|raw| serde_json::from_str::<Process>(&raw).ok())
+            .is_some_and(|process| process.boot == boot && process.pid == pid && process.start == start);
+        if !exact {
+            return Err(Fault::new("E_CAPTURE_LOST", "launch requires the exact prepared migration KVM"));
+        }
+    }
+    Ok(())
+}
+
 impl PreparationLock {
     pub fn record(&self, pid: i32) -> io::Result<i64> {
         let process = Process {

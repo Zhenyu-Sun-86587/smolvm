@@ -3400,6 +3400,17 @@ mod tests {
         assert!(migration_preparation::pending(&catalog, &"e".repeat(32), bundle).unwrap().is_empty());
         assert!(migration_preparation::pending(&catalog, serve, &digest(b"other-bundle")).unwrap().is_empty());
         assert_eq!(migration_preparation::pending(&catalog, serve, bundle).unwrap(), [recipe.clone()]);
+        assert_eq!(migration_preparation::require_process(&catalog, &recipe.operation_id, "boot", 7, 8)
+            .unwrap_err().code, "E_CAPTURE_LOST");
+        catalog.db.execute(
+            "INSERT INTO machine_migration_receipts VALUES(?,'target_kvm',?)",
+            params![input.ticket().id, json!({"boot":"boot","pid":7,"start":8}).to_string()],
+        ).unwrap();
+        assert!(migration_preparation::require_process(&catalog, &recipe.operation_id, "boot", 7, 8).is_ok());
+        for (boot, pid, start) in [("other", 7, 8), ("boot", 9, 8), ("boot", 7, 9)] {
+            assert_eq!(migration_preparation::require_process(&catalog, &recipe.operation_id, boot, pid, start)
+                .unwrap_err().code, "E_CAPTURE_LOST");
+        }
         catalog.db.execute("UPDATE machine_migration_prewarms SET reserved_until=0", []).unwrap();
         assert!(migration_preparation::pending(&catalog, serve, bundle).unwrap().is_empty());
         catalog.db.execute("UPDATE machine_migration_prewarms SET reserved_until=unixepoch()+60", []).unwrap();
