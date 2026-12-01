@@ -42,6 +42,7 @@ pub struct StoredFile {
 }
 
 impl StoredFile {
+    /// Chunk hashes in byte-offset order, with holes represented by `None`.
     pub fn hashes(&self) -> &[Option<String>] {
         &self.chunks
     }
