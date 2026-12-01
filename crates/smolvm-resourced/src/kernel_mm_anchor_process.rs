@@ -110,6 +110,18 @@ fn load_asset(file: &File, flags: libc::c_int) -> io::Result<*mut libc::c_void> 
     Ok(handle)
 }
 
+pub(super) fn with_verified_vmm<T>(
+    assets: &[File; 2],
+    probe: impl FnOnce(&libloading::os::unix::Library) -> Option<T>,
+) -> Option<T> {
+    use libloading::os::unix::Library;
+    unsafe {
+        let _firmware = Library::from_raw(load_asset(&assets[0], libc::RTLD_GLOBAL | libc::RTLD_LAZY).ok()?);
+        let vmm = Library::from_raw(load_asset(&assets[1], libc::RTLD_LAZY).ok()?);
+        probe(&vmm)
+    }
+}
+
 fn libraries(assets: &[File; 2]) -> io::Result<(Import, Export)> {
     load_asset(&assets[0], libc::RTLD_LAZY | libc::RTLD_GLOBAL)?;
     let handle = load_asset(&assets[1], libc::RTLD_LAZY)?;

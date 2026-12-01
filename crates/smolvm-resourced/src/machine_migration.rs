@@ -647,24 +647,19 @@ fn verify_target_cpu(boot: &str, bundle: &str, source: &str) -> Result<()> {
 fn probe_amd_cpu(bundle: &str) -> Result<[u8; 32]> {
     #[cfg(target_arch = "x86_64")]
     {
-        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
-        use std::os::fd::AsRawFd;
+        use crate::kernel_mm_anchor_process::{verified_assets, with_verified_vmm};
         static PROBE: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
         let mut cache = PROBE.lock().unwrap();
         if let Some((_, cpuid)) = cache.as_ref().filter(|(measured_bundle, _)| measured_bundle == bundle) {
             return Ok(*cpuid);
         }
-        let result = unsafe {
-            (|| -> Option<[u8; 32]> {
-                let (_, assets) = crate::kernel_mm_anchor_process::verified_assets(bundle, None).ok()?;
-                let path = |file: &File| format!("/proc/self/fd/{}", file.as_raw_fd());
-                let _firmware = Library::open(Some(path(&assets[0])), RTLD_GLOBAL | RTLD_LAZY).ok()?;
-                let vmm = Library::open(Some(path(&assets[1])), RTLD_LAZY).ok()?;
+        let result = verified_assets(bundle, None).ok().and_then(|(_, assets)| {
+            with_verified_vmm(&assets, |vmm| unsafe {
                 let probe = vmm.get::<unsafe extern "C" fn(*mut [u8; 32]) -> i32>(b"krun_probe_amd_migration_cpu_v1\0").ok()?;
                 let mut cpuid = [0; 32];
                 (probe(&mut cpuid) == 0).then_some(cpuid)
-            })()
-        };
+            })
+        });
         if let Some(cpuid) = result {
             *cache = Some((bundle.into(), cpuid));
             return Ok(cpuid);
