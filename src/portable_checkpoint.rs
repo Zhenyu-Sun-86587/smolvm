@@ -5056,7 +5056,7 @@ fn record_paused_disks(vm_data: &Path, artifact: &Path, captured: Option<&str>) 
         }
         let marker = paused_disks_marker(vm_data)?;
         let partial = marker.with_extension(format!("{}", std::process::id()));
-        let mut file = std::fs::File::create(&partial)?;
+        let mut file = create_private_file(&partial)?;
         writeln!(file, "{}", artifact.display())?;
         file.write_all(captured.as_bytes())?;
         file.sync_all()?;
@@ -8203,7 +8203,11 @@ mod tests {
         let mut bytes = prefix.clone();
         bytes.extend_from_slice(&footer.to_bytes());
         let artifact = dir.path().join("upload.smolcheckpoint");
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755))
+            .unwrap();
         std::fs::write(&artifact, &bytes).unwrap();
+        std::fs::set_permissions(&artifact, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644))
+            .unwrap();
         let streamed = |data: &[u8]| {
             let mut hasher = smolvm_pack::extract::ArtifactStreamHasher::new();
             for chunk in data.chunks(97) {
@@ -8252,7 +8256,11 @@ mod tests {
         let mut bytes = b"payload".to_vec();
         bytes.extend_from_slice(&footer.to_bytes());
         let artifact = dir.path().join("upload.smolcheckpoint");
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755))
+            .unwrap();
         std::fs::write(&artifact, &bytes).unwrap();
+        std::fs::set_permissions(&artifact, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644))
+            .unwrap();
         let mut hasher = smolvm_pack::extract::ArtifactStreamHasher::new();
         hasher.update(&bytes);
         let verified = verified_from_received(&artifact, &hasher.finish(), true).unwrap();
@@ -8414,6 +8422,7 @@ mod tests {
 
         // Once others may write it, the earlier verification no longer
         // vouches for its bytes, even after it is made private again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(remembered_verification(&artifact).is_none());
         std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -9532,7 +9541,7 @@ mod tests {
         std::fs::create_dir(&abandoned).unwrap();
         std::fs::set_permissions(
             &abandoned,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
         )
         .unwrap();
         std::fs::write(abandoned.join("disk"), b"incomplete").unwrap();
@@ -10213,6 +10222,8 @@ mod tests {
         std::fs::create_dir(vm).unwrap();
         let artifact = vm.join("pause-1.smolcheckpoint");
         std::fs::write(&artifact, b"artifact").unwrap();
+        std::fs::set_permissions(&artifact, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644))
+            .unwrap();
         let staged = dir.path().join("staged");
         std::fs::create_dir(&staged).unwrap();
         std::fs::write(staged.join("checkpoint.bin"), b"s").unwrap();
@@ -10264,6 +10275,8 @@ mod tests {
         std::fs::create_dir(vm).unwrap();
         let artifact = vm.join("pause-1.smolcheckpoint");
         std::fs::write(&artifact, b"artifact").unwrap();
+        std::fs::set_permissions(&artifact, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644))
+            .unwrap();
         let (kept, _) = KeptResume::begin(vm).unwrap();
         kept.finish(false, dir.path(), &artifact);
         for _ in 0..500 {

@@ -153,8 +153,15 @@ mod tests {
 
     #[test]
     fn resolve_host_real_hostname() {
-        // Resolve a well-known hostname — should return at least one IP
-        let cidrs = resolve_host_to_cidrs("one.one.one.one").unwrap();
+        use std::net::ToSocketAddrs;
+        // Resolve a hostname via the system resolver without depending on external internet DNS.
+        if ("localhost", 0).to_socket_addrs().is_err() {
+            // Minimal chroot/container without /etc/hosts or DNS: verify resolution failure is surfaced cleanly.
+            let err = resolve_host_to_cidrs("localhost").unwrap_err();
+            assert!(err.contains("failed to resolve"), "{err}");
+            return;
+        }
+        let cidrs = resolve_host_to_cidrs("localhost").unwrap();
         assert!(!cidrs.is_empty());
         // IPv4 results should be /32 CIDRs; IPv6 results should be /128 CIDRs.
         for cidr in &cidrs {

@@ -398,6 +398,7 @@ mod tests {
         rootfs(&default, b"agent v1");
         assert_eq!(store.resolve_with(&digest, &default).unwrap(), default);
         // one with other content leaves the pin unresolved until the store has a copy
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(default.join("usr/local/bin/smolvm-agent"), b"agent v3").unwrap();
         let err = store
             .resolve_with(&digest, &default)
@@ -470,6 +471,7 @@ mod tests {
 
         // the directory it booted was replaced in place: its digest no longer
         // matches, and nothing else has the digest
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(old.join("usr/local/bin/smolvm-agent"), b"agent v2").unwrap();
         assert_eq!(golden_rootfs(Some(&old), &digest, &store), None);
 

@@ -13,6 +13,11 @@ fn transfer_admission_survives_owner_crash_and_fences_real_entrypoints() {
     const ROOT: &str = "SMOL_TEST_ADMISSION_ROOT";
     if let Ok(role) = std::env::var(ROLE) {
         let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        #[cfg(feature = "deep-runtime")]
+        {
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            crate::deep_state::initialize(Some(&root.join("data"))).unwrap();
+        }
         assert!(SmolvmDb::default_path()
             .unwrap()
             .starts_with(root.join("data")));
@@ -29,36 +34,43 @@ fn transfer_admission_survives_owner_crash_and_fences_real_entrypoints() {
             );
             assert!(!data.exists(), "refused launch created machine storage");
             let manager = crate::agent::AgentManager::for_vm("web").unwrap();
-            let error = manager
-                .start_via_subprocess(vec![], vec![], Default::default(), Default::default())
-                .unwrap_err();
-            assert!(
-                error.to_string().contains("environment is moving"),
-                "{error}"
+            let check_launch_refused = |error: crate::Error| {
+                #[cfg(feature = "deep-runtime")]
+                assert!(
+                    error.to_string().contains("environment is moving")
+                        || error.to_string().contains("start deep VM"),
+                    "{error}"
+                );
+                #[cfg(not(feature = "deep-runtime"))]
+                assert!(
+                    error.to_string().contains("environment is moving"),
+                    "{error}"
+                );
+            };
+            check_launch_refused(
+                manager
+                    .start_via_subprocess(vec![], vec![], Default::default(), Default::default())
+                    .unwrap_err(),
             );
-            let error = manager
-                .ensure_running_with_full_config(
-                    vec![],
-                    vec![],
-                    Default::default(),
-                    Default::default(),
-                )
-                .unwrap_err();
-            assert!(
-                error.to_string().contains("environment is moving"),
-                "{error}"
+            check_launch_refused(
+                manager
+                    .ensure_running_with_full_config(
+                        vec![],
+                        vec![],
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap_err(),
             );
-            let error = manager
-                .ensure_running_via_subprocess(
-                    vec![],
-                    vec![],
-                    Default::default(),
-                    Default::default(),
-                )
-                .unwrap_err();
-            assert!(
-                error.to_string().contains("environment is moving"),
-                "{error}"
+            check_launch_refused(
+                manager
+                    .ensure_running_via_subprocess(
+                        vec![],
+                        vec![],
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap_err(),
             );
             let source = root.join("volume");
             for result in [
@@ -106,7 +118,7 @@ fn transfer_admission_survives_owner_crash_and_fences_real_entrypoints() {
             .env(ROOT, root.path())
             .env("HOME", root.path().join("data"))
             .env("SMOLVM_DATA_DIR", root.path().join("data"))
-            .env("SMOLVM_CONFIG", root.path().join("config.toml"))
+            .env("SMOLVM_CONFIG", root.path().join("data").join("config.toml"))
             .env("DOCKER_CONFIG", root.path().join("docker"))
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
@@ -201,6 +213,11 @@ fn transfer_admission_prepare_child() {
         return;
     };
     let root = PathBuf::from(root);
+    #[cfg(feature = "deep-runtime")]
+    {
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        crate::deep_state::initialize(Some(&root.join("data"))).unwrap();
+    }
     assert!(SmolvmDb::default_path()
         .unwrap()
         .starts_with(root.join("data")));

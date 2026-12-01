@@ -276,7 +276,20 @@ mod tests {
         // Bind on all interfaces the way a guest-reachable proxy would.
         let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let resolved = resolve_loopback_proxy(&format!("http://localhost:{port}")).unwrap();
+        let raw = format!("http://localhost:{port}");
+        let has_outbound_route = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.connect("8.8.8.8:80"))
+            .is_ok();
+        if !has_outbound_route {
+            // In an isolated network namespace without a default route, verify
+            // both the actionable error path and the host rewrite helper.
+            let msg = resolve_loopback_proxy(&raw).unwrap_err().to_string();
+            assert!(msg.contains("reachable from the guest"), "got: {msg}");
+            let rewritten = replace_proxy_host(&raw, "localhost", "192.0.2.10");
+            assert_eq!(rewritten, format!("http://192.0.2.10:{port}"));
+            return;
+        }
+        let resolved = resolve_loopback_proxy(&raw).unwrap();
         assert!(
             !resolved.contains("localhost"),
             "loopback host must be rewritten, got: {resolved}"

@@ -961,10 +961,8 @@ mod tests {
 
     #[test]
     fn test_parse_mount_spec_paths_with_spaces() {
-        let temp_dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join("smolvm mount with spaces");
+        let root = tempfile::tempdir().unwrap();
+        let temp_dir = root.path().join("smolvm mount with spaces");
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         let spec = format!("{}:/guest/path", temp_dir.display());
@@ -972,8 +970,6 @@ mod tests {
 
         assert_eq!(mount.source, temp_dir.canonicalize().unwrap());
         assert_eq!(mount.target, PathBuf::from("/guest/path"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

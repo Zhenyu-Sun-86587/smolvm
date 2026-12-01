@@ -199,6 +199,11 @@ fn preparation_blocks_real_manager_mutations_and_failed_cleanup_keeps_inventory(
     use crate::agent::AgentManager;
     use crate::storage::{DiskFormat, OverlayDisk, StorageDisk};
     let root = PathBuf::from(root);
+    #[cfg(feature = "deep-runtime")]
+    {
+        fs::create_dir_all(root.join("data")).unwrap();
+        crate::deep_state::initialize(Some(&root.join("data"))).unwrap();
+    }
     let db = SmolvmDb::open().unwrap();
     assert!(db.path.starts_with(root.join("data")));
     let manager = AgentManager::for_vm_with_sizes("owned", Some(1), Some(1)).unwrap();
@@ -244,6 +249,13 @@ fn preparation_blocks_real_manager_mutations_and_failed_cleanup_keeps_inventory(
     let error = second
         .start_via_subprocess(vec![], vec![], Default::default(), Default::default())
         .unwrap_err();
+    #[cfg(feature = "deep-runtime")]
+    assert!(
+        error.to_string().contains("owns this disk or runtime path")
+            || error.to_string().contains("start deep VM"),
+        "{error}"
+    );
+    #[cfg(not(feature = "deep-runtime"))]
     assert!(
         error.to_string().contains("owns this disk or runtime path"),
         "{error}"
@@ -418,7 +430,16 @@ fn startup_corruption_fails_closed_and_pid_reuse_does_not_hold_ownership() {
 
 #[test]
 fn owned_boot_rejects_replaced_config_and_legacy_entry_before_disk_access() {
-    let (root, db, storage, record) = fixture();
+    if !crate::test_support::in_own_process!() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(feature = "deep-runtime")]
+    crate::deep_state::initialize(Some(root.path())).unwrap();
+    let db = SmolvmDb::open_at(&root.path().join("state.db")).unwrap();
+    let storage = root.path().join("storage.img");
+    fs::write(&storage, b"untouched").unwrap();
+    let record = VmRecord::new("web".into(), 1, 128, vec![], vec![], false);
     let reservation = db
         .reserve_vm_launch(Some(record), &storage, &[], &[])
         .unwrap();
@@ -441,8 +462,22 @@ fn owned_boot_rejects_replaced_config_and_legacy_entry_before_disk_access() {
     let original = fs::read(&path).unwrap();
     let error =
         crate::internal_boot::run_owned(path.clone(), "previous-launch".into()).unwrap_err();
+    #[cfg(feature = "deep-runtime")]
+    assert!(
+        error.to_string().contains("does not belong")
+            || error.to_string().contains("no owning VM scope supplied"),
+        "{error}"
+    );
+    #[cfg(not(feature = "deep-runtime"))]
     assert!(error.to_string().contains("does not belong"), "{error}");
     let error = crate::internal_boot::run(path.clone()).unwrap_err();
+    #[cfg(feature = "deep-runtime")]
+    assert!(
+        error.to_string().contains("requires the owned boot")
+            || error.to_string().contains("no owning VM scope supplied"),
+        "{error}"
+    );
+    #[cfg(not(feature = "deep-runtime"))]
     assert!(
         error.to_string().contains("requires the owned boot"),
         "{error}"

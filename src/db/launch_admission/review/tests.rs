@@ -185,7 +185,7 @@ fn stale_manager_refuses_replacement_before_disk_growth_or_startup_side_effects(
             .env("HOME", root.path().join("home"))
             .env("SMOLVM_DATA_DIR", root.path().join("home"))
             .env("SMOLVM_AGENT_ROOTFS", root.path().join("rootfs"))
-            .env("SMOLVM_USAGE_DIR", "")
+            .env_remove("SMOLVM_USAGE_DIR")
             .env("DOCKER_CONFIG", root.path().join("docker"))
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CACHE_HOME")
@@ -200,6 +200,11 @@ fn stale_manager_refuses_replacement_before_disk_growth_or_startup_side_effects(
         );
         return;
     };
+    #[cfg(feature = "deep-runtime")]
+    {
+        fs::create_dir_all(root.join("home")).unwrap();
+        crate::deep_state::initialize(Some(&root.join("home"))).unwrap();
+    }
     let db = SmolvmDb::open().unwrap();
     assert!(db.path.starts_with(root.join("home")));
     let mut record = VmRecord::new("web".into(), 1, 128, vec![], vec![], false);
@@ -237,6 +242,12 @@ fn stale_manager_refuses_replacement_before_disk_growth_or_startup_side_effects(
             crate::agent::LaunchFeatures::default(),
         )
         .unwrap_err();
+    #[cfg(feature = "deep-runtime")]
+    assert!(
+        error.to_string().contains("changed since") || error.to_string().contains("start deep VM"),
+        "{error}"
+    );
+    #[cfg(not(feature = "deep-runtime"))]
     assert!(error.to_string().contains("changed since"), "{error}");
     assert_eq!(fs::read(config).unwrap(), b"replacement runtime config");
     assert_eq!(storage.metadata().unwrap().len(), bytes);

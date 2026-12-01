@@ -493,8 +493,9 @@ mod imp {
             assert_eq!(found[0].backing, secret);
 
             // A new file under the old name carries no grant either.
-            std::fs::remove_file(&top).unwrap();
-            qcow2(&top, Some("given.qcow2"), false);
+            let replacement = dir.path().join("top.replacement.qcow2");
+            qcow2(&replacement, Some("given.qcow2"), false);
+            std::fs::rename(&replacement, &top).unwrap();
             assert_eq!(unadmitted_in(&grants, &top, Some(other)).len(), 1);
         }
 
