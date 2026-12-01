@@ -90,11 +90,11 @@ impl Manifest {
         self.blocks.insert(id, spec);
     }
 
-    fn encode(&self, digests: Option<BTreeMap<String, String>>) -> io::Result<String> {
+    fn encode(&self, digests: Option<BTreeMap<String, String>>, precopied: Vec<String>) -> io::Result<String> {
         let closure = serde_json::to_string(self)?;
         let raw = match digests {
             Some(member_digests) => serde_json::to_string(&TransferManifest {
-                schema: TRANSFER_SCHEMA.into(), closure, member_digests,
+                schema: TRANSFER_SCHEMA.into(), closure, member_digests, precopied,
             })?,
             None => closure,
         };
@@ -113,6 +113,8 @@ struct TransferManifest {
     schema: String,
     closure: String,
     member_digests: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    precopied: Vec<String>,
 }
 
 fn invalid(message: &str) -> Fault { Fault::new("E_BACKUP_CLOSURE_INVALID", message) }
@@ -224,7 +226,9 @@ pub(crate) struct LiveCut {
 }
 
 impl LiveCut {
-    pub(crate) fn write(mut self, staging: &Path, point: &statepoint_store::Manifest) -> io::Result<()> {
+    pub(crate) fn write(
+        mut self, staging: &Path, point: &statepoint_store::Manifest, precopy: Option<&statepoint_store::PrecopyPlan>,
+    ) -> io::Result<()> {
         let cancel = Cancel::without_deadline();
         let representation = &point.statepoint.representation_id;
         let mut closure = Manifest::new(
@@ -247,7 +251,12 @@ impl LiveCut {
         });
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
-        file.write_all(closure.encode(digests)?.as_bytes())?;
+        let precopied = precopy.into_iter()
+            .flat_map(|plan| plan.chunks.iter().enumerate()
+                .filter(|(slot, _)| !plan.dirty_chunks.contains(slot))
+                .filter_map(|(_, hash)| hash.as_ref()))
+            .collect::<BTreeSet<_>>().into_iter().cloned().collect();
+        file.write_all(closure.encode(digests, precopied)?.as_bytes())?;
         file.sync_all()
     }
 }
@@ -396,7 +405,7 @@ impl Plan {
             };
             self.manifest.add_block(layer.spec, hash, bytes, &mut member_digests);
         }
-        let raw = self.manifest.encode(member_digests).map_err(|error| {
+        let raw = self.manifest.encode(member_digests, Vec::new()).map_err(|error| {
             if error.kind() == io::ErrorKind::FileTooLarge {
                 Fault::new("E_RESOURCE_LIMIT", error.to_string())
             } else {
@@ -1119,6 +1128,7 @@ mod tests {
             schema: TRANSFER_SCHEMA.into(),
             closure: closure.clone(),
             member_digests: digest_map,
+            precopied: Vec::new(),
         })
         .unwrap();
         assert_eq!(decode_pinned(&transfer).unwrap().members, manifest.members);

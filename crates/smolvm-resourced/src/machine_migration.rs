@@ -171,24 +171,15 @@ struct HeldDetails {
     cut_closure_digest: Option<String>,
 }
 
-pub(crate) fn live_file_cut(
-    catalog: &Catalog, operation: &Operation,
-) -> Result<Option<(String, String)>> {
-    catalog.db.query_row(
-        "SELECT m.migration_id, json_extract(m.ticket_json,'$.source.reader_id')
-         FROM machine_migrations m LEFT JOIN bucket_machine_storage b
-           ON b.instance_id=m.instance_id AND b.bundle_digest=?2
-         WHERE m.native_operation_id=?1 AND m.side='source'
-           AND json_extract(m.ticket_json,'$.mode')='live' AND coalesce(b.backend,'file')='file'",
-        params![operation.operation_id, operation.bundle_digest],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(Into::into)
-}
-
 pub(crate) fn plan_live_cut(
     catalog: &Catalog, operation: &Operation, record: &Record,
 ) -> Result<Option<backup_closure::LiveCut>> {
-    let Some((migration_id, reader)) = live_file_cut(catalog, operation)? else { return Ok(None) };
+    let scope: Option<(String, String)> = catalog.db.query_row(
+        "SELECT migration_id, json_extract(ticket_json,'$.source.reader_id') FROM machine_migrations
+         WHERE native_operation_id=? AND side='source' AND json_extract(ticket_json,'$.mode')='live'",
+        [&operation.operation_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((migration_id, reader)) = scope else { return Ok(None) };
     let blocks = cut_blocks(catalog, &record.point.disk_generations)?;
     let origin = crate::backup_import::describe(catalog, record, operation)?;
     Ok(Some(backup_closure::LiveCut { migration_id, reader, blocks, origin }))
@@ -1201,17 +1192,15 @@ fn hold_source(
             [&input.ticket().id],
             |row| row.get(0),
         )?;
-        if live_file_cut(catalog, &op)?.is_some() {
-            let (manifest, closure, contents, _) = read_source_cut(points, input, &record)?;
-            check_cut_capture(&contents, &record)?;
-            if cut_blocks(catalog, &record.point.disk_generations)? != contents.blocks {
-                return Err(fenced("Live cut differs from the sealed source disk ancestry"));
-            }
-            if contents.captures[0].origin.as_ref() != Some(&crate::backup_import::describe(catalog, &record, &op)?) {
-                return Err(fenced("Live cut launch or TAP differs from the sealed StatePoint"));
-            }
-            cut_digests = Some((manifest, closure));
+        let (manifest, closure, contents, _) = read_source_cut(points, input, &record)?;
+        check_cut_capture(&contents, &record)?;
+        if cut_blocks(catalog, &record.point.disk_generations)? != contents.blocks {
+            return Err(fenced("Live cut differs from the sealed source disk ancestry"));
         }
+        if contents.captures[0].origin.as_ref() != Some(&crate::backup_import::describe(catalog, &record, &op)?) {
+            return Err(fenced("Live cut launch or TAP differs from the sealed StatePoint"));
+        }
+        cut_digests = Some((manifest, closure));
         (record.point.disk_generations, devices, Some(capture), Some(record.manifest_digest), parked_at, profile)
     };
     let product_volumes = product_volumes(catalog, input, &devices)?;
@@ -1614,6 +1603,12 @@ fn prepare_target(
         return Err(fenced("source hold has no eligible immutable disk closure"));
     }
     let live = input.ticket().mode == "live";
+    let cut = match (live, details.cut_manifest_digest.as_deref(), details.cut_closure_digest.as_deref()) {
+        (true, Some(manifest), Some(closure)) if valid_digest(manifest) && valid_digest(closure) => Some(closure),
+        (false, None, None) => None,
+        (true, None, None) => return Err(Fault::new("E_CAPTURE_LOST", "source hold has no transferable Live cut")),
+        _ => return Err(fenced("target import does not carry the source's exact Live cut")),
+    };
     let transfer = requested_transfer(input);
     let network_spec = details.machine.network.clone();
     match (network_spec.as_ref(), transfer.as_ref()) {
@@ -1663,11 +1658,8 @@ fn prepare_target(
                 "target import differs from the exact selected generations",
             ));
         }
-        match (&details.cut_manifest_digest, &details.cut_closure_digest) {
-            (None, None) => {}
-            (Some(manifest), Some(closure)) if live && valid_digest(manifest)
-                && valid_digest(closure) && spec["worker_manifest_digest"] == closure.as_str() => {}
-            _ => return Err(fenced("target import does not carry the source's exact Live cut")),
+        if cut.is_some_and(|closure| spec["worker_manifest_digest"] != closure) {
+            return Err(fenced("target import does not carry the source's exact Live cut"));
         }
         let encoded = encode(&spec)?;
         if saved_import
@@ -1685,7 +1677,7 @@ fn prepare_target(
         }
         let mut request = input.native(endpoint.execution.clone(), spec);
         request.fd_table = wire.fd_table.clone();
-        let capture = if live {
+        let capture = if let Some(closure) = cut {
             Some(crate::disk_closure_import::MigrationCapture {
                 migration_id: input.ticket().id.clone(),
                 points: points.directory().to_owned(),
@@ -1699,7 +1691,7 @@ fn prepare_target(
                     .ok_or_else(|| Fault::invalid("missing capture digest"))?
                     .into(),
                 source: input.ticket().source.execution.clone(),
-                cut_closure_digest: details.cut_closure_digest.clone(),
+                cut_closure_digest: closure.into(),
             })
         } else {
             None

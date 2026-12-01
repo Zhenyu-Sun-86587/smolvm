@@ -53,6 +53,7 @@ pub(super) struct LiveScope {
     pub(super) bundle: String,
     pub(super) reader: String,
     pub(super) generations: Vec<String>,
+    pub(super) ram: TargetPrecopyStore,
 }
 
 struct LiveRam {
@@ -107,12 +108,13 @@ pub(crate) fn check_live_ram_receive(
         capture: MigrationCapture {
             migration_id: manifest.backup_id.clone(), points: dest.path().to_owned(),
             capture_id: item.point.capture_id.clone(), operation_id: item.commit_id.clone(),
-            manifest_digest: item.manifest_digest.clone(), cut_closure_digest: Some(native_digest.clone()),
+            manifest_digest: item.manifest_digest.clone(), cut_closure_digest: native_digest.clone(),
             source: crate::ipc::Expected { instance_id: "instance".into(),
                 incarnation_id: Some(item.point.incarnation_id.clone()), execution_epoch: item.point.execution_epoch },
         },
         bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
         generations: manifest.generations.clone(),
+        ram: store.clone(),
     };
     let ram_member = format!("statepoints/{}/objects/{}", item.point.representation_id, &crate::ipc::sha256_digest(expected)[7..]);
     let frame = |corrupt: bool, end: u8| {
@@ -135,7 +137,7 @@ pub(crate) fn check_live_ram_receive(
         out.write_all(&[end]).unwrap();
         drop(out);
         receive_with_precopy(
-            dest.path(), reader, &native_digest, &Cancel::default(), Some((&manifest.backup_id, &store)), Some(&scope),
+            dest.path(), reader, &native_digest, &Cancel::default(), Some(&scope),
         )
     };
     assert_eq!(frame(true, 0xa5).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
@@ -238,7 +240,7 @@ pub(super) fn receive(
     native_digest: &str,
     cancel: &Cancel,
 ) -> Result<Received> {
-    receive_with_precopy(root, socket, native_digest, cancel, None, None)
+    receive_with_precopy(root, socket, native_digest, cancel, None)
 }
 
 pub(super) fn receive_with_precopy(
@@ -246,7 +248,6 @@ pub(super) fn receive_with_precopy(
     socket: UnixStream,
     native_digest: &str,
     cancel: &Cancel,
-    precopy: Option<(&str, &TargetPrecopyStore)>,
     live: Option<&LiveScope>,
 ) -> Result<Received> {
     let started = crate::boot_environment::wall_ms();
@@ -289,7 +290,7 @@ pub(super) fn receive_with_precopy(
         let target = stage.path().join(&member.name);
         // Metadata precedes objects in the ordered stream. The original
         // StatePoint digest authenticates the index before any page writes.
-        if let (Some(live), Some((migration_id, store))) = (live, precopy) {
+        if let Some(live) = live {
             if member.name.starts_with("statepoints/") && member.name.contains("/objects/") {
                 let layout = match &live_ram {
                     Some(layout) => layout,
@@ -297,53 +298,47 @@ pub(super) fn receive_with_precopy(
                 };
                 let hash = member.name.strip_prefix(&layout.prefix)
                     .ok_or_else(|| invalid("object is outside the incoming StatePoint"))?;
-                if layout.cpu_objects.contains(hash) {
-                    if member.precopy_hash.is_some() {
+                let cpu = layout.cpu_objects.contains(hash);
+                let slots = layout.slots.get(hash);
+                if !cpu && slots.is_none() {
+                    return Err(invalid("object is absent from the incoming StatePoint index"));
+                }
+                if let Some(omitted) = member.precopy_hash.as_deref() {
+                    if cpu {
                         return Err(Fault::new("E_MIGRATION_PRECOPY_UNAVAILABLE", "checkpoint object must be sent"));
                     }
-                } else if member.precopy_hash.is_none() {
-                    let (length, slots) = layout.slots.get(hash)
-                        .ok_or_else(|| invalid("object is absent from the incoming RAM index"))?;
+                    if omitted != hash {
+                        return Err(invalid("precopy hash differs from the incoming RAM object"));
+                    }
+                    live.ram.prove(&live.capture.migration_id, hash, &member.digest)?;
+                    precopy_reused_chunks += 1;
+                    precopy_reused_bytes = precopy_reused_bytes.saturating_add(member.bytes);
+                    stamps.push(None);
+                    continue;
+                }
+                if let Some((length, slots)) = slots {
                     if member.bytes == 0 || member.bytes > (CHUNK_SIZE + 128 * 1024) as u64 {
                         return Err(invalid("incoming RAM object is oversized"));
                     }
                     let mut compressed = vec![0; member.bytes as usize];
                     stream.read_exact(&mut compressed).map_err(invalid)?;
-                    store.store_verified(migration_id, hash, &compressed, &member.digest, *length, slots)?;
-                    stamps.push(None);
+                    live.ram.store_verified(&live.capture.migration_id, hash, &compressed, &member.digest, *length, slots)?;
+                    if cpu {
+                        let mut file = create_member(&target)?;
+                        crate::admission::require_storage_write(&file, member.bytes)?;
+                        file.write_all(&compressed).and_then(|()| file.sync_all()).map_err(invalid)?;
+                        written = written.checked_add(member.bytes).ok_or_else(|| invalid("stream size overflow"))?;
+                    }
+                    stamps.push(None); // Disk adoption is the only consumer of file stamps here.
                     live_ram_objects += 1;
                     continue;
                 }
             }
         }
-        if let Some(precopy_hash) = member.precopy_hash.as_deref() {
-            if !member.name.starts_with("statepoints/")
-                || !member.name.ends_with(&format!("/objects/{precopy_hash}"))
-            {
-                return Err(invalid("precopy_hash only applies to StatePoint chunk objects"));
-            }
-            let (migration_id, store) = precopy.ok_or_else(|| {
-                Fault::new(
-                    "E_MIGRATION_PRECOPY_UNAVAILABLE",
-                    "target Worker has no precopy store for omitted chunk",
-                )
-            })?;
-            store.prove(migration_id, precopy_hash, &member.digest)?;
-            precopy_reused_chunks += 1;
-            precopy_reused_bytes = precopy_reused_bytes.saturating_add(member.bytes);
-            stamps.push(None);
-            continue;
+        if member.precopy_hash.is_some() {
+            return Err(invalid("precopy_hash only applies to the held Live RAM index"));
         }
-        let parent = target
-            .parent()
-            .ok_or_else(|| invalid("missing member parent"))?;
-        fs::create_dir_all(parent).map_err(invalid)?;
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(target)
-            .map_err(invalid)?;
+        let mut out = create_member(&target)?;
         let (mut remaining, mut digest) = (member.bytes, Sha256::new());
         let sparse = member.name.starts_with("blocks/");
         let max = if sparse { DISK_FRAME } else { buffer.len() };
@@ -397,6 +392,12 @@ pub(super) fn receive_with_precopy(
             .collect(),
         written,
     })
+}
+
+fn create_member(target: &Path) -> Result<File> {
+    fs::create_dir_all(target.parent().ok_or_else(|| invalid("missing member parent"))?)
+        .map_err(invalid)?;
+    OpenOptions::new().write(true).create_new(true).mode(0o400).open(target).map_err(invalid)
 }
 
 #[cfg(test)]

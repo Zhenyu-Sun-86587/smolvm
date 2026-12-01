@@ -210,7 +210,7 @@ pub(crate) struct MigrationCapture {
     pub operation_id: String,
     pub manifest_digest: String,
     pub source: crate::ipc::Expected,
-    pub cut_closure_digest: Option<String>,
+    pub cut_closure_digest: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -769,14 +769,14 @@ impl Actor {
             })?;
             let socket = receive::socket(descriptor)?;
             let native_digest = input.worker_manifest_digest.clone();
-            let import_id = input.import_id.clone();
-            let precopy_store = self.precopy.clone();
-            let live = capture.filter(|capture| capture.cut_closure_digest.is_some()).map(|capture| {
-                receive::LiveScope {
+            let live = match capture {
+                Some(capture) => Some(receive::LiveScope {
                     capture: capture.clone(), bundle: bundle.to_owned(),
                     reader: input.state_reader_id.clone(), generations: input.generation_ids.clone(),
-                }
-            });
+                    ram: self.precopy.clone().ok_or_else(|| invalid("target RAM store is missing"))?,
+                }),
+                None => None,
+            };
             self.receiving = Some(Receiving {
                 id: input.import_id.clone(),
                 digest: identity(input),
@@ -787,7 +787,6 @@ impl Actor {
                         socket,
                         &native_digest,
                         cancel,
-                        precopy_store.as_ref().map(|s| (import_id.as_str(), s)),
                         live.as_ref(),
                     )
                 })?),
@@ -887,22 +886,20 @@ impl Actor {
             Some(Migration::Target { capture, .. }) => capture.as_ref(),
             _ => None,
         };
-        let live_cut = capture.and_then(|capture| capture.cut_closure_digest
-            .as_ref().map(|digest| (capture.migration_id.as_str(), digest)));
-        if live_cut.is_some_and(|(_, digest)| digest != &input.worker_manifest_digest) {
+        if capture.is_some_and(|capture| capture.cut_closure_digest != input.worker_manifest_digest) {
             return Err(invalid("Live cut digest differs from the original source hold"));
         }
         let stream = request.fd_table[0].role == STREAM_ROLE;
         let archive = self.archive(
             descriptors.into_iter().next().unwrap(), stream, &input, bundle,
-            capture.filter(|_| !completed),
+            capture,
         )?;
         let (manifest, _) = backup_closure::load_with_cut(
             &archive.directory,
             &input.worker_manifest_digest,
             bundle,
             &input.state_reader_id,
-            live_cut.map(|(id, _)| id),
+            capture.map(|capture| capture.migration_id.as_str()),
         )
         .map_err(invalid)?;
         if let Some(received) = &archive.received {

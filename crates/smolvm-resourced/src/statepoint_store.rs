@@ -551,7 +551,7 @@ pub(crate) fn write_capture(
     };
     write_manifest(staging.path(), &manifest, mountinfo)?;
     if let MemoryOutput::Live(_, cut) = output {
-        cut.write(staging.path(), &manifest)?;
+        cut.write(staging.path(), &manifest, used_precopy)?;
     }
     publish_artifact(directory, staging.path(), &manifest)?;
     if let Some(plan) = used_precopy {
@@ -1048,13 +1048,15 @@ mod tests {
         let object = cached.join("sparse/objects").join(hash);
         let encoded = fs::read(&object).unwrap();
         incoming.store_verified("migration", hash, &encoded, &digest(&encoded), store::CHUNK_SIZE, &[1]).unwrap();
-        let missing = target.path().join("missing-object");
-        fs::rename(&object, &missing).unwrap();
         let cancel = crate::bulk_work::Cancel::default();
         let final_ram = target.path().join("final-ram");
         assert_eq!(incoming.finish_ram("migration", &index, &cancel, &final_ram).unwrap_err().code,
             "E_MIGRATION_PRECOPY_UNAVAILABLE");
-        fs::rename(&missing, &object).unwrap();
+        for (slot, hash) in index.hashes().iter().enumerate() {
+            let hash = hash.as_deref().unwrap();
+            let encoded = fs::read(cached.join("sparse/objects").join(hash)).unwrap();
+            incoming.store_verified("migration", hash, &encoded, &digest(&encoded), store::CHUNK_SIZE, &[slot]).unwrap();
+        }
         incoming.finish_ram("migration", &index, &cancel, &final_ram).unwrap();
         assert_eq!(fs::metadata(&final_ram).unwrap().ino(), expected_inode);
         assert_eq!(fs::read(final_ram).unwrap(), ram);
