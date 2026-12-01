@@ -433,6 +433,7 @@ pub(crate) type PrecopyPlan = crate::machine_migration::precopy::SourcePrecopyPl
 pub(crate) enum MemoryOutput<'a> {
     Local,
     Portable(Option<(&'a Capture, &'a PrecopyPlan)>),
+    Live(Option<(&'a Capture, &'a PrecopyPlan)>, crate::backup_closure::LiveCut),
 }
 
 #[cfg(test)]
@@ -507,13 +508,13 @@ pub(crate) fn write_capture(
         let disk_hashes = tasks.spawn(move || disk_digests_verified(disks, true, None, verified, "export"));
         let mut staging = make_stage()?;
         let mut used_precopy = None;
-        let image = match output {
+        let image = match &output {
             MemoryOutput::Local => {
                 let stamp = write_sparse(staging.path(), checkpoint, size, ram)?;
                 (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
             }
-            MemoryOutput::Portable(precopy) => {
-                if write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, precopy)? {
+            MemoryOutput::Portable(precopy) | MemoryOutput::Live(precopy, _) => {
+                if write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, *precopy)? {
                     used_precopy = precopy.map(|(_, plan)| plan);
                 } else {
                     eprintln!("resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
@@ -542,7 +543,11 @@ pub(crate) fn write_capture(
         required_bundle,
         commit_id,
     };
-    publish_manifest(directory, staging.path(), &manifest, mountinfo)?;
+    write_manifest(staging.path(), &manifest, mountinfo)?;
+    if let MemoryOutput::Live(_, cut) = output {
+        cut.write(staging.path(), &manifest)?;
+    }
+    publish_artifact(directory, staging.path(), &manifest)?;
     if let Some(plan) = used_precopy {
         let chunks = plan.chunks.len();
         let dirty = plan.dirty_chunks.len();
@@ -561,6 +566,11 @@ fn publish_manifest(
     manifest: &Manifest,
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<()> {
+    write_manifest(staging, manifest, mountinfo)?;
+    publish_artifact(directory, staging, manifest)
+}
+
+fn write_manifest(staging: &Path, manifest: &Manifest, mountinfo: Option<Vec<u8>>) -> io::Result<()> {
     let mut header = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -573,6 +583,10 @@ fn publish_manifest(
     if let Some(raw) = mountinfo {
         crate::saved_files::write_mounts(staging, manifest, raw)?;
     }
+    Ok(())
+}
+
+fn publish_artifact(directory: &Path, staging: &Path, manifest: &Manifest) -> io::Result<()> {
     File::open(staging)?.sync_all()?;
     store::publish(staging, &directory.join(&manifest.statepoint.representation_id))
 }
@@ -1036,6 +1050,52 @@ mod tests {
 
         fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(local_ram(temp.path(), &local).is_err());
+    }
+
+    #[test]
+    fn live_cut_is_published_with_the_statepoint_and_scoped_to_its_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = vec![42; 8192];
+        let cpu = b"checkpoint";
+        let bundle = digest(b"bundle");
+        let point = Point {
+            schema: "StatePoint/1".into(),
+            capture_id: "capture".into(),
+            representation_id: "image".into(),
+            incarnation_id: "source".into(),
+            execution_epoch: 1,
+            source_ram_digest: digest(b"layout"),
+            checkpoint_digest: digest(cpu),
+            checkpoint_bytes: cpu.len() as u64,
+            capture_anchor: "anchor".into(),
+            helper_digest: digest(b"helper"),
+            regions: vec![Region { gpa: 0, length: bytes.len() as u64 }],
+            devices: Vec::new(),
+            disk_generations: Vec::new(),
+        };
+        let (manifest, _) = write_capture(
+            root.path(), point.clone(), bundle.clone(), "commit".into(), cpu,
+            &mut bytes.as_slice(), BTreeMap::new(), &BTreeMap::new(), None,
+            MemoryOutput::Live(None, crate::backup_closure::LiveCut {
+                migration_id: "migration".into(), reader: "reader:1".into(), blocks: BTreeMap::new(),
+            }),
+        ).unwrap();
+        let (outer, inner, closure, mut file) = crate::backup_closure::read_live_cut(
+            root.path(), "image", "migration", &bundle, "reader:1",
+        ).unwrap();
+        let mut encoded = Vec::new();
+        file.read_to_end(&mut encoded).unwrap();
+        assert_eq!(outer, digest(&encoded));
+        assert_eq!(closure.captures[0].point, point);
+        assert_eq!(closure.captures[0].manifest_digest, manifest.digest().unwrap());
+        let decoded: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let native = decoded["closure"].as_str().unwrap();
+        assert_eq!(inner, digest(native.as_bytes()));
+        fs::write(root.path().join("closure.json"), native).unwrap();
+        let archive = File::open(root.path()).unwrap();
+        assert!(crate::backup_closure::load(&archive, &inner, &bundle, "reader:1").is_err());
+        assert!(crate::backup_closure::load_with_cut(&archive, &inner, &bundle, "reader:1", Some("migration")).is_ok());
+        assert!(crate::backup_closure::load_with_cut(&archive, &inner, &bundle, "reader:1", Some("other")).is_err());
     }
 
     #[test]

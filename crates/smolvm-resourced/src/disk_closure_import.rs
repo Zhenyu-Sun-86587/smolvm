@@ -189,6 +189,7 @@ pub(crate) struct MigrationCapture {
     pub operation_id: String,
     pub manifest_digest: String,
     pub source: crate::ipc::Expected,
+    pub cut_closure_digest: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -853,11 +854,20 @@ impl Actor {
         )?;
         let stream = request.fd_table[0].role == STREAM_ROLE;
         let archive = self.archive(descriptors.into_iter().next().unwrap(), stream, &input, bundle)?;
-        let (manifest, _) = backup_closure::load(
+        let live_cut = match &migration {
+            Some(Migration::Target { capture: Some(capture), .. }) => capture.cut_closure_digest
+                .as_ref().map(|digest| (capture.migration_id.as_str(), digest)),
+            _ => None,
+        };
+        if live_cut.is_some_and(|(_, digest)| digest != &input.worker_manifest_digest) {
+            return Err(invalid("Live cut digest differs from the original source hold"));
+        }
+        let (manifest, _) = backup_closure::load_with_cut(
             &archive.directory,
             &input.worker_manifest_digest,
             bundle,
             &input.state_reader_id,
+            live_cut.map(|(id, _)| id),
         )
         .map_err(invalid)?;
         if let Some(received) = &archive.received {

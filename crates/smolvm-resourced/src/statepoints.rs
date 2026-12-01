@@ -255,6 +255,7 @@ impl StatePoints {
         let (opened, verified_disks) =
             statepoint_capture::open_disks_verified(catalog, objects, &cut.roots, &operation.bundle_digest)?;
         let point = Point::new(source, &export, &capture, cut.roots.clone());
+        let live_cut = crate::machine_migration::plan_live_cut(catalog, &operation, &point.disk_generations)?;
         let record = match prior {
             Some(prior) if prior.point == point => {
                 catalog.require_statepoint(&export.capture_id)?
@@ -283,10 +284,13 @@ impl StatePoints {
             &point.regions,
         );
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
+            let precopy = precopy_plan.as_ref().map(|plan| (&capture, plan));
             let output = if local {
                 MemoryOutput::Local
+            } else if let Some(cut) = live_cut {
+                MemoryOutput::Live(precopy, cut)
             } else {
-                MemoryOutput::Portable(precopy_plan.as_ref().map(|plan| (&capture, plan)))
+                MemoryOutput::Portable(precopy)
             };
             statepoint_store::write_capture(
                 &directory, point, bundle, commit_id, &capture.checkpoint,

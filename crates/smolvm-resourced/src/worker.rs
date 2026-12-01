@@ -755,6 +755,17 @@ impl Worker {
             ));
         }
         let result = match request.method.as_str() {
+            "OpenLiveMigrationCut" | "ReadLiveMigrationCutMember" => {
+                self.require_admin(peer, "migration requires the Worker administrator")?;
+                let (result, file) = self.live_cut_member(request)?;
+                let id = result["migration_id"].as_str().unwrap().to_owned();
+                let role = if request.method == "OpenLiveMigrationCut" {
+                    "migration_cut_manifest"
+                } else {
+                    "migration_cut_member"
+                };
+                return Ok(Reply::single_fd(result, id, role, file));
+            }
             "OpenMigrationTemplateRoot" => {
                 self.require_admin(peer, "migration requires the Worker administrator")?;
                 let (id, bytes, file) = self.open_migration_root(request)?;

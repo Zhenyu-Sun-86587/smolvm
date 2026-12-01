@@ -19,6 +19,8 @@ const MAX_MANIFEST: usize = 16 << 20;
 pub(crate) const MAX_CLOSURE: usize = 1024;
 const SCHEMA: &str = "NativeBackupClosure/1";
 const TRANSFER_SCHEMA: &str = "NativeBackupTransfer/1";
+const LIVE_CUT_SCHEMA: &str = "LiveMigrationCut/1";
+pub(crate) const LIVE_CUT_FILE: &str = ".live-migration-cut.json";
 pub(crate) const PREPARE_KIND: &str = "backup_closure_prepare";
 const PENDING_PIN: &str = "backup_pending";
 const PIN: &str = "backup";
@@ -127,7 +129,7 @@ pub(crate) fn open_member(root: &File, path: &str) -> io::Result<File> {
 }
 
 fn enumerate(
-    base: &Path,
+    directory: &Path,
     sub: &Path,
     depth: usize,
     members: &mut BTreeMap<String, u64>,
@@ -136,13 +138,16 @@ fn enumerate(
     if depth > 6 {
         return Err(io::Error::other("StatePoint representation is too deeply nested"));
     }
-    for entry in fs::read_dir(base.join(sub))? {
+    for entry in fs::read_dir(directory)? {
         cancel.check()?;
         let entry = entry?;
+        if depth == 0 && entry.file_name() == LIVE_CUT_FILE {
+            continue;
+        }
         let name = sub.join(entry.file_name());
         let mode = entry.file_type()?;
         if mode.is_dir() {
-            enumerate(base, &name, depth + 1, members, cancel)?;
+            enumerate(&entry.path(), &name, depth + 1, members, cancel)?;
         } else if mode.is_file() {
             let name = name.to_str().ok_or_else(|| io::Error::other("non-UTF8 StatePoint member"))?;
             members.insert(format!("statepoints/{name}"), entry.metadata()?.len());
@@ -153,11 +158,11 @@ fn enumerate(
     Ok(())
 }
 
-fn digest_members(root: &File, members: &BTreeMap<String, u64>, cancel: &Cancel) -> io::Result<BTreeMap<String, String>> {
+fn digest_members(root: &File, prefix: &str, members: &BTreeMap<String, u64>, cancel: &Cancel) -> io::Result<BTreeMap<String, String>> {
     let members: Vec<_> = members.iter().collect();
     let hash = |entries: &[(&String, &u64)]| {
         entries.iter().map(|&(name, bytes)| {
-            let mut file = open_member(root, name.strip_prefix("statepoints/").unwrap())?;
+            let mut file = open_member(root, name.strip_prefix(prefix).unwrap())?;
             let hash = hash_file(&mut file, Some(cancel))?;
             if file.stream_position()? != *bytes || file.metadata()?.len() != *bytes {
                 return Err(io::Error::other("StatePoint member changed while pinning"));
@@ -172,6 +177,89 @@ fn digest_members(root: &File, members: &BTreeMap<String, u64>, cancel: &Cancel)
         digests.extend(early.join().map_err(|_| io::Error::other("StatePoint checksum worker exited"))??);
         Ok(digests)
     })
+}
+
+/// Reuse the authenticated transfer encoding, with a distinct inner schema.
+/// The held StatePoint already pins every member of this cut.
+pub(crate) struct LiveCut {
+    pub migration_id: String,
+    pub reader: String,
+    pub blocks: BTreeMap<String, BlockSpec>,
+}
+
+impl LiveCut {
+    pub(crate) fn write(self, staging: &Path, point: &statepoint_store::Manifest) -> io::Result<()> {
+        let cancel = Cancel::without_deadline();
+        let mut members = BTreeMap::new();
+        let representation = &point.statepoint.representation_id;
+        enumerate(staging, Path::new(representation), 0, &mut members, &cancel)?;
+        let mut member_digests = digest_members(
+            &File::open(staging)?, &format!("statepoints/{representation}/"), &members, &cancel,
+        )?;
+        let mut block_digests = BTreeMap::new();
+        for (id, hash, bytes) in point.disk_hashes() {
+            let member = format!("blocks/{id}/data");
+            members.insert(member.clone(), bytes);
+            member_digests.insert(member, hash.to_owned());
+            block_digests.insert(id.to_owned(), hash.to_owned());
+        }
+        if !self.blocks.keys().eq(block_digests.keys()) {
+            return Err(io::Error::other("Live disk cut does not match the verified StatePoint"));
+        }
+        let closure = Manifest {
+            schema: LIVE_CUT_SCHEMA.into(),
+            backup_id: self.migration_id,
+            bundle_digest: point.required_bundle.clone(),
+            state_reader_id: self.reader,
+            captures: vec![Capture {
+                point: point.statepoint.clone(),
+                commit_id: point.commit_id.clone(),
+                manifest_digest: point.digest()?,
+                origin: None,
+            }],
+            generations: point.statepoint.disk_generations.clone(),
+            blocks: self.blocks,
+            block_digests,
+            members,
+        };
+        let encoded = serde_json::to_vec(&TransferManifest {
+            schema: TRANSFER_SCHEMA.into(),
+            closure: serde_json::to_string(&closure)?,
+            member_digests,
+        })?;
+        if encoded.len() > MAX_MANIFEST {
+            return Err(io::Error::other("Live migration manifest exceeds its supported size"));
+        }
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
+            .open(staging.join(LIVE_CUT_FILE))?;
+        file.write_all(&encoded)?;
+        file.sync_all()
+    }
+}
+
+pub(crate) fn read_live_cut(
+    points: &Path,
+    representation: &str,
+    migration: &str,
+    bundle: &str,
+    reader: &str,
+) -> Result<(String, String, Manifest, File)> {
+    let mut file = open_member(&File::open(points).map_err(corrupt)?,
+        &format!("{representation}/{LIVE_CUT_FILE}")).map_err(corrupt)?;
+    let mut raw = Vec::new();
+    (&mut file).take(MAX_MANIFEST as u64 + 1).read_to_end(&mut raw).map_err(corrupt)?;
+    if raw.len() > MAX_MANIFEST {
+        return Err(invalid("Live migration manifest exceeds its supported size"));
+    }
+    file.rewind().map_err(corrupt)?;
+    let transfer: TransferManifest = serde_json::from_slice(&raw).map_err(corrupt)?;
+    if transfer.schema != TRANSFER_SCHEMA {
+        return Err(invalid("invalid Live migration transfer format"));
+    }
+    let closure_digest = digest(transfer.closure.as_bytes());
+    let closure = decode_closure(transfer.closure.as_bytes(), bundle, reader, Some(migration))
+        .map_err(corrupt)?;
+    Ok((digest(&raw), closure_digest, closure, file))
 }
 
 fn pinned_manifest(catalog: &Catalog, backup: &str, bundle: &str) -> Result<String> {
@@ -261,11 +349,12 @@ impl Plan {
                 }
             }
             let mut members = BTreeMap::new();
-            enumerate(point_store, Path::new(&capture.point.representation_id), 0, &mut members, cancel)
+            enumerate(&point_store.join(&capture.point.representation_id),
+                Path::new(&capture.point.representation_id), 0, &mut members, cancel)
                 .map_err(corrupt)?;
             if let Some(digests) = &mut member_digests {
                 let root = File::open(point_store).map_err(corrupt)?;
-                digests.extend(digest_members(&root, &members, cancel).map_err(corrupt)?);
+                digests.extend(digest_members(&root, "statepoints/", &members, cancel).map_err(corrupt)?);
             }
             self.manifest.members.extend(members);
         }
@@ -738,6 +827,16 @@ pub(crate) fn load(
     bundle: &str,
     reader: &str,
 ) -> io::Result<(Manifest, Vec<u8>)> {
+    load_with_cut(archive, expected, bundle, reader, None)
+}
+
+pub(crate) fn load_with_cut(
+    archive: &File,
+    expected: &str,
+    bundle: &str,
+    reader: &str,
+    migration: Option<&str>,
+) -> io::Result<(Manifest, Vec<u8>)> {
     let mut raw = Vec::new();
     open_member(archive, "closure.json")?
         .take(MAX_MANIFEST as u64 + 1)
@@ -745,12 +844,18 @@ pub(crate) fn load(
     if raw.len() > MAX_MANIFEST || digest(&raw) != expected {
         return Err(io::Error::other("backup closure digest mismatch"));
     }
-    let manifest: Manifest = serde_json::from_slice(&raw)?;
-    if manifest.schema != SCHEMA
+    let manifest = decode_closure(&raw, bundle, reader, migration)?;
+    Ok((manifest, raw))
+}
+
+fn decode_closure(raw: &[u8], bundle: &str, reader: &str, migration: Option<&str>) -> io::Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(raw)?;
+    if manifest.schema != if migration.is_some() { LIVE_CUT_SCHEMA } else { SCHEMA }
         || manifest.bundle_digest != bundle
         || manifest.state_reader_id != reader
         || !valid_digest(bundle)
         || !valid_id(&manifest.backup_id)
+        || migration.is_some_and(|id| manifest.backup_id != id)
         // Reader contracts are opaque manifest values. Released readers use
         // colons between the family and source revisions.
         || reader.trim().is_empty()
@@ -769,7 +874,7 @@ pub(crate) fn load(
             return Err(io::Error::other("invalid archived StatePoint identity"));
         }
     }
-    Ok((manifest, raw))
+    Ok(manifest)
 }
 
 pub(crate) fn disk_set(
@@ -980,6 +1085,7 @@ mod tests {
         fs::create_dir_all(points.join("p1/pack")).unwrap();
         fs::write(points.join("p1/pack/ram"), b"ram").unwrap();
         fs::write(points.join("p1/statepoint.json"), b"point").unwrap();
+        fs::write(points.join("p1").join(LIVE_CUT_FILE), b"internal").unwrap();
         let bundle = digest(b"bundle");
         let mut manifest = Manifest {
             schema: SCHEMA.into(),
@@ -994,7 +1100,7 @@ mod tests {
         };
         let cancel = Cancel::default();
         enumerate(
-            &points,
+            &points.join("p1"),
             Path::new("p1"),
             0,
             &mut manifest.members,
@@ -1002,7 +1108,8 @@ mod tests {
         )
         .unwrap();
         let closure = serde_json::to_string(&manifest).unwrap();
-        let digest_map = digest_members(&File::open(&points).unwrap(), &manifest.members, &cancel).unwrap();
+        let digest_map = digest_members(&File::open(&points).unwrap(), "statepoints/", &manifest.members, &cancel).unwrap();
+        assert_eq!(manifest.members.len(), 2);
         let member = "statepoints/p1/pack/ram";
         assert_eq!(manifest.members[member], 3);
         assert_eq!(digest_map[member], digest(b"ram"));
