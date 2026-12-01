@@ -39,6 +39,7 @@ fn deferred_sockets_follow_committed_keys_and_disconnects() {
     )
     .unwrap();
     waiters.progress(&c, changes.take()).unwrap();
+    assert!(!waiters.0.contains_key("one"));
     let read = |s: &Socket| -> Value {
         serde_json::from_slice(&ipc::receive_packet(s).unwrap().body).unwrap()
     };
@@ -115,6 +116,7 @@ fn fork_and_access_resolve_linked_rows_to_original_rpc() {
         )
         .unwrap();
     waiters.progress(&c, changes.take()).unwrap();
+    assert!(waiters.0.is_empty());
     let read = |s: &Socket| -> Value {
         serde_json::from_slice(&ipc::receive_packet(s).unwrap().body).unwrap()
     };

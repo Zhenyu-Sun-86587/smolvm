@@ -218,6 +218,7 @@ impl Waiters {
                     Ok((_,None)) => true,
                     result => { let _ = w.reply(result); false }
                 });
+                if group.is_empty() { self.0.remove(&key); }
             }
         }
         Ok(())
