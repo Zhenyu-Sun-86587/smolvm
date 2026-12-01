@@ -1015,6 +1015,25 @@ mod tests {
         }).unwrap();
         assert_eq!(received, replay);
 
+        let incoming = crate::machine_migration::precopy::TargetPrecopyStore::open(target.path()).unwrap();
+        let pending = incoming.reserve_ram("migration", ram.len() as u64).unwrap();
+        let expected_inode = fs::metadata(&pending).unwrap().ino();
+        let index = ChunkedFile::open(&cached.join("sparse"), MEMORY).unwrap();
+        let hash = index.hashes()[0].as_deref().unwrap();
+        let object = cached.join("sparse/objects").join(hash);
+        let encoded = fs::read(&object).unwrap();
+        incoming.store_verified("migration", hash, &encoded, &digest(&encoded), store::CHUNK_SIZE, &[1]).unwrap();
+        let missing = target.path().join("missing-object");
+        fs::rename(&object, &missing).unwrap();
+        let cancel = crate::bulk_work::Cancel::default();
+        let final_ram = target.path().join("final-ram");
+        assert_eq!(incoming.finish_ram("migration", &index, &cancel, &final_ram).unwrap_err().code,
+            "E_MIGRATION_PRECOPY_UNAVAILABLE");
+        fs::rename(&missing, &object).unwrap();
+        incoming.finish_ram("migration", &index, &cancel, &final_ram).unwrap();
+        assert_eq!(fs::metadata(&final_ram).unwrap().ino(), expected_inode);
+        assert_eq!(fs::read(final_ram).unwrap(), ram);
+
         fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(local_ram(temp.path(), &local).is_err());
     }

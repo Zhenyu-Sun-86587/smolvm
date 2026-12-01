@@ -3827,6 +3827,12 @@ impl ChunkedFile {
         &self.file.chunks
     }
 
+    /// Whether this index position has its encoded object in the local store.
+    pub fn has_object(&self, index: usize) -> bool {
+        self.file.chunks.get(index).and_then(Option::as_ref)
+            .is_some_and(|hash| self.objects.join(hash).is_file())
+    }
+
     /// Decode only differing chunks with the store's existing worker budget.
     pub fn apply_changes(
         &self,

@@ -47,7 +47,7 @@ struct Member {
 
 pub(super) struct Received {
     stage: tempfile::TempDir,
-    members: BTreeMap<String, (Member, DiskStamp)>,
+    members: BTreeMap<String, (Member, Option<DiskStamp>)>,
     pub(super) written: u64,
 }
 
@@ -69,7 +69,7 @@ impl Received {
         self.members
             .get(name)
             .filter(|(member, _)| member.bytes == bytes && member.digest == digest)
-            .map(|(_, stamp)| stamp)
+            .and_then(|(_, stamp)| stamp.as_ref())
     }
 }
 
@@ -188,16 +188,10 @@ pub(super) fn receive_with_precopy(
                     "target Worker has no precopy store for omitted chunk",
                 )
             })?;
-            let stamp = store.adopt_into_stage(
-                migration_id,
-                precopy_hash,
-                member.bytes,
-                &member.digest,
-                &target,
-            )?;
+            store.prove(migration_id, precopy_hash, &member.digest)?;
             precopy_reused_chunks += 1;
             precopy_reused_bytes = precopy_reused_bytes.saturating_add(member.bytes);
-            stamps.push(stamp);
+            stamps.push(None);
             continue;
         }
         let parent = target
@@ -243,7 +237,7 @@ pub(super) fn receive_with_precopy(
             out.set_len(member.bytes).map_err(invalid)?;
         }
         out.sync_all().map_err(invalid)?;
-        stamps.push(statepoint_store::file_stamp(&out).map_err(invalid)?);
+        stamps.push(Some(statepoint_store::file_stamp(&out).map_err(invalid)?));
     }
     let mut end = [0];
     stream.read_exact(&mut end).map_err(invalid)?;
