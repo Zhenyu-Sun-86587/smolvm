@@ -37,6 +37,24 @@ struct Import {
     bundle_manifest: Value,
 }
 
+fn migration_capture<'a>(
+    manifest: &'a Manifest, capture: &MigrationCapture, generations: &[String],
+) -> Result<&'a backup_closure::Capture> {
+    let [archived] = manifest.captures.as_slice() else {
+        return Err(invalid("Live cut requires one held StatePoint"));
+    };
+    if archived.commit_id != capture.operation_id
+        || archived.manifest_digest != capture.manifest_digest
+        || archived.point.capture_id != capture.capture_id
+        || Some(&archived.point.incarnation_id) != capture.source.incarnation_id.as_ref()
+        || archived.point.execution_epoch != capture.source.execution_epoch
+        || archived.point.disk_generations != generations
+    {
+        return Err(invalid("archive does not carry the ticket's final held StatePoint"));
+    }
+    Ok(archived)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
@@ -720,7 +738,10 @@ impl Actor {
         })
     }
 
-    fn archive(&mut self, descriptor: OwnedFd, stream: bool, input: &Import, bundle: &str) -> Result<Archive> {
+    fn archive(
+        &mut self, descriptor: OwnedFd, stream: bool, input: &Import, bundle: &str,
+        capture: Option<&MigrationCapture>,
+    ) -> Result<Archive> {
         if let Some(receiving) = &mut self.receiving {
             if receiving.id != input.import_id || !stream {
                 return Err(bulk_work::busy());
@@ -747,6 +768,12 @@ impl Actor {
             let native_digest = input.worker_manifest_digest.clone();
             let import_id = input.import_id.clone();
             let precopy_store = self.precopy.clone();
+            let live = capture.filter(|capture| capture.cut_closure_digest.is_some()).map(|capture| {
+                receive::LiveScope {
+                    capture: capture.clone(), bundle: bundle.to_owned(),
+                    reader: input.state_reader_id.clone(), generations: input.generation_ids.clone(),
+                }
+            });
             self.receiving = Some(Receiving {
                 id: input.import_id.clone(),
                 digest: identity(input),
@@ -758,6 +785,7 @@ impl Actor {
                         &native_digest,
                         cancel,
                         precopy_store.as_ref().map(|s| (import_id.as_str(), s)),
+                        live.as_ref(),
                     )
                 })?),
             });
@@ -852,16 +880,20 @@ impl Actor {
             bundle,
             &input.state_reader_id,
         )?;
-        let stream = request.fd_table[0].role == STREAM_ROLE;
-        let archive = self.archive(descriptors.into_iter().next().unwrap(), stream, &input, bundle)?;
-        let live_cut = match &migration {
-            Some(Migration::Target { capture: Some(capture), .. }) => capture.cut_closure_digest
-                .as_ref().map(|digest| (capture.migration_id.as_str(), digest)),
+        let capture = match &migration {
+            Some(Migration::Target { capture, .. }) => capture.as_ref(),
             _ => None,
         };
+        let live_cut = capture.and_then(|capture| capture.cut_closure_digest
+            .as_ref().map(|digest| (capture.migration_id.as_str(), digest)));
         if live_cut.is_some_and(|(_, digest)| digest != &input.worker_manifest_digest) {
             return Err(invalid("Live cut digest differs from the original source hold"));
         }
+        let stream = request.fd_table[0].role == STREAM_ROLE;
+        let archive = self.archive(
+            descriptors.into_iter().next().unwrap(), stream, &input, bundle,
+            capture.filter(|_| !completed),
+        )?;
         let (manifest, _) = backup_closure::load_with_cut(
             &archive.directory,
             &input.worker_manifest_digest,
@@ -873,31 +905,15 @@ impl Actor {
         if let Some(received) = &archive.received {
             received.check_manifest(&manifest)?;
         }
-        let capture = match &migration {
-            Some(Migration::Template { root, .. }) => {
-                root.verify(&manifest, &input.import_id)?;
-                None
-            }
-            Some(Migration::Target { capture, .. }) => capture.as_ref(),
-            None => None,
-        };
+        if let Some(Migration::Template { root, .. }) = &migration {
+            root.verify(&manifest, &input.import_id)?;
+        }
         let layers = ordered_blocks(&manifest, &input.generation_ids, capture.is_some())?
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
         if let Some(capture) = capture {
-            let archived = &manifest.captures[0];
-            if archived.commit_id != capture.operation_id
-                || archived.manifest_digest != capture.manifest_digest
-                || archived.point.capture_id != capture.capture_id
-                || Some(&archived.point.incarnation_id) != capture.source.incarnation_id.as_ref()
-                || archived.point.execution_epoch != capture.source.execution_epoch
-                || archived.point.disk_generations != input.generation_ids
-            {
-                return Err(invalid(
-                    "archive does not carry the ticket's final held StatePoint",
-                ));
-            }
+            migration_capture(&manifest, capture, &input.generation_ids)?;
         }
         if completed {
             let tx = catalog

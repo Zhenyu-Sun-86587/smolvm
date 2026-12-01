@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SIDECAR: &str = "SavedFileMounts.json";
+pub(crate) const SIDECAR: &str = "SavedFileMounts.json";
 const MAX_TRANSFER: u64 = 4 << 30;
 
 pub(super) fn host(error: io::Error) -> Fault {

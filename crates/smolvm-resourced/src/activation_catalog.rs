@@ -253,9 +253,13 @@ pub(crate) fn archive_bound_tap(
     record: &crate::statepoint_catalog::Record,
     configured: bool,
 ) -> Result<Option<BoundTap>> {
-    let resource = &record.point.representation_id;
-    let scope = capture_origin(&catalog.db, resource)?;
-    match captured_tap(&catalog.db, resource)? {
+    let (resource, scope) = if record.phase == "exporting" {
+        statepoint_export_origin(&catalog.db, record)?
+    } else {
+        let resource = &record.point.representation_id;
+        (resource.clone(), capture_origin(&catalog.db, resource)?)
+    };
+    match captured_tap(&catalog.db, &resource)? {
         Some(captured) if captured.origin == scope && captured.bound.is_some() == configured => {
             Ok(captured.bound)
         }

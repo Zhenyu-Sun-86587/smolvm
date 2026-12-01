@@ -1,13 +1,16 @@
 //! Local transport from the Node to a Worker-owned migration staging directory.
 
-use crate::backup_closure::Manifest;
+use super::MigrationCapture;
+use crate::backup_closure::{self, Manifest};
 use crate::bulk_work::Cancel;
 use crate::ipc::{Fault, Result, valid_digest};
+use crate::machine_migration::precopy::TargetPrecopyStore;
 use crate::statepoint_store::{self, DiskStamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use smolvm_checkpoint::store::CHUNK_SIZE;
 use socket2::{Domain, Socket, Type};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
@@ -43,6 +46,50 @@ struct Member {
     digest: String,
     #[serde(default)]
     precopy_hash: Option<String>,
+}
+
+pub(super) struct LiveScope {
+    pub(super) capture: MigrationCapture,
+    pub(super) bundle: String,
+    pub(super) reader: String,
+    pub(super) generations: Vec<String>,
+}
+
+struct LiveRam {
+    prefix: String,
+    cpu_objects: BTreeSet<String>,
+    slots: BTreeMap<String, (usize, Vec<usize>)>,
+}
+
+impl LiveRam {
+    fn read(stage: &Path, live: &LiveScope, native_digest: &str) -> Result<Self> {
+        let root = File::open(stage).map_err(invalid)?;
+        let (manifest, _) = backup_closure::load_with_cut(
+            &root, native_digest, &live.bundle, &live.reader, Some(&live.capture.migration_id),
+        ).map_err(invalid)?;
+        let capture = super::migration_capture(&manifest, &live.capture, &live.generations)?;
+        let statepoints = stage.join("statepoints");
+        let point = statepoint_store::read(&statepoints, &capture.point, &live.bundle, &capture.commit_id)
+            .map_err(invalid)?;
+        if point.is_local() || point.digest().map_err(invalid)? != live.capture.manifest_digest {
+            return Err(invalid("incoming RAM index is outside the final source StatePoint"));
+        }
+        let (ram, cpu) = statepoint_store::migration_chunk_files(&statepoints, &point).map_err(invalid)?;
+        let mut slots = BTreeMap::<String, (usize, Vec<usize>)>::new();
+        for (slot, hash) in ram.hashes().iter().enumerate().filter_map(|(slot, hash)| Some((slot, hash.as_ref()?))) {
+            let length = (ram.size() - slot as u64 * CHUNK_SIZE as u64).min(CHUNK_SIZE as u64) as usize;
+            let (expected, indices) = slots.entry(hash.clone()).or_insert_with(|| (length, Vec::new()));
+            if *expected != length {
+                return Err(invalid("one incoming RAM object has conflicting lengths"));
+            }
+            indices.push(slot);
+        }
+        Ok(Self {
+            prefix: format!("statepoints/{}/objects/", capture.point.representation_id),
+            cpu_objects: cpu.hashes().iter().flatten().cloned().collect(),
+            slots,
+        })
+    }
 }
 
 pub(super) struct Received {
@@ -130,7 +177,7 @@ pub(super) fn receive(
     native_digest: &str,
     cancel: &Cancel,
 ) -> Result<Received> {
-    receive_with_precopy(root, socket, native_digest, cancel, None)
+    receive_with_precopy(root, socket, native_digest, cancel, None, None)
 }
 
 pub(super) fn receive_with_precopy(
@@ -138,7 +185,8 @@ pub(super) fn receive_with_precopy(
     socket: UnixStream,
     native_digest: &str,
     cancel: &Cancel,
-    precopy: Option<(&str, &crate::machine_migration::precopy::TargetPrecopyStore)>,
+    precopy: Option<(&str, &TargetPrecopyStore)>,
+    live: Option<&LiveScope>,
 ) -> Result<Received> {
     let started = crate::boot_environment::wall_ms();
     let mut stream = Stream { socket, cancel };
@@ -171,11 +219,42 @@ pub(super) fn receive_with_precopy(
     let mut written = 0u64;
     let mut precopy_reused_chunks = 0usize;
     let mut precopy_reused_bytes = 0u64;
+    let mut live_ram_objects = 0usize;
+    let mut live_ram = None;
     let mut buffer = vec![0u8; 256 << 10];
     let zeros = vec![0u8; DISK_FRAME];
     let mut stamps = Vec::with_capacity(members.len());
     for member in &members {
         let target = stage.path().join(&member.name);
+        // Metadata precedes objects in the ordered stream. The original
+        // StatePoint digest authenticates the index before any page writes.
+        if let (Some(live), Some((migration_id, store))) = (live, precopy) {
+            if member.name.starts_with("statepoints/") && member.name.contains("/objects/") {
+                let layout = match &live_ram {
+                    Some(layout) => layout,
+                    None => &*live_ram.insert(LiveRam::read(stage.path(), live, native_digest)?),
+                };
+                let hash = member.name.strip_prefix(&layout.prefix)
+                    .ok_or_else(|| invalid("object is outside the incoming StatePoint"))?;
+                if layout.cpu_objects.contains(hash) {
+                    if member.precopy_hash.is_some() {
+                        return Err(Fault::new("E_MIGRATION_PRECOPY_UNAVAILABLE", "checkpoint object must be sent"));
+                    }
+                } else if member.precopy_hash.is_none() {
+                    let (length, slots) = layout.slots.get(hash)
+                        .ok_or_else(|| invalid("object is absent from the incoming RAM index"))?;
+                    if member.bytes == 0 || member.bytes > (CHUNK_SIZE + 128 * 1024) as u64 {
+                        return Err(invalid("incoming RAM object is oversized"));
+                    }
+                    let mut compressed = vec![0; member.bytes as usize];
+                    stream.read_exact(&mut compressed).map_err(invalid)?;
+                    store.store_verified(migration_id, hash, &compressed, &member.digest, *length, slots)?;
+                    stamps.push(None);
+                    live_ram_objects += 1;
+                    continue;
+                }
+            }
+        }
         if let Some(precopy_hash) = member.precopy_hash.as_deref() {
             if !member.name.starts_with("statepoints/")
                 || !member.name.ends_with(&format!("/objects/{precopy_hash}"))
@@ -245,7 +324,7 @@ pub(super) fn receive_with_precopy(
         return Err(invalid("migration stream completion marker differs"));
     }
     eprintln!(
-        "resourced migration receive precopy_reused_chunks={precopy_reused_chunks} precopy_reused_bytes={precopy_reused_bytes} stream_written_bytes={written} started_unix_ms={started} unix_ms={}",
+        "resourced migration receive precopy_reused_chunks={precopy_reused_chunks} precopy_reused_bytes={precopy_reused_bytes} stream_written_bytes={written} live_ram_objects={live_ram_objects} started_unix_ms={started} unix_ms={}",
         crate::boot_environment::wall_ms(),
     );
     Ok(Received {

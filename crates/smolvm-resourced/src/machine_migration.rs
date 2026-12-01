@@ -186,9 +186,15 @@ pub(crate) fn live_file_cut(
 }
 
 pub(crate) fn plan_live_cut(
-    catalog: &Catalog, operation: &Operation, roots: &[String],
+    catalog: &Catalog, operation: &Operation, record: &Record,
 ) -> Result<Option<backup_closure::LiveCut>> {
     let Some((migration_id, reader)) = live_file_cut(catalog, operation)? else { return Ok(None) };
+    let blocks = cut_blocks(catalog, &record.point.disk_generations)?;
+    let origin = crate::backup_import::describe(catalog, record, operation)?;
+    Ok(Some(backup_closure::LiveCut { migration_id, reader, blocks, origin }))
+}
+
+fn cut_blocks(catalog: &Catalog, roots: &[String]) -> Result<std::collections::BTreeMap<String, crate::blocks::BlockSpec>> {
     let mut blocks = std::collections::BTreeMap::new();
     for root in roots {
         for layer in catalog.block_closure(root)? {
@@ -198,7 +204,7 @@ pub(crate) fn plan_live_cut(
             blocks.insert(layer.spec.resource_id.clone(), layer.spec);
         }
     }
-    Ok(Some(backup_closure::LiveCut { migration_id, reader, blocks }))
+    Ok(blocks)
 }
 
 fn product_volumes(
@@ -1198,9 +1204,11 @@ fn hold_source(
         if live_file_cut(catalog, &op)?.is_some() {
             let (manifest, closure, contents, _) = read_source_cut(points, input, &record)?;
             check_cut_capture(&contents, &record)?;
-            if plan_live_cut(catalog, &op, &record.point.disk_generations)?
-                .is_none_or(|cut| cut.blocks != contents.blocks) {
+            if cut_blocks(catalog, &record.point.disk_generations)? != contents.blocks {
                 return Err(fenced("Live cut differs from the sealed source disk ancestry"));
+            }
+            if contents.captures[0].origin.as_ref() != Some(&crate::backup_import::describe(catalog, &record, &op)?) {
+                return Err(fenced("Live cut launch or TAP differs from the sealed StatePoint"));
             }
             cut_digests = Some((manifest, closure));
         }
@@ -2604,34 +2612,38 @@ impl crate::worker::Worker {
         )? {
             return Err(fenced("Live cut lost its original StatePoint root"));
         }
-        let (manifest, closure, contents, index) = read_source_cut(points, &input, &record)?;
-        check_cut_capture(&contents, &record)?;
-        if hold["details"]["cut_manifest_digest"] != manifest
-            || hold["details"]["cut_closure_digest"] != closure
+        let cut_manifest = hold["details"]["cut_manifest_digest"].as_str().filter(|d| valid_digest(d));
+        let cut_closure = hold["details"]["cut_closure_digest"].as_str().filter(|d| valid_digest(d));
+        if cut_manifest.is_none() || cut_closure.is_none()
         {
-            return Err(fenced("Live cut manifest differs from the source hold"));
+            return Err(fenced("source hold has no Live cut"));
         }
         let id = &input.ticket().id;
         let Some(member) = member else {
+            let (manifest, closure, contents, index) = read_source_cut(points, &input, &record)?;
+            check_cut_capture(&contents, &record)?;
+            if cut_manifest != Some(manifest.as_str()) || cut_closure != Some(closure.as_str()) {
+                return Err(fenced("Live cut manifest differs from the source hold"));
+            }
             return Ok((json!({"migration_id":id,"manifest_digest":manifest}), index));
         };
-        let bytes = contents.members.get(&member).ok_or_else(|| fenced("member is outside the held Live cut"))?;
         let io_fault = |error: std::io::Error| Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
         let file = if let Some(path) = member.strip_prefix("statepoints/") {
+            let (representation, asset) = path.split_once('/')
+                .ok_or_else(|| fenced("invalid Live StatePoint member"))?;
+            if representation != record.point.representation_id
+                || !crate::statepoint_store::is_transfer_asset(asset)
+            {
+                return Err(fenced("member is outside the held Live StatePoint"));
+            }
             backup_closure::open_member(&File::open(points).map_err(io_fault)?, path).map_err(io_fault)?
         } else {
             let block = member.strip_prefix("blocks/").and_then(|path| path.strip_suffix("/data"))
                 .ok_or_else(|| fenced("invalid Live cut member name"))?;
-            let layers = catalog.block_closure(block)?;
-            let object = layers.first().ok_or_else(|| fenced("Live cut disk is missing"))?;
-            if object.spec.mutable() || contents.blocks.get(block) != Some(&object.spec) {
-                return Err(fenced("Live cut disk differs from the sealed source"));
-            }
-            crate::blocks::open_object(&self.objects, object, false)?
+            let blocks = cut_blocks(catalog, &record.point.disk_generations)?;
+            backup_closure::open_block_member(catalog, &self.objects, block, blocks.get(block))?
         };
-        if !file.metadata().is_ok_and(|meta| meta.len() == *bytes) {
-            return Err(fenced("Live cut member length changed"));
-        }
+        let bytes = file.metadata().map_err(io_fault)?.len();
         Ok((json!({"migration_id":id,"member":member,"bytes":bytes}), file))
     }
 

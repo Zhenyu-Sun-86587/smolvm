@@ -255,7 +255,6 @@ impl StatePoints {
         let (opened, verified_disks) =
             statepoint_capture::open_disks_verified(catalog, objects, &cut.roots, &operation.bundle_digest)?;
         let point = Point::new(source, &export, &capture, cut.roots.clone());
-        let live_cut = crate::machine_migration::plan_live_cut(catalog, &operation, &point.disk_generations)?;
         let record = match prior {
             Some(prior) if prior.point == point => {
                 catalog.require_statepoint(&export.capture_id)?
@@ -273,6 +272,7 @@ impl StatePoints {
                 .iter()
                 .any(|device| device.is_network()),
         )?;
+        let live_cut = crate::machine_migration::plan_live_cut(catalog, &operation, &record)?;
         let directory = self.directory.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let bundle = operation.bundle_digest;

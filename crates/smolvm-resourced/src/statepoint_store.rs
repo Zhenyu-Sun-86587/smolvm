@@ -22,6 +22,12 @@ const PORTABLE: &str = "smolvm-checkpoint-zstd-sha256-v1";
 const LOCAL: &str = "smolvm-statepoint-sparse-ram-v1";
 pub(crate) const PORTABLE_CACHE: &str = ".portable";
 
+pub(crate) fn is_transfer_asset(name: &str) -> bool {
+    matches!(name, MANIFEST | "checkpoint.json" | crate::saved_files::SIDECAR)
+        || name.strip_prefix("objects/").is_some_and(|hash| hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Region {
@@ -809,6 +815,19 @@ pub(crate) fn local_migration_assets(directory: &Path, manifest: &Manifest) -> i
     Ok((local_checkpoint(directory, manifest)?, memory))
 }
 
+pub(crate) fn migration_chunk_files(staging: &Path, manifest: &Manifest) -> io::Result<(ChunkedFile, ChunkedFile)> {
+    let artifact = staging.join(&manifest.statepoint.representation_id);
+    let ram = ChunkedFile::open(&artifact, MEMORY)?;
+    let checkpoint = ChunkedFile::open(&artifact, CHECKPOINT)?;
+    if ram.bundle() != manifest.required_bundle || ram.size() != manifest.statepoint.memory_bytes()?
+        || checkpoint.size() != manifest.statepoint.checkpoint_bytes
+        || checkpoint.size() > MAX_CHECKPOINT_BYTES as u64
+    {
+        return Err(invalid("incoming RAM or checkpoint layout differs from StatePoint"));
+    }
+    Ok((ram, checkpoint))
+}
+
 pub(crate) fn finish_migration_import(
     directory: &Path,
     staging: &Path,
@@ -827,15 +846,7 @@ pub(crate) fn finish_migration_import(
         _ => return Err(invalid_import(invalid("the existing target image differs from the source capture"))),
     }
     let representation = &manifest.statepoint.representation_id;
-    let artifact = staging.join(representation);
-    let image = ChunkedFile::open(&artifact, MEMORY).map_err(invalid_import)?;
-    if image.bundle() != manifest.required_bundle || image.size() != manifest.statepoint.memory_bytes().map_err(invalid_import)? {
-        return Err(invalid_import(invalid("incoming RAM layout differs from StatePoint")));
-    }
-    let data = ChunkedFile::open(&artifact, CHECKPOINT).map_err(invalid_import)?;
-    if data.size() != manifest.statepoint.checkpoint_bytes || data.size() > MAX_CHECKPOINT_BYTES as u64 {
-        return Err(invalid_import(invalid("incoming checkpoint length differs from StatePoint")));
-    }
+    let (image, data) = migration_chunk_files(staging, &manifest).map_err(invalid_import)?;
     let mut bytes = Vec::with_capacity(data.size() as usize);
     for idx in 0..data.chunks() {
         if let Some(chunk) = data.read(idx).map_err(invalid_import)? {
@@ -1078,6 +1089,14 @@ mod tests {
             &mut bytes.as_slice(), BTreeMap::new(), &BTreeMap::new(), None,
             MemoryOutput::Live(None, crate::backup_closure::LiveCut {
                 migration_id: "migration".into(), reader: "reader:1".into(), blocks: BTreeMap::new(),
+                origin: serde_json::from_value(serde_json::json!({
+                    "purpose": "hibernate", "instance_id": "instance", "launch_id": "launch",
+                    "capture_request_digest": digest(b"capture-request"),
+                    "launch_request_digest": digest(b"launch-request"), "hold_token_digest": digest(b"hold"),
+                    "machine": {"name": "guest", "boot_profile": "system-debian-v1",
+                        "cpus": 1, "memory_mib": 64, "disks": [], "init": "/sbin/init"},
+                    "devices": [],
+                })).unwrap(),
             }),
         ).unwrap();
         let (outer, inner, closure, mut file) = crate::backup_closure::read_live_cut(
@@ -1088,6 +1107,7 @@ mod tests {
         assert_eq!(outer, digest(&encoded));
         assert_eq!(closure.captures[0].point, point);
         assert_eq!(closure.captures[0].manifest_digest, manifest.digest().unwrap());
+        assert!(closure.captures[0].origin.is_some());
         let decoded: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         let native = decoded["closure"].as_str().unwrap();
         assert_eq!(inner, digest(native.as_bytes()));

@@ -70,6 +70,41 @@ pub(crate) struct Manifest {
     pub members: BTreeMap<String, u64>,
 }
 
+impl Manifest {
+    fn new(schema: &str, id: String, bundle: String, reader: String, generations: Vec<String>) -> Self {
+        Self {
+            schema: schema.into(), backup_id: id, bundle_digest: bundle,
+            state_reader_id: reader, generations, captures: Vec::new(),
+            blocks: BTreeMap::new(), block_digests: BTreeMap::new(), members: BTreeMap::new(),
+        }
+    }
+
+    fn add_block(&mut self, spec: BlockSpec, digest: String, bytes: u64, digests: &mut Option<BTreeMap<String, String>>) {
+        let id = spec.resource_id.clone();
+        let name = format!("blocks/{id}/data");
+        if let Some(digests) = digests {
+            digests.insert(name.clone(), digest.clone());
+        }
+        self.members.insert(name, bytes);
+        self.block_digests.insert(id.clone(), digest);
+        self.blocks.insert(id, spec);
+    }
+
+    fn encode(&self, digests: Option<BTreeMap<String, String>>) -> io::Result<String> {
+        let closure = serde_json::to_string(self)?;
+        let raw = match digests {
+            Some(member_digests) => serde_json::to_string(&TransferManifest {
+                schema: TRANSFER_SCHEMA.into(), closure, member_digests,
+            })?,
+            None => closure,
+        };
+        if raw.len() > MAX_MANIFEST {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "closure manifest exceeds its supported size"));
+        }
+        Ok(raw)
+    }
+}
+
 // The original closure is an opaque string so it keeps the exact digest and
 // encoding expected by every already-installed NativeBackupClosure/1 reader.
 #[derive(Deserialize, Serialize)]
@@ -185,54 +220,34 @@ pub(crate) struct LiveCut {
     pub migration_id: String,
     pub reader: String,
     pub blocks: BTreeMap<String, BlockSpec>,
+    pub origin: crate::backup_import::Origin,
 }
 
 impl LiveCut {
-    pub(crate) fn write(self, staging: &Path, point: &statepoint_store::Manifest) -> io::Result<()> {
+    pub(crate) fn write(mut self, staging: &Path, point: &statepoint_store::Manifest) -> io::Result<()> {
         let cancel = Cancel::without_deadline();
-        let mut members = BTreeMap::new();
         let representation = &point.statepoint.representation_id;
-        enumerate(staging, Path::new(representation), 0, &mut members, &cancel)?;
-        let mut member_digests = digest_members(
-            &File::open(staging)?, &format!("statepoints/{representation}/"), &members, &cancel,
-        )?;
-        let mut block_digests = BTreeMap::new();
+        let mut closure = Manifest::new(
+            LIVE_CUT_SCHEMA, self.migration_id, point.required_bundle.clone(), self.reader, point.statepoint.disk_generations.clone(),
+        );
+        enumerate(staging, Path::new(representation), 0, &mut closure.members, &cancel)?;
+        let mut digests = Some(digest_members(
+            &File::open(staging)?, &format!("statepoints/{representation}/"), &closure.members, &cancel,
+        )?);
         for (id, hash, bytes) in point.disk_hashes() {
-            let member = format!("blocks/{id}/data");
-            members.insert(member.clone(), bytes);
-            member_digests.insert(member, hash.to_owned());
-            block_digests.insert(id.to_owned(), hash.to_owned());
+            let spec = self.blocks.remove(id).ok_or_else(|| io::Error::other("verified disk is outside the Live cut"))?;
+            closure.add_block(spec, hash.to_owned(), bytes, &mut digests);
         }
-        if !self.blocks.keys().eq(block_digests.keys()) {
-            return Err(io::Error::other("Live disk cut does not match the verified StatePoint"));
+        if !self.blocks.is_empty() {
+            return Err(io::Error::other("Live cut contains a disk absent from the verified StatePoint"));
         }
-        let closure = Manifest {
-            schema: LIVE_CUT_SCHEMA.into(),
-            backup_id: self.migration_id,
-            bundle_digest: point.required_bundle.clone(),
-            state_reader_id: self.reader,
-            captures: vec![Capture {
-                point: point.statepoint.clone(),
-                commit_id: point.commit_id.clone(),
-                manifest_digest: point.digest()?,
-                origin: None,
-            }],
-            generations: point.statepoint.disk_generations.clone(),
-            blocks: self.blocks,
-            block_digests,
-            members,
-        };
-        let encoded = serde_json::to_vec(&TransferManifest {
-            schema: TRANSFER_SCHEMA.into(),
-            closure: serde_json::to_string(&closure)?,
-            member_digests,
-        })?;
-        if encoded.len() > MAX_MANIFEST {
-            return Err(io::Error::other("Live migration manifest exceeds its supported size"));
-        }
+        closure.captures.push(Capture {
+            point: point.statepoint.clone(), commit_id: point.commit_id.clone(),
+            manifest_digest: point.digest()?, origin: Some(self.origin),
+        });
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
-        file.write_all(&encoded)?;
+        file.write_all(closure.encode(digests)?.as_bytes())?;
         file.sync_all()
     }
 }
@@ -379,30 +394,15 @@ impl Plan {
             } else {
                 hash_file(&mut file, Some(cancel)).map_err(corrupt)?
             };
-            let member = format!("blocks/{id}/data");
-            if let Some(digests) = &mut member_digests {
-                digests.insert(member.clone(), hash.clone());
+            self.manifest.add_block(layer.spec, hash, bytes, &mut member_digests);
+        }
+        let raw = self.manifest.encode(member_digests).map_err(|error| {
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                Fault::new("E_RESOURCE_LIMIT", error.to_string())
+            } else {
+                corrupt(error)
             }
-            self.manifest.members.insert(member, bytes);
-            self.manifest.block_digests.insert(id.clone(), hash);
-            self.manifest.blocks.insert(id, layer.spec);
-        }
-        let closure = serde_json::to_string(&self.manifest).map_err(corrupt)?;
-        let raw = match member_digests {
-            Some(member_digests) => serde_json::to_string(&TransferManifest {
-                schema: TRANSFER_SCHEMA.into(),
-                closure,
-                member_digests,
-            })
-            .map_err(corrupt)?,
-            None => closure,
-        };
-        if raw.len() > MAX_MANIFEST {
-            return Err(Fault::new(
-                "E_RESOURCE_LIMIT",
-                "backup closure manifest exceeds its supported size",
-            ));
-        }
+        })?;
         let file = manifest_file(&raw)?;
         if self.manifest.backup_id.starts_with("migration-") {
             eprintln!(
@@ -468,22 +468,16 @@ fn plan(
             }
         }
     }
+    let mut manifest = Manifest::new(
+        SCHEMA, selection.backup_id.clone(), bundle.into(), selection.state_reader_id.clone(), selection.generation_ids.clone(),
+    );
+    manifest.captures = captures;
     let plan = Plan {
         points: points.to_owned(),
         objects: objects.try_clone().map_err(corrupt)?,
         layers,
         verified_layers,
-        manifest: Manifest {
-            schema: SCHEMA.into(),
-            backup_id: selection.backup_id.clone(),
-            bundle_digest: bundle.into(),
-            state_reader_id: selection.state_reader_id.clone(),
-            captures,
-            generations: selection.generation_ids.clone(),
-            blocks: BTreeMap::new(),
-            block_digests: BTreeMap::new(),
-            members: BTreeMap::new(),
-        },
+        manifest,
         require_member_digests: selection.require_member_digests,
     };
     Ok((plan, pins))
@@ -785,15 +779,7 @@ pub(crate) fn read(
             .strip_prefix("blocks/")
             .and_then(|v| v.strip_suffix("/data"))
             .ok_or_else(|| invalid("unknown backup member"))?;
-        let layer = catalog
-            .block_closure(id)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| invalid("backup block object disappeared"))?;
-        if layer.spec.mutable() || manifest.blocks.get(id) != Some(&layer.spec) {
-            return Err(invalid("pinned block resource changed"));
-        }
-        blocks::open_object(objects, &layer, false)?
+        open_block_member(catalog, objects, id, manifest.blocks.get(id))?
     };
     if file.metadata().map_err(corrupt)?.len() != *bytes {
         return Err(invalid("pinned backup member length changed"));
@@ -802,6 +788,17 @@ pub(crate) fn read(
         json!({"backup_id":selection.backup_id,"member":member,"bytes":bytes}),
         file,
     ))
+}
+
+pub(crate) fn open_block_member(
+    catalog: &Catalog, objects: &File, id: &str, expected: Option<&BlockSpec>,
+) -> Result<File> {
+    let layer = catalog.block_closure(id)?.into_iter().next()
+        .ok_or_else(|| invalid("closure block object disappeared"))?;
+    if layer.spec.mutable() || expected != Some(&layer.spec) {
+        return Err(invalid("pinned block resource changed"));
+    }
+    blocks::open_object(objects, &layer, false)
 }
 
 fn decode_pinned(raw: &str) -> io::Result<Manifest> {
