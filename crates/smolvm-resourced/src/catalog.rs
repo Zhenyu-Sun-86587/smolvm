@@ -698,8 +698,16 @@ impl Catalog {
         Ok(json!({"bundle_digest":digest, "executable_sha256":binary, "protocol_major":1}))
     }
 
+    pub(crate) fn operation_head(&self, id: &str) -> Result<Operation> {
+        op(&self.db, id)?.ok_or_else(|| not_found("operation"))
+    }
+
     pub fn operation(&self, id: &str) -> Result<Operation> {
-        let mut operation = op(&self.db, id)?.ok_or_else(|| not_found("operation"))?;
+        self.operation_receipt(self.operation_head(id)?)
+    }
+
+    fn operation_receipt(&self, mut operation: Operation) -> Result<Operation> {
+        let id = operation.operation_id.as_str();
         operation.native = crate::native_operations::progress(&self.db, id)?;
         if operation.launches_execution() && operation.phase == "COMPLETED" {
             operation.execution = self.db.query_row(
@@ -809,9 +817,13 @@ impl Catalog {
     }
 
     pub fn matching_operation(&self, request: &Request) -> Result<Operation> {
+        self.operation_receipt(self.scoped_operation_head(request)?)
+    }
+
+    pub(crate) fn scoped_operation_head(&self, request: &Request) -> Result<Operation> {
         let (id, digest) = request.operation()?;
         let (route, bundle, expected) = request.scope()?;
-        let operation = self.operation(id)?;
+        let operation = self.operation_head(id)?;
         if operation.request_digest != digest
             || operation.route_id != route
             || operation.bundle_digest != bundle
@@ -826,7 +838,16 @@ impl Catalog {
     }
 
     pub fn active_operation(&self, request: &Request) -> Result<Operation> {
-        let operation = self.matching_operation(request)?;
+        self.operation_receipt(self.active_operation_head(request)?)
+    }
+
+    pub(crate) fn active_operation_head(&self, request: &Request) -> Result<Operation> {
+        let operation = self.scoped_operation_head(request)?;
+        self.check_active_binding(request, &operation)?;
+        Ok(operation)
+    }
+
+    pub(crate) fn check_active_binding(&self, request: &Request, operation: &Operation) -> Result<()> {
         if operation.phase != "NEW" {
             return Err(conflict("E_OPERATION_FINALIZED", "operation is final"));
         }
@@ -838,7 +859,7 @@ impl Catalog {
         {
             return Err(stale());
         }
-        Ok(operation)
+        Ok(())
     }
 
     pub fn finish(&mut self, r: &Request, abort: bool, revision: i64) -> Result<Operation> {
@@ -848,7 +869,7 @@ impl Catalog {
                 "native execution outcome is owned by the Worker actor",
             ));
         }
-        let mut operation = self.matching_operation(r)?;
+        let operation = self.scoped_operation_head(r)?;
         if matches!(
             operation.kind.as_str(),
             crate::disk_closure_import::KIND | crate::backup_closure::PREPARE_KIND
@@ -881,9 +902,9 @@ impl Catalog {
             && (operation.revision == revision
                 || revision.checked_add(1) == Some(operation.revision))
         {
-            return Ok(operation);
+            return self.operation_receipt(operation);
         }
-        operation = self.active_operation(r)?;
+        self.check_active_binding(r, &operation)?;
         if operation.revision != revision {
             return Err(conflict("E_STALE_REVISION", "operation revision changed"));
         }

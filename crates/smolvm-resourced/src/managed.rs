@@ -26,6 +26,10 @@ pub enum NetworkMode {
 }
 
 impl Network {
+    pub(crate) fn attachment_id(&self, instance: &str) -> String {
+        key(instance, "net", 0)
+    }
+
     pub(crate) fn fixed_route(&self) -> Option<(Ipv4Addr, Ipv4Addr, u8)> {
         (self.mode == NetworkMode::FixedInternal).then_some((
             Ipv4Addr::new(10, 0, 2, 15),
@@ -360,7 +364,7 @@ impl Plan {
         self.machine
             .network
             .as_ref()
-            .map(|_| key(&self.launch.execution.instance_id, "net", 0))
+            .map(|network| network.attachment_id(&self.launch.execution.instance_id))
     }
 
     pub(crate) fn heads(&self) -> Vec<VolumeHead> {
@@ -388,6 +392,14 @@ impl Plan {
             })
     }
 }
+pub(crate) fn machine(c: &Catalog, id: &str, phase: &str) -> Result<Option<Machine>> {
+    let spec: Option<String> = c.db.query_row(
+        "SELECT spec_json FROM managed_launches JOIN operations USING(operation_id) WHERE operation_id=? AND phase=?",
+        params![id, phase], |row| row.get(0),
+    ).optional()?;
+    spec.map(|spec| serde_json::from_str(&spec)).transpose().map_err(|e| Fault::new("E_CATALOG", e.to_string()))
+}
+
 pub(crate) fn plan(c: &Catalog, op: &Operation) -> Result<Option<Plan>> {
     let row:Option<(String,String,String)>=c.db.query_row("SELECT incarnation_id,spec_json,devices_json FROM managed_launches WHERE operation_id=?",
         [&op.operation_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -529,7 +541,7 @@ pub(crate) fn pending(c: &Catalog, serve: &str, bundle: &str) -> Result<Vec<Plan
     )?;
     let ids = q.query_map(params![serve, bundle], |r| r.get::<_, String>(0))?;
     ids.map(|id| {
-        plan(c, &c.operation(&id?)?)?.ok_or_else(|| Fault::invalid("missing managed launch"))
+        plan(c, &c.operation_head(&id?)?)?.ok_or_else(|| Fault::invalid("missing managed launch"))
     })
     .collect()
 }

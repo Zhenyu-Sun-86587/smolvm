@@ -835,7 +835,7 @@ pub(crate) fn handle(
                 )?;
             }
             let observed = activations.commit(
-                catalog, network, execution, activation, false, prior.activation_revision, verify_process,
+                catalog, network, execution, activation, false, Some(prior.activation_revision), verify_process,
             )?;
             (
                 "committed",

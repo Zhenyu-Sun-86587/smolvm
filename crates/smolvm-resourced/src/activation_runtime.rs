@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(crate) struct ActivationRuntime {
@@ -17,6 +18,7 @@ pub(crate) struct ActivationRuntime {
 
 struct Target {
     authority: TargetAuthority,
+    progress: Rc<Request>,
     private: RefCell<Option<ActivationReceipt>>,
 }
 
@@ -32,7 +34,7 @@ pub(crate) fn receipt(
     execution: &Execution,
     request: &Request,
 ) -> Result<ActivationReceipt> {
-    checked_target(&catalog.matching_operation(request)?, execution)?;
+    checked_target(&catalog.scoped_operation_head(request)?, execution)?;
     bound(catalog.activation(&execution.last_operation_id)?, execution)
 }
 
@@ -62,15 +64,8 @@ fn verify_binding(
 }
 
 impl ActivationRuntime {
-    pub(crate) fn current(&self, catalog: &Catalog, execution: &Execution, op: &Operation) -> Result<ActivationReceipt> {
-        checked_target(op, execution)?;
-        let id = &op.operation_id;
-        let private = self.targets.get(id).and_then(|target| target.private.borrow().clone());
-        bound(match private { Some(record) => record, None => catalog.activation(id)? }, execution)
-    }
-
     pub(crate) fn acquire(
-        &mut self, catalog: &Catalog, execution: &Execution, op: &Operation, input: serde_json::Value,
+        &mut self, catalog: &Catalog, execution: &Execution, op: &Operation, request: &Request, input: serde_json::Value,
     ) -> Result<(ActivationReceipt, [OwnedFd; 2])> {
         catalog.ready()?;
         checked_target(op, execution)?;
@@ -86,7 +81,9 @@ impl ActivationRuntime {
                 getrandom::fill(&mut challenge).map_err(|_| Fault::new("E_HOST_IO", "cannot generate activation challenge"))?;
                 let authority = TargetAuthority::new(challenge, execution.execution_epoch as u64, fixed_hex(&context)?)?;
                 let record = catalog.store_activation(&binding, challenge)?;
-                self.targets.insert(id.clone(), Target { authority, private: RefCell::default() });
+                self.targets.insert(id.clone(), Target {
+                    authority, private: RefCell::default(), progress: Rc::new(request.derived("ProgressManagedForkTarget", serde_json::json!({}))),
+                });
                 record
             }
             Err(error) => return Err(error),
@@ -109,15 +106,15 @@ impl ActivationRuntime {
         self.targets.values().map(|target| &target.authority.event)
     }
 
-    pub(crate) fn take_events(&self) -> std::io::Result<Vec<String>> {
+    pub(crate) fn take_events(&self) -> std::io::Result<Vec<Rc<Request>>> {
         let mut ready = Vec::new();
-        for (operation, target) in &self.targets {
-            if target.authority.event.take()? { ready.push(operation.clone()); }
+        for target in self.targets.values() {
+            if target.authority.event.take()? { ready.push(Rc::clone(&target.progress)); }
         }
         Ok(ready)
     }
 
-    pub(crate) fn begin(
+    fn begin(
         &mut self,
         catalog: &Catalog,
         execution: &Execution,
@@ -152,17 +149,35 @@ impl ActivationRuntime {
         self.observe_held(catalog, &record, phase)
     }
 
-    pub(crate) fn poll(
-        &self,
-        catalog: &Catalog,
-        network: &NetworkRuntime,
-        execution: &Execution,
-        record: ActivationReceipt,
-        verify_process: impl Fn() -> Result<()>,
+    pub(crate) fn advance(
+        &mut self, catalog: &Catalog, network: &NetworkRuntime, execution: &Execution,
+        op: &Operation, verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
-        verify_binding(catalog, execution, &record)?;
-        let phase = self.authority(&record)?.status()?;
-        self.observe_activation(catalog, network, &record, phase, verify_process)
+        checked_target(op, execution)?;
+        let private = self.targets.get(&op.operation_id).and_then(|target| target.private.borrow().clone());
+        let mut record = bound(match private { Some(record) => record, None => catalog.activation(&op.operation_id)? }, execution)?;
+        let observing_identity = matches!(record.phase.as_str(), "offered" | "applying");
+        match record.phase.as_str() {
+            "offered" => {
+                let frame = crate::managed_fork::identity_frame(catalog, op, &record)?;
+                record = self.begin(catalog, execution, record, &frame)?;
+            }
+            "applying" | "committing" | "policy_armed" => {
+                verify_binding(catalog, execution, &record)?;
+                let phase = self.authority(&record)?.status()?;
+                record = self.observe_activation(catalog, network, &record, phase, &verify_process)?;
+                // RELEASE already reached the VMM. The Guest thaw and transport
+                // reset acknowledgements own the next observed transition.
+                if phase == IdentityPhase::Activating { return Ok(record); }
+            }
+            "identity_ready" | "released" | "failed_held" => (),
+            _ => return Err(held()),
+        }
+        if !matches!(record.phase.as_str(), "identity_ready" | "committing" | "policy_armed") { return Ok(record); }
+        if crate::managed_fork::target_cancelled(catalog, &op.operation_id)? {
+            return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
+        }
+        self.commit(catalog, network, execution, record, observing_identity, None, verify_process)
     }
 
     pub(crate) fn commit(
@@ -172,17 +187,22 @@ impl ActivationRuntime {
         execution: &Execution,
         mut record: ActivationReceipt,
         identity_observed: bool,
-        expected_revision: i64,
+        expected_revision: Option<i64>,
         verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
-        crate::machine_migration::permit_target_activation(catalog, &execution.last_operation_id)?;
-        crate::network_transfer::permit_activation(catalog, &execution.last_operation_id)?;
+        let id = &execution.last_operation_id;
+        let owner = crate::machine_migration::permit_target_activation(catalog, id)
+            .and_then(|()| crate::network_transfer::permit_activation(catalog, id));
+        if let Err(error) = owner {
+            if expected_revision.is_none() && error.code == "E_FENCE_UNPROVEN" { return Ok(record); }
+            return Err(error);
+        }
         let revision = match record.phase.as_str() {
             "identity_ready" => record.revision,
             "committing" | "policy_armed" | "released" => record.commit_revision.ok_or_else(held)?,
             _ => return Err(held()),
         };
-        if revision != expected_revision {
+        if expected_revision.is_some_and(|expected| expected != revision) {
             return Err(Fault::new("E_STALE_REVISION", "target activation changed"));
         }
         if record.phase == "released" {
@@ -278,10 +298,6 @@ impl ActivationRuntime {
 
     fn authority(&self, record: &ActivationReceipt) -> Result<&TargetAuthority> {
         self.targets.get(&record.binding.execution.operation_id).map(|target| &target.authority).ok_or_else(held)
-    }
-
-    pub(crate) fn forget(&mut self, execution: &Execution) {
-        self.forget_operation(&execution.last_operation_id);
     }
 
     pub(crate) fn forget_operation(&mut self, operation: &str) {

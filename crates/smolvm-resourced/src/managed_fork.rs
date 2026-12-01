@@ -90,11 +90,9 @@ fn memory_fork_backends(inv: &Inventory, machine: Option<&Machine>, bundle: &str
     }
 }
 
-pub(crate) fn memory_fork_inventory(c: &Catalog, execution: &Execution, inv: &Inventory) -> Result<Value> {
-    let launch = c.operation(&execution.last_operation_id)?;
-    let plan = crate::managed::plan(c, &launch)?;
-    let machine = plan.as_ref().filter(|_| launch.phase == "COMPLETED").map(|plan| &plan.machine);
-    let (native, kernel, reason) = memory_fork_backends(inv, machine, &execution.bundle_digest);
+pub(crate) fn memory_fork_inventory(c: &Catalog, operation: &str, bundle: &str, inv: &Inventory) -> Result<Value> {
+    let machine = crate::managed::machine(c, operation, "COMPLETED")?;
+    let (native, kernel, reason) = memory_fork_backends(inv, machine.as_ref(), bundle);
     let mut observed = json!({
         "profile": inv.memory_fork_profile.as_deref().unwrap_or("native"),
         "native_supported": native,
