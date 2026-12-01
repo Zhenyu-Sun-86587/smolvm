@@ -1864,44 +1864,43 @@ pub(crate) fn kernel_metadata(
     ))
 }
 pub(crate) fn activation_input(c: &Catalog, op: &Operation) -> Result<Value> {
-    let spec = restore(c, &op.operation_id)?.ok_or_else(|| invalid("missing fork activation"))?;
-    let selected: String = c.db.query_row(
-        "SELECT selected_memory_fork_backend FROM managed_fork_batches WHERE operation_id=?",
-        [&spec.batch_id],
-        |row| row.get(0),
-    )?;
-    let profile = if selected == "kernel_cow" { PROFILE } else { "parked" };
-    let profile_digest = sha256_digest(
-        format!("{}:{profile}:{}", op.bundle_digest, spec.helper_digest).as_bytes(),
-    );
-    let mut plan = json!({"capture_resource_id":spec.capture_id,"capture_anchor":spec.anchor,"profile_digest":profile_digest,"helper_digest":spec.helper_digest});
-    if let Some(network)=crate::activation_catalog::captured_network_input(c,&spec.capture_id,op)? {
-        plan["network"]=network;
+    let (spec, resource, profile, has_network) = if let Some(spec) = crate::managed_state_restore::plan(c, op)? {
+        let representation = spec.durable.as_ref().ok_or_else(|| invalid("missing durable restore"))?.representation_id.clone();
+        let network = c.require_statepoint(&spec.capture_id)?.point.devices.iter().any(|d| d.is_network());
+        (spec, representation, "durable", network)
+    } else {
+        let spec = restore(c, &op.operation_id)?.ok_or_else(|| invalid("missing fork activation"))?;
+        let selected: String = c.db.query_row("SELECT selected_memory_fork_backend FROM managed_fork_batches WHERE operation_id=?",
+            [&spec.batch_id], |row| row.get(0))?;
+        let resource = spec.capture_id.clone();
+        (spec, resource, if selected == "kernel_cow" { PROFILE } else { "parked" }, true)
+    };
+    let digest = sha256_digest(format!("{}:{profile}:{}", op.bundle_digest, spec.helper_digest).as_bytes());
+    let mut input = json!({"capture_resource_id":resource,"capture_anchor":spec.anchor,"profile_digest":digest,"helper_digest":spec.helper_digest});
+    if has_network {
+        if let Some(network) = crate::activation_catalog::captured_network_input(c, &resource, op)? { input["network"] = network; }
     }
-    Ok(plan)
-}
-pub(crate) fn identity_frame(
-    c: &Catalog,
-    op: &Operation,
-    record: &crate::activation_catalog::ActivationReceipt,
-) -> Result<String> {
-    let (name, old): (String, Option<String>) = c.db.query_row(
-        "SELECT name,frame_hex FROM managed_fork_children WHERE operation_id=?",
-        [&op.operation_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if let Some(frame) = old {
-        return Ok(frame);
-    }
-    let encoded = build_identity_frame(op, &name, record)?;
-    c.db.execute(
-        "UPDATE managed_fork_children SET frame_hex=? WHERE operation_id=? AND frame_hex IS NULL",
-        params![encoded, op.operation_id],
-    )?;
-    Ok(encoded)
+    Ok(input)
 }
 
-pub(crate) fn build_identity_frame(
+pub(crate) fn identity_frame(c: &Catalog, op: &Operation, record: &crate::activation_catalog::ActivationReceipt) -> Result<String> {
+    let (name, old, durable): (String, Option<String>, bool) = c.db.query_row(
+        "SELECT m.machine_name,s.frame_hex,1 FROM managed_state_restores s JOIN managed_launches m USING(operation_id) WHERE s.operation_id=?1
+         UNION ALL SELECT name,frame_hex,0 FROM managed_fork_children WHERE operation_id=?1 LIMIT 1",
+        [&op.operation_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if let Some(frame) = old { return Ok(frame); }
+    let frame = build_identity_frame(op, &name, record)?;
+    let update = if durable {
+        "UPDATE managed_state_restores SET frame_hex=? WHERE operation_id=? AND frame_hex IS NULL"
+    } else {
+        "UPDATE managed_fork_children SET frame_hex=? WHERE operation_id=? AND frame_hex IS NULL"
+    };
+    c.db.execute(update, params![frame, op.operation_id])?;
+    Ok(frame)
+}
+
+fn build_identity_frame(
     op: &Operation,
     name: &str,
     record: &crate::activation_catalog::ActivationReceipt,

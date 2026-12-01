@@ -510,63 +510,10 @@ pub(crate) fn receipt(catalog: &Catalog, op: &Operation) -> Result<Option<Value>
     Ok(Some(value))
 }
 
-pub(crate) fn activation_input(
-    catalog: &Catalog,
-    op: &Operation,
-    restore: &Restore,
-) -> Result<Value> {
-    let durable = restore
-        .durable
-        .as_ref()
-        .ok_or_else(|| invalid("missing durable restore"))?;
-    let digest = sha256_digest(
-        format!("{}:durable:{}", op.bundle_digest, restore.helper_digest).as_bytes(),
-    );
-    let mut input = json!({"capture_resource_id":durable.representation_id,"capture_anchor":restore.anchor,
-        "profile_digest":digest,"helper_digest":restore.helper_digest});
-    if catalog
-        .require_statepoint(&restore.capture_id)?
-        .point
-        .devices
-        .iter()
-        .any(|device| device.is_network())
-    {
-        if let Some(network) = crate::activation_catalog::captured_network_input(
-            catalog,
-            &durable.representation_id,
-            op,
-        )? {
-            input["network"] = network;
-        }
-    }
-    Ok(input)
-}
-
 pub(crate) fn fail(catalog: &Catalog, id: &str, fault: &Fault) -> Result<()> {
     catalog.db.execute(
         "UPDATE managed_state_restores SET error_code=?,error_message=? WHERE operation_id=? AND error_code IS NULL",
         params![fault.code, fault.message, id],
     )?;
     Ok(())
-}
-
-pub(crate) fn identity_frame(
-    catalog: &Catalog,
-    op: &Operation,
-    record: &crate::activation_catalog::ActivationReceipt,
-) -> Result<String> {
-    let (name, old): (String, Option<String>) = catalog.db.query_row(
-        "SELECT m.machine_name,r.frame_hex FROM managed_state_restores r JOIN managed_launches m USING(operation_id)
-         WHERE r.operation_id=?",
-        [&op.operation_id], |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if let Some(frame) = old {
-        return Ok(frame);
-    }
-    let frame = crate::managed_fork::build_identity_frame(op, &name, record)?;
-    catalog.db.execute(
-        "UPDATE managed_state_restores SET frame_hex=? WHERE operation_id=? AND frame_hex IS NULL",
-        params![frame, op.operation_id],
-    )?;
-    Ok(frame)
 }

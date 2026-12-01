@@ -18,7 +18,7 @@
 mod bus;
 
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use zbus::zvariant::Value;
 
@@ -115,22 +115,26 @@ fn vm_slice_cpu_mask(online: &[usize], reserved: usize) -> Vec<u8> {
     mask
 }
 
+fn require_local_slice() -> Result<()> {
+    if cfg!(feature = "deep-runtime") {
+        return Err(Error::config("VM slice", "only the deep Worker may configure the shared VM slice"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unavailable<T>() -> Result<T> {
+    Err(Error::agent("VM scope", "systemd is unavailable on this host"))
+}
+
 /// Keep [`host_reserved_cpus`] CPUs free of VMs by limiting [`VM_SLICE`] to the
 /// rest. Called once by `serve` when it runs VMs in scopes; VMs already running
 /// in the slice move off the reserved CPUs at once. Returns how many CPUs are
 /// reserved.
 pub fn configure_vm_slice() -> Result<usize> {
-    if cfg!(feature = "deep-runtime") {
-        return Err(Error::config(
-            "VM slice",
-            "only the deep Worker may configure the shared VM slice",
-        ));
-    }
+    require_local_slice()?;
     #[cfg(not(target_os = "linux"))]
-    return Err(Error::agent(
-        "VM slice",
-        "systemd is unavailable on this host",
-    ));
+    return unavailable();
     #[cfg(target_os = "linux")]
     {
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
@@ -264,17 +268,9 @@ pub struct VmSliceMemoryCap {
 /// Called once by `serve` when it runs VMs in scopes; idempotent (a reserve of
 /// 0 clears an earlier cap).
 pub fn configure_vm_slice_memory() -> Result<VmSliceMemoryCap> {
-    if cfg!(feature = "deep-runtime") {
-        return Err(Error::config(
-            "VM slice",
-            "only the deep Worker may configure the shared VM slice",
-        ));
-    }
+    require_local_slice()?;
     #[cfg(not(target_os = "linux"))]
-    return Err(Error::agent(
-        "VM slice",
-        "systemd is unavailable on this host",
-    ));
+    return unavailable();
     #[cfg(target_os = "linux")]
     {
         const MIB: u64 = 1024 * 1024;
@@ -470,10 +466,7 @@ pub fn adopt_into_scope(machine_id: &str, pid: i32, caps: &ScopeCaps) -> Result<
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (machine_id, pid, caps);
-        Err(Error::agent(
-            "VM scope",
-            "systemd is unavailable on this host",
-        ))
+        unavailable()
     }
     #[cfg(target_os = "linux")]
     adopt_scope(machine_id, pid, caps, false)
@@ -603,29 +596,16 @@ pub fn set_scope_memory_max(
     memory_max_bytes: u64,
     memory_high_bytes: u64,
 ) -> Result<()> {
+    set_scope_limits(machine_id, [("MemoryHigh", memory_high_bytes), ("MemoryMax", memory_max_bytes)])
+}
+
+fn set_scope_limits<const N: usize>(machine_id: &str, limits: [(&str, u64); N]) -> Result<()> {
     #[cfg(feature = "deep-runtime")]
     crate::deep_state::require_instance()?;
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (machine_id, memory_max_bytes, memory_high_bytes);
-        Err(Error::agent(
-            "VM scope",
-            "systemd is unavailable on this host",
-        ))
-    }
+    { let _ = (machine_id, limits); unavailable() }
     #[cfg(target_os = "linux")]
-    {
-        let name = scope_name(machine_id);
-        bus::transact(bus::set_properties(
-            &name,
-            &[
-                ("MemoryHigh", Value::from(memory_high_bytes)),
-                ("MemoryMax", Value::from(memory_max_bytes)),
-            ],
-        ))?;
-        tracing::debug!(scope = %name, memory_max_bytes, "updated VM scope memory ceiling");
-        Ok(())
-    }
+    bus::transact(bus::set_properties(&scope_name(machine_id), &limits.map(|(key, value)| (key, Value::from(value)))))
 }
 
 /// Update the CPU quota of an existing transient VM scope without restarting it.
@@ -640,24 +620,10 @@ pub fn set_scope_cpu_count(machine_id: &str, cpus: u8) -> Result<()> {
 /// time per wall-clock second across all its threads (1_000_000 = one CPU),
 /// at runtime only, without restarting it.
 pub fn set_scope_cpu_quota(machine_id: &str, usec_per_sec: u64) -> Result<()> {
-    #[cfg(feature = "deep-runtime")]
-    crate::deep_state::require_instance()?;
     if usec_per_sec == 0 {
         return Err(Error::config("CPU quota", "CPU quota must be nonzero"));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = machine_id;
-        Err(Error::agent(
-            "VM scope",
-            "systemd is unavailable on this host",
-        ))
-    }
-    #[cfg(target_os = "linux")]
-    bus::transact(bus::set_properties(
-        &scope_name(machine_id),
-        &[("CPUQuotaPerSecUSec", Value::from(usec_per_sec))],
-    ))
+    set_scope_limits(machine_id, [("CPUQuotaPerSecUSec", usec_per_sec)])
 }
 
 /// Stop the scope a failed launch created once its VM process is gone.
@@ -673,10 +639,7 @@ pub fn stop_scope(machine_id: &str) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = machine_id;
-        Err(Error::agent(
-            "VM scope",
-            "systemd is unavailable on this host",
-        ))
+        unavailable()
     }
     #[cfg(target_os = "linux")]
     bus::transact(async {
@@ -685,7 +648,7 @@ pub fn stop_scope(machine_id: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-async fn stop_named_scope(manager: &zbus::Proxy<'_>, name: &str, mode: &str) -> Result<()> {
+async fn stop_named_scope(manager: &bus::Manager, name: &str, mode: &str) -> Result<()> {
     match bus::unit_job(manager, "StopUnit", name, &(name, mode)).await {
         Ok(Ok(())) => Ok(()),
         Err(error) if bus::missing(&error) => Ok(()),
@@ -757,7 +720,7 @@ pub(crate) fn stop_empty_managed_scope(machine_id: &str) -> Result<bool> {
 
 #[cfg(feature = "deep-runtime")]
 async fn empty_managed_scope(
-    manager: &zbus::Proxy<'_>,
+    manager: &bus::Manager,
     machine_id: &str,
     name: &str,
     slice: &str,
@@ -801,53 +764,9 @@ pub fn scope_process_count(machine_id: &str) -> Option<usize> {
     {
         #[cfg(feature = "deep-runtime")]
         crate::deep_state::instance_id()?;
-        let cgroup: String = bus::transact(async {
-            let manager = bus::manager().await?;
-            let scope = bus::unit_proxy(
-                &manager,
-                &scope_name(machine_id),
-                "org.freedesktop.systemd1.Scope",
-            )
-            .await
-            .map_err(|e| bus::failed("GetUnit", e))?;
-            scope
-                .get_property("ControlGroup")
-                .await
-                .map_err(|e| bus::failed("ControlGroup", e))
-        })
-        .ok()?;
-        if cgroup.is_empty() {
-            return None;
-        }
-        let cgroup = PathBuf::from(format!("/sys/fs/cgroup{cgroup}"));
-        #[cfg(feature = "deep-runtime")]
-        if !owns_cgroup(&cgroup, Some(machine_id)) {
-            return None;
-        }
+        let cgroup = Path::new("/sys/fs/cgroup").join(vm_slice().ok()?).join(scope_name(machine_id));
         let procs = std::fs::read_to_string(cgroup.join("cgroup.procs")).ok()?;
-        // An exited process its parent has not reaped yet is still listed;
-        // it holds nothing and needs no kill.
-        let live = |pid: &str| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| {
-                    let state = stat
-                        .rsplit_once(')')?
-                        .1
-                        .split_whitespace()
-                        .next()?
-                        .to_string();
-                    Some(state != "Z" && state != "X")
-                })
-                .unwrap_or(false)
-        };
-        Some(
-            procs
-                .lines()
-                .map(str::trim)
-                .filter(|pid| !pid.is_empty() && live(pid))
-                .count(),
-        )
+        Some(procs.split_whitespace().filter_map(|pid| pid.parse().ok()).filter(|&pid| crate::process::is_alive(pid)).count())
     }
 }
 

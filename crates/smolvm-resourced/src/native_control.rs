@@ -142,6 +142,7 @@ impl Endpoint {
         execution: &Execution,
         path: &Path,
         boot: &str,
+        pidfd: &OwnedFd,
     ) -> Result<Inventory> {
         if execution.host_boot_id != boot || execution.phase != "registered" || !path.is_absolute()
         {
@@ -149,16 +150,8 @@ impl Endpoint {
         }
         // Pin the actual running executable before accepting this path. The
         // kernel supplies the server credentials separately on every connect.
-        let (start, pidfd) = observe_pid(execution.pid)?;
-        if start != execution.pid_start_time {
-            return Err(stale());
-        }
-        let (dev, ino) = verify_executable(
-            execution.pid,
-            start,
-            &pidfd,
-            &catalog.bundle(&execution.bundle_digest)?,
-        )?;
+        let start = execution.pid_start_time;
+        let (dev, ino) = verify_executable(execution.pid, start, pidfd, &catalog.bundle(&execution.bundle_digest)?)?;
         let endpoint = Self {
             path: path.into(),
             pid: execution.pid,
@@ -168,14 +161,12 @@ impl Endpoint {
             ino,
         };
         let inventory = endpoint.inventory()?;
-        let launch = catalog.operation(&execution.last_operation_id)?;
-        if let Some(plan) = crate::managed::plan(catalog, &launch)? {
-            if inventory.memory_fork_profile != plan.machine.memory_fork_profile {
-                return Err(Fault::new(
-                    "E_FENCE_UNPROVEN",
-                    "running VMM RAM profile differs from its managed launch",
-                ));
-            }
+        let profile: Option<Option<String>> = catalog.db.query_row(
+            "SELECT json_extract(spec_json,'$.memory_fork_profile') FROM managed_launches WHERE operation_id=?",
+            [&execution.last_operation_id], |row| row.get(0),
+        ).optional()?;
+        if profile.is_some_and(|wanted| wanted != inventory.memory_fork_profile) {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "running VMM RAM profile differs from its managed launch"));
         }
         let path = path
             .to_str()

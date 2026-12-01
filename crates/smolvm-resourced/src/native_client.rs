@@ -3,7 +3,6 @@ use crate::client::{OperationReceipt, QueryError};
 pub use crate::admission::StorageFloor;
 pub use crate::ipc::Expected as ExecutionRef;
 use crate::ipc::{self, valid_digest, valid_id, PROTOCOL};
-use crate::network_client::{TapLease, WorkerNetworkScope};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -275,23 +274,6 @@ impl Client<'_> {
         }
         Ok(())
     }
-    pub fn bind_control(&self, launch: &Launch, path: &Path) -> Result<(), QueryError> {
-        let r: Value = self.call(
-            "BindNativeControl",
-            Some(&launch.execution),
-            None,
-            json!({"control_socket":path}),
-        )?;
-        if r["execution"]["incarnation_id"].as_str() != launch.execution.incarnation_id.as_deref()
-            || r["inventory"]["protocol"] != "CaptureControl/1"
-        {
-            return Err(fault(
-                "E_PROTOCOL_UNSUPPORTED",
-                "wrong native control binding",
-            ));
-        }
-        Ok(())
-    }
     pub fn fence_exit(&self, expected: &ExecutionRef) -> Result<(), QueryError> {
         let r: Value = self.call("FinalizeExecutionExit", Some(expected), None, empty())?;
         if r["incarnation_id"].as_str() != expected.incarnation_id.as_deref()
@@ -342,7 +324,7 @@ impl Client<'_> {
         }
         Ok(result)
     }
-    fn exchange<T: DeserializeOwned>(
+    pub(crate) fn exchange<T: DeserializeOwned>(
         &self,
         method: &str,
         expected: Option<&ExecutionRef>,
@@ -371,15 +353,6 @@ impl Client<'_> {
         }
         let packet = json!({"protocol":PROTOCOL,"request_id":method,"method":method,"route_id":"deep","bundle_digest":self.bundle,"expected":expected,
             "operation_id":id.map(|v|v.0),"request_digest":id.map(|v|v.1),"payload":payload});
-        let bytes = serde_json::to_vec(&packet).map_err(|e| fault("E_INVALID_REQUEST", e))?;
-        if bytes.len() > ipc::MAX_PACKET {
-            return Err(fault(
-                "E_RESOURCE_LIMIT",
-                "Worker request exceeds packet limit",
-            ));
-        }
-        let transport = |e| fault("E_RESOURCED_UNAVAILABLE", e);
-        let socket = ipc::connect(self.socket).map_err(transport)?;
         // Disk reattachment and volume mutation can hash a complete backing.
         let seconds = match method {
             "QueryKernelCowBoot" | "QueryBootEnvironment" => 1,
@@ -388,49 +361,7 @@ impl Client<'_> {
             "AcquireManagedLaunchDisks" => 90,
             _ => 20,
         };
-        socket
-            .set_read_timeout(Some(std::time::Duration::from_secs(seconds)))
-            .map_err(transport)?;
-        if ipc::peer(&socket).map_err(transport)?.uid != 0 {
-            return Err(fault(
-                "E_PERMISSION_DENIED",
-                "native operations require the privileged Worker endpoint",
-            ));
-        }
-        ipc::send(&socket, &bytes).map_err(transport)?;
-        let raw = ipc::receive_packet(&socket)
-            .map_err(|e| fault(e.code, format!("{method}: {}", e.message)))?;
-        #[derive(Deserialize)]
-        struct Answer<T> {
-            protocol: String,
-            request_id: Option<String>,
-            result: Option<T>,
-            error: Option<QueryError>,
-            #[serde(default)]
-            fd_table: Vec<ipc::FdEntry>,
-        }
-        let reply: Answer<T> =
-            serde_json::from_slice(&raw.body).map_err(|e| fault("E_PROTOCOL_UNSUPPORTED", e))?;
-        if reply.protocol != PROTOCOL || reply.request_id.as_deref() != Some(method) {
-            return Err(fault(
-                "E_PROTOCOL_UNSUPPORTED",
-                "wrong Worker response envelope",
-            ));
-        }
-        match (reply.result, reply.error) {
-            (Some(result), None)
-                if reply.fd_table.len() == raw.descriptors.len()
-                    && reply
-                        .fd_table
-                        .iter()
-                        .enumerate()
-                        .all(|(i, e)| i == e.index && valid_id(&e.resource_id)) =>
-            {
-                Ok((result, reply.fd_table, raw.descriptors, socket))
-            }
-            (None, Some(error)) => Err(error),
-            _ => Err(fault("E_PROTOCOL_UNSUPPORTED", "invalid Worker result")),
-        }
+        crate::client::exchange(self.socket, packet, seconds, true)
     }
     pub fn watch_managed_launches(&self) -> Result<ManagedLaunchWatch, QueryError> {
         let (_, table, fds, socket) = self.exchange_with_socket::<Value>(
@@ -647,97 +578,34 @@ impl Client<'_> {
             event,
         })
     }
-    pub fn progress_fork_target(&self, launch: &Launch) -> Result<bool, QueryError> {
-        let v: Value = self.call_launch("ProgressManagedForkTarget", launch, empty())?;
-        if v["execution"]["incarnation_id"].as_str() != launch.execution.incarnation_id.as_deref()
-            || v["execution"]["execution_epoch"] != launch.execution.execution_epoch
-        {
-            return Err(fault("E_STALE_EXECUTION", "fork target changed"));
-        }
-        Ok(v["phase"] == "released")
+    pub fn publish_launch_control(&self, launch: &Launch, path: &Path) -> Result<(), QueryError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Published {}
+        let _: Published = self.call_launch("PublishLaunchControl", launch, json!({"control_socket":path}))?;
+        Ok(())
     }
 
-    pub fn prepare_managed_network(
-        &self,
-        prior: &ExecutionRef,
-        plan: &crate::managed::Plan,
-    ) -> Result<Option<WorkerNetworkScope>, QueryError> {
-        let Some(attachment_id) = plan.network_attachment_id() else {
-            return Ok(None);
-        };
-        let launch = &plan.launch;
-        let lease: TapLease = self.call(
-            "PrepareManagedLaunchNetwork",
-            Some(prior),
-            Some((&launch.operation_id, &launch.request_digest)),
-            empty(),
-        )?;
-        let incarnation = launch
-            .execution
-            .incarnation_id
-            .clone()
-            .filter(|id| valid_id(id));
-        if lease.attachment.attachment_id != attachment_id
-            || lease.attachment.schema != "NetworkAttachment/1"
-            || lease.route_id != "deep"
-            || lease.bundle_digest != self.bundle
-            || lease.operation_id != launch.operation_id
-            || lease.instance_id != launch.execution.instance_id
-            || lease.state != "quarantined"
-            || lease.gate != "closed"
-            || lease.revision < 1
-            || !valid_id(&lease.lease_id)
-            || lease.incarnation_id.is_some()
-            || lease.execution_epoch.is_some()
-        {
-            return Err(fault(
-                "E_PROTOCOL_UNSUPPORTED",
-                "incorrect network preparation",
-            ));
+    pub fn abort_managed_launch(&self, launch: &Launch, current: &ExecutionRef) -> Result<(), QueryError> {
+        let op: OperationReceipt = self.call("AbortManagedLaunch", Some(current),
+            Some((&launch.operation_id, &launch.request_digest)), empty())?;
+        if op.operation_id != launch.operation_id || op.request_digest != launch.request_digest || op.bundle_digest != self.bundle || op.phase != "ABORTED" {
+            return Err(fault("E_PROTOCOL_UNSUPPORTED", "incorrect managed abort receipt"));
         }
-        Ok(Some(WorkerNetworkScope {
-            socket: self.socket.into(),
-            bundle_digest: self.bundle.into(),
-            operation_id: launch.operation_id.clone(),
-            request_digest: launch.request_digest.clone(),
-            instance_id: launch.execution.instance_id.clone(),
-            incarnation_id: incarnation
-                .ok_or_else(|| fault("E_INVALID_REQUEST", "missing launch incarnation"))?,
-            execution_epoch: launch.execution.execution_epoch,
-            attachment_id,
-        }))
+        Ok(())
     }
 
-    pub fn fence_managed_network(&self, plan: &crate::managed::Plan) -> Result<(), QueryError> {
-        let Some(attachment_id) = plan.network_attachment_id() else {
-            return Ok(());
-        };
-        let launch = &plan.launch;
-        let expected = ExecutionRef {
-            instance_id: launch.execution.instance_id.clone(),
-            incarnation_id: None,
-            execution_epoch: launch.execution.execution_epoch - 1,
-        };
-        let result: Result<Value, _> = self.call(
-            "FenceNetworkAttachment",
-            Some(&expected),
-            Some((&launch.operation_id, &launch.request_digest)),
-            json!({"attachment_id":attachment_id}),
-        );
-        match result {
-            Ok(result) if result["fenced"] == true => Ok(()),
-            Ok(_) => Err(fault("E_PROTOCOL_UNSUPPORTED", "incorrect network fence")),
-            Err(error) if error.code == "E_NOT_FOUND" => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
     pub fn managed_disks(
         &self,
         plan: &crate::managed::Plan,
+        permit: &str,
         storage_floor_v1: bool,
     ) -> Result<ManagedLaunchDisks, QueryError> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Disks {
+            pid: u32,
+            uid: u32,
             devices: Vec<crate::managed::DiskSet>,
             incarnation_id: String,
             execution_epoch: i64,
@@ -751,7 +619,7 @@ impl Client<'_> {
         let (packet, table, fds): (Disks, _, _) = self.exchange_launch(
             "AcquireManagedLaunchDisks",
             launch,
-            json!({"storage_floor_v1":storage_floor_v1}),
+            json!({"launch_permit":permit,"storage_floor_v1":storage_floor_v1}),
         )?;
         let protocol = || {
             fault(
@@ -759,7 +627,8 @@ impl Client<'_> {
                 "received a different managed disk set",
             )
         };
-        if Some(&packet.incarnation_id) != launch.execution.incarnation_id.as_ref()
+        if packet.pid != std::process::id() || packet.uid != unsafe { libc::geteuid() }
+            || Some(&packet.incarnation_id) != launch.execution.incarnation_id.as_ref()
             || packet.execution_epoch != launch.execution.execution_epoch
             || !packet
                 .devices
@@ -827,19 +696,6 @@ impl Client<'_> {
             ranges,
             storage_floor: packet.storage_floor,
         })
-    }
-    pub fn ack_managed_disks(&self, launch: &Launch) -> Result<(), QueryError> {
-        let result: Value = self.call_launch("AckManagedLaunchDisks", launch, empty())?;
-        if result["disks_attached"] != true
-            || result["incarnation_id"].as_str() != launch.execution.incarnation_id.as_deref()
-            || result["execution_epoch"] != launch.execution.execution_epoch
-        {
-            return Err(fault(
-                "E_PROTOCOL_UNSUPPORTED",
-                "incorrect disk acknowledgement",
-            ));
-        }
-        Ok(())
     }
     pub fn open_guest_agent(&self, expected: &ExecutionRef) -> Result<OwnedFd, QueryError> {
         let incarnation = expected

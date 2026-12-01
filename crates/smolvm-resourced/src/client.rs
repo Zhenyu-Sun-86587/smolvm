@@ -2,7 +2,9 @@
 
 pub use crate::catalog::Operation as OperationReceipt;
 use crate::ipc::{self, PROTOCOL, valid_digest, valid_id};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
+use std::os::fd::OwnedFd;
+use socket2::Socket;
 use serde_json::{Value, json};
 use std::{fmt, path::Path, time::Duration};
 
@@ -31,47 +33,57 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-#[derive(Deserialize)]
-struct Response {
-    protocol: String,
-    request_id: Option<String>,
-    result: Option<OperationReceipt>,
-    error: Option<QueryError>,
+/// The caller selects the existing method deadline and whether the reply must come from the root Worker.
+pub(crate) fn exchange<T: DeserializeOwned>(
+    path: &Path, packet: Value, seconds: u64, privileged: bool,
+) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>, Socket), QueryError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply<T> {
+        protocol: String,
+        request_id: Option<String>,
+        result: Option<T>,
+        error: Option<QueryError>,
+        #[serde(default)]
+        fd_table: Vec<ipc::FdEntry>,
+    }
+    let id = packet["request_id"].as_str();
+    let transport = |e: std::io::Error| QueryError::new("E_RESOURCED_UNAVAILABLE", e.to_string());
+    let socket = ipc::connect(path).map_err(transport)?;
+    if privileged && ipc::peer(&socket).map_err(transport)?.uid != 0 {
+        return Err(QueryError::new("E_PERMISSION_DENIED", "a privileged local Worker is required"));
+    }
+    socket.set_read_timeout(Some(Duration::from_secs(seconds))).map_err(transport)?;
+    socket.set_write_timeout(Some(Duration::from_secs(seconds.min(5)))).map_err(transport)?;
+    let bytes = packet.to_string();
+    if bytes.len() > ipc::MAX_PACKET { return Err(QueryError::new("E_RESOURCE_LIMIT", "Worker request exceeds packet limit")); }
+    ipc::send(&socket, bytes.as_bytes()).map_err(transport)?;
+    let raw = ipc::receive_packet(&socket).map_err(|e| QueryError::new(e.code, e.message))?;
+    let reply: Reply<T> = serde_json::from_slice(&raw.body)
+        .map_err(|e| QueryError::new("E_PROTOCOL_UNSUPPORTED", e.to_string()))?;
+    if reply.protocol != PROTOCOL || reply.request_id.as_deref() != id
+        || raw.descriptors.len() != reply.fd_table.len()
+        || !reply.fd_table.iter().enumerate().all(|(i,e)| i == e.index && valid_id(&e.resource_id)) {
+        return Err(QueryError::new("E_PROTOCOL_UNSUPPORTED", "invalid Worker response envelope"));
+    }
+    match (reply.result, reply.error) {
+        (Some(result), None) => Ok((result, reply.fd_table, raw.descriptors, socket)),
+        (None, Some(e)) if raw.descriptors.is_empty() => Err(e),
+        _ => Err(QueryError::new("E_PROTOCOL_UNSUPPORTED", "invalid Worker result")),
+    }
 }
 
-fn trusted_health(socket_path: &Path, timeout: Duration) -> Result<Value, QueryError> {
-    let transport =
-        |error: std::io::Error| QueryError::new("E_RESOURCED_UNAVAILABLE", error.to_string());
-    let socket = ipc::connect(socket_path).map_err(transport)?;
-    let peer = ipc::peer(&socket).map_err(transport)?;
-    if peer.uid != 0 {
-        return Err(QueryError::new(
-            "E_PERMISSION_DENIED",
-            "Worker Health requires a privileged local peer",
-        ));
-    }
-    let request_id = "worker-health";
-    let request = json!({"protocol":PROTOCOL,"method":"Health","request_id":request_id});
-    socket
-        .set_write_timeout(Some(timeout.min(Duration::from_secs(5))))
-        .map_err(transport)?;
-    socket.set_read_timeout(Some(timeout)).map_err(transport)?;
-    ipc::send(&socket, request.to_string().as_bytes()).map_err(transport)?;
-    let bytes =
-        ipc::receive(&socket).map_err(|error| QueryError::new(error.code, error.message))?;
-    let mut response: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| QueryError::new("E_PROTOCOL_UNSUPPORTED", error.to_string()))?;
-    if response["protocol"] != PROTOCOL
-        || response["request_id"] != request_id
-        || !response["result"].is_object()
-        || response.get("error").is_some()
-    {
-        return Err(QueryError::new(
-            "E_PROTOCOL_UNSUPPORTED",
-            "Worker Health reply is invalid",
-        ));
-    }
-    Ok(response["result"].take())
+fn query<T: DeserializeOwned>(path: &Path, packet: Value, seconds: u64, privileged: bool) -> Result<T, QueryError> {
+    let (result, _, fds, _) = exchange(path, packet, seconds, privileged)?;
+    if !fds.is_empty() { return Err(QueryError::new("E_PROTOCOL_UNSUPPORTED", "unexpected Worker descriptors")); }
+    Ok(result)
+}
+
+fn trusted_health(socket: &Path, timeout: Duration) -> Result<Value, QueryError> {
+    let packet = json!({"protocol":PROTOCOL,"method":"Health","request_id":"worker-health"});
+    let result: Value = query(socket, packet, timeout.as_secs(), true)?;
+    if !result.is_object() { return Err(QueryError::new("E_PROTOCOL_UNSUPPORTED", "invalid Worker Health")); }
+    Ok(result)
 }
 
 fn require_worker_slice(health: &Value) -> Result<(), QueryError> {
@@ -128,56 +140,12 @@ pub fn query_operation(
         "protocol":PROTOCOL, "method":"QueryOperation", "request_id":request_id,
         "route_id":ROUTE, "bundle_digest":bundle_digest, "operation_id":operation_id,
     });
-    let transport =
-        |error: std::io::Error| QueryError::new("E_RESOURCED_UNAVAILABLE", error.to_string());
-    let socket = ipc::connect(socket_path).map_err(transport)?;
-    // One Worker serializes catalog mutations and executable measurement. A
-    // read can legitimately queue behind a VMM registration or a disk import.
-    socket
-        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-        .map_err(transport)?;
-    ipc::send(&socket, request.to_string().as_bytes()).map_err(transport)?;
-    let bytes = ipc::receive(&socket).map_err(|e| {
-        let code = if e.code == "E_TRANSPORT" {
-            "E_RESOURCED_UNAVAILABLE"
-        } else {
-            e.code
-        };
-        QueryError::new(code, e.message)
+    let receipt: OperationReceipt = query(socket_path, request, 20, false).map_err(|mut error| {
+        if error.code == "E_TRANSPORT" { error.code = "E_RESOURCED_UNAVAILABLE".into(); }
+        error
     })?;
-    decode_receipt(&bytes, request_id, bundle_digest, operation_id)
-}
-
-fn decode_receipt(
-    bytes: &[u8],
-    request_id: &str,
-    bundle_digest: &str,
-    operation_id: &str,
-) -> Result<OperationReceipt, QueryError> {
-    let response: Response = serde_json::from_slice(bytes)
-        .map_err(|e| QueryError::new("E_PROTOCOL_UNSUPPORTED", e.to_string()))?;
-    if response.protocol != PROTOCOL || response.request_id.as_deref() != Some(request_id) {
-        return Err(QueryError::new(
-            "E_PROTOCOL_UNSUPPORTED",
-            "operation query response did not match its request",
-        ));
+    if receipt.route_id != ROUTE || receipt.bundle_digest != bundle_digest || receipt.operation_id != operation_id {
+        return Err(QueryError::new("E_NOT_FOUND", "operation receipt is outside the requested scope"));
     }
-    match (response.result, response.error) {
-        (Some(receipt), None)
-            if receipt.route_id == ROUTE
-                && receipt.bundle_digest == bundle_digest
-                && receipt.operation_id == operation_id =>
-        {
-            Ok(receipt)
-        }
-        (Some(_), None) => Err(QueryError::new(
-            "E_NOT_FOUND",
-            "operation receipt is outside the requested scope",
-        )),
-        (None, Some(error)) => Err(error),
-        _ => Err(QueryError::new(
-            "E_PROTOCOL_UNSUPPORTED",
-            "invalid operation query response",
-        )),
-    }
+    Ok(receipt)
 }

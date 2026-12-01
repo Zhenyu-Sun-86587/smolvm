@@ -574,6 +574,7 @@ fn drive(client: &Client<'_>, plan: &Plan, prepared: &PreparedLaunches) -> Resul
     {
         return abort_launch(client, plan, &binding.expected());
     }
+    let mut materializing = false;
     if binding.incarnation_id.is_none() {
         let prior = binding.expected();
         match client.managed_launch_claimed(launch) {
@@ -592,11 +593,8 @@ fn drive(client: &Client<'_>, plan: &Plan, prepared: &PreparedLaunches) -> Resul
                 return Ok(());
             }
         }
-        if plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some())
-            && !client.prepare_state_restore(launch, &prior).map_err(failed)?
-        {
-            return Ok(());
-        }
+        materializing = plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some())
+            && !client.prepare_state_restore(launch, &prior).map_err(failed)?;
     } else if binding.expected() != launch.execution {
         return Err(failed("active incarnation differs from pending launch"));
     }
@@ -605,21 +603,11 @@ fn drive(client: &Client<'_>, plan: &Plan, prepared: &PreparedLaunches) -> Resul
     let mut child = None;
     if binding.incarnation_id.is_none() {
         let prior = binding.expected();
-        let network = match client.prepare_managed_network(&prior, plan) {
-            Ok(network) => network,
-            Err(error) => {
-                if plan.restore.is_none() && matches!(
-                    error.code.as_str(),
-                    "E_RESOURCE_LIMIT"
-                        | "E_INVALID_REQUEST"
-                        | "E_NETWORK_ATTACHMENT_CONFLICT"
-                        | "E_HOST_IO"
-                ) {
-                    abort_launch(client, plan, &prior)?;
-                }
-                return Err(failed(error));
-            }
-        };
+        let network = plan.network_attachment_id().map(|attachment_id| WorkerNetworkScope {
+            socket: client.socket.into(), bundle_digest: client.bundle.into(), operation_id: launch.operation_id.clone(),
+            request_digest: launch.request_digest.clone(), instance_id: launch.execution.instance_id.clone(),
+            incarnation_id: incarnation.into(), execution_epoch: launch.execution.execution_epoch, attachment_id,
+        });
         let preparation = prepared.lock().unwrap().get(&launch.operation_id)
             .map(|parked| parked.preparation.clone());
         let prep_lock = if let Some(preparation) = &preparation {
@@ -659,8 +647,26 @@ fn drive(client: &Client<'_>, plan: &Plan, prepared: &PreparedLaunches) -> Resul
                 plan.machine.cpus, plan.machine.memory_mib, &log)?,
         };
         let setup = (|| -> Result<()> {
+            if materializing {
+                // This scoped child still holds only its private boot pipe.
+                // Subscribe before rereading the exact operation to cover completion during adoption.
+                let watch = client.watch_managed_launches().map_err(failed)?;
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !client.prepare_state_restore(launch, &prior).map_err(failed)? {
+                    wait_launch_event(&watch, -1, deadline)?;
+                }
+            }
             let pid = proc.id() as i32;
-            let permit = client.issue_permit(launch, pid, uid).map_err(failed)?;
+            let permit = match client.issue_permit(launch, pid, uid) {
+                Ok(permit) => permit,
+                Err(error) => {
+                    if plan.restore.is_none() && network.is_some() && matches!(error.code.as_str(),
+                        "E_RESOURCE_LIMIT" | "E_INVALID_REQUEST" | "E_NETWORK_ATTACHMENT_CONFLICT" | "E_HOST_IO") {
+                        abort_launch(client, plan, &prior)?;
+                    }
+                    return Err(failed(error));
+                }
+            };
             if let Some(lock) = &prep_lock {
                 // Worker now has an exact launch claim for this PID. The
                 // parked process marker no longer owns its lifecycle.
@@ -720,115 +726,49 @@ fn confirm(
 ) -> Result<()> {
     let launch = &plan.launch;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let directory = control.parent().ok_or_else(|| failed("missing native control directory"))?;
-    let inotify = watch_control_directory(directory)?;
     let watch = client.watch_managed_launches().map_err(failed)?;
-    let pidfd = child.as_ref().map(|child| {
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+    let pidfd = child.as_ref().map(|c| {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, c.id(), 0u32) };
+        if fd < 0 { return Err(std::io::Error::last_os_error()) }
         Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
     }).transpose()?;
-    let mut bound = false;
+    // Only recovery needs to rediscover a surviving VMM. New children report
+    // the listening control endpoint directly.
+    if child.is_none() && control.exists() {
+        match client.publish_launch_control(launch, control) {
+            Ok(()) => (),
+            Err(error) if matches!(error.code.as_str(), "E_OPERATION_FINALIZED" | "E_STALE_EXECUTION" | "E_NATIVE_UNAVAILABLE" | "E_HOST_IO") => (),
+            Err(error) => return Err(failed(error)),
+        }
+    }
     loop {
-        let control_exists = control.exists();
-        if control_exists {
-            if !bound && client.bind_control(launch, control).is_ok() {
-                bound = true;
+        let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
+        if binding.active_operation_id.as_deref() != Some(&launch.operation_id) { return Ok(()); }
+        let exited = child.as_mut().map(|p| p.try_wait()).transpose()?.flatten().is_some();
+        if exited || child.is_none() {
+            if binding.incarnation_id.is_none() { return abort_launch(client, plan, &binding.expected()); }
+            if binding.expected() == launch.execution && client.fence_exit(&launch.execution).is_ok() {
+                let current = client.binding(&launch.execution.instance_id).map_err(failed)?;
+                return abort_launch(client, plan, &current.expected());
             }
-            if bound && plan.restore.is_some() {
-                if client.progress_fork_target(launch).map_err(failed)? {
-                    return Ok(());
-                }
-            } else if bound {
-                let op = smolvm_resourced::client::query_operation(
-                    client.socket,
-                    client.bundle,
-                    &launch.operation_id,
-                )
-                .map_err(failed)?;
-                match client.finish_launch(launch, &launch.execution, false, op.revision) {
-                    Ok(()) => return Ok(()),
-                    Err(error) if plan.boot_environment.is_some()
-                        && error.code == "E_FENCE_UNPROVEN"
-                        && error.message == "System boot environment is not confirmed" => (),
-                    Err(error) => return Err(failed(error)),
-                }
-            }
+            if exited { return Err(failed("execution exit not yet fenced")); }
         }
-        let exited = child
-            .as_mut()
-            .map(|p| p.try_wait())
-            .transpose()?
-            .flatten()
-            .is_some();
-        if exited || (child.is_none() && (!bound || !control_exists)) {
-            let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
-            let fenced = binding.expected() == launch.execution
-                && client.fence_exit(&launch.execution).is_ok();
-            if exited || fenced {
-                let current = client.binding(&launch.execution.instance_id).map_err(failed)?.expected();
-                if current.incarnation_id.is_some() {
-                    return Err(failed("execution exit not yet fenced"));
-                }
-                return abort_launch(client, plan, &current);
-            }
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(failed("waiting for native control"));
-        }
-        let mut poll = [
-            poll_fd(inotify.as_raw_fd(), libc::POLLIN),
-            poll_fd(pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
-            poll_fd(watch.event.fd(), libc::POLLIN),
-            poll_fd(watch.connection(), 0),
-        ];
-        // Linux announces the socket inode as soon as bind finishes. A
-        // connection in that narrow window may precede listen.
-        let next = if !bound && control_exists {
-            deadline.min(now + Duration::from_millis(12))
-        } else {
-            deadline
-        };
-        poll_until(&mut poll, Some(next))?;
-        if poll[3].revents != 0 {
-            return Err(failed("Worker disconnected during native control confirmation"));
-        }
-        if poll[0].revents & libc::POLLIN != 0 {
-            let mut events = [0u8; 4096];
-            unsafe { libc::read(inotify.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
-        }
-        watch.event.take()?;
+        wait_launch_event(&watch, pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd), deadline)?;
     }
 }
 
-fn watch_control_directory(path: &Path) -> Result<OwnedFd> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(failed)?;
-    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
+fn wait_launch_event(watch: &ManagedLaunchWatch, pidfd: i32, deadline: Instant) -> Result<()> {
+    let mut poll = [poll_fd(watch.event.fd(), libc::POLLIN), poll_fd(watch.connection(), 0), poll_fd(pidfd, libc::POLLIN)];
+    if Instant::now() >= deadline || !poll_until(&mut poll, Some(deadline))? {
+        return Err(failed("timed out waiting for managed launch"));
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_DELETE_SELF | libc::IN_ONLYDIR;
-    if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(fd)
+    if poll[1].revents != 0 { return Err(failed("Worker disconnected during managed launch")); }
+    watch.event.take()?;
+    Ok(())
 }
 
 fn abort_launch(client: &Client<'_>, plan: &Plan, expected: &ExecutionRef) -> Result<()> {
-    client.fence_managed_network(plan).map_err(failed)?;
-    let op = smolvm_resourced::client::query_operation(
-        client.socket,
-        client.bundle,
-        &plan.launch.operation_id,
-    )
-    .map_err(failed)?;
-    client
-        .finish_launch(&plan.launch, expected, true, op.revision)
-        .map_err(failed)?;
+    client.abort_managed_launch(&plan.launch, expected).map_err(failed)?;
     repair_empty_scope(plan);
     Ok(())
 }
@@ -894,7 +834,7 @@ pub fn boot() -> Result<()> {
         if restore.durable.is_some() {
             return Err(failed("a durable checkpoint must use its portable RAM reader"));
         }
-        let k = unsafe { KrunFunctions::load_managed_kernel_cow(&lib_dir) }.map_err(failed)?;
+        let k = unsafe { KrunFunctions::load_managed(&lib_dir) }.map_err(failed)?;
         let ctx = create_context(&k)?;
         let memory = client.kernel_fork_memory(&boot.plan.launch, restore, &boot.permit).map_err(failed)?;
         let start = Instant::now();
@@ -921,13 +861,10 @@ pub fn boot() -> Result<()> {
         writable.push(work.to_owned());
         process::restrict_filesystem(&read_exec, &writable).map_err(failed)?;
     }
-    client
-        .register(&boot.plan.launch, &boot.permit)
-        .map_err(failed)?;
     let (k, ctx) = match imported {
         Some(context) => context,
         None => {
-            let k = unsafe { KrunFunctions::load(&lib_dir) }.map_err(failed)?;
+            let k = unsafe { KrunFunctions::load_managed(&lib_dir) }.map_err(failed)?;
             let ctx = create_context(&k)?;
             (k, ctx)
         }
@@ -937,7 +874,7 @@ pub fn boot() -> Result<()> {
             k.enable_managed_kernel_cow(ctx).map_err(failed)?;
         }
         let disks = client
-            .managed_disks(&boot.plan, k.supports_managed_storage_floor())
+            .managed_disks(&boot.plan, &boot.permit, k.supports_managed_storage_floor())
             .map_err(failed)?;
         let network = boot
             .network
@@ -956,15 +893,11 @@ pub fn boot() -> Result<()> {
             network.as_ref().map(|lease| &lease.attachment),
         )
         .map_err(failed)?;
-        client
-            .ack_managed_disks(&boot.plan.launch)
-            .map_err(failed)?;
         if let Some(restore) = &boot.plan.restore {
-            if let Some(durable) = &restore.durable {
-                k.managed_statepoint(ctx, &boot.plan, restore, durable).map_err(failed)?;
-                let authority = client.restore_authority(&boot.plan.launch, restore).map_err(failed)?;
-                k.managed_target_authority(ctx, &boot.plan, restore, &authority).map_err(failed)?;
-            } else if kernel {
+            if restore.durable.is_some() || kernel {
+                if let Some(durable) = &restore.durable {
+                    k.managed_statepoint(ctx, &boot.plan, restore, durable).map_err(failed)?;
+                }
                 let authority = client.restore_authority(&boot.plan.launch, restore).map_err(failed)?;
                 k.managed_target_authority(ctx, &boot.plan, restore, &authority).map_err(failed)?;
             } else {
@@ -972,7 +905,19 @@ pub fn boot() -> Result<()> {
                 k.managed_restore(ctx, &boot.plan, restore, &memory, work).map_err(failed)?;
             }
         }
+        let (mut ready, signal) = std::os::unix::net::UnixStream::pair()?;
+        let register = k.set_control_ready_fd.ok_or_else(|| failed("missing managed control readiness capability"))?;
+        if unsafe { register(ctx, signal.as_raw_fd()) } != 0 { return Err(failed("cannot arm native control readiness")); }
+        let (worker, bundle, launch, path) = (boot.worker.clone(), boot.bundle.clone(), boot.plan.launch.clone(), boot.control.clone());
         process::install_configured_seccomp_filter(false).map_err(failed)?;
+        thread::Builder::new().name("managed-control".into()).spawn(move || {
+            let mut byte = [0];
+            if ready.read_exact(&mut byte).is_ok() && byte == [1] {
+                if let Err(error) = (Client { socket: &worker, bundle: &bundle }).publish_launch_control(&launch, &path) {
+                    tracing::warn!(operation_id=%launch.operation_id,%error,"Native control publication");
+                }
+            }
+        })?;
         if boot.plan.machine.boot_profile == "system-debian-v1" {
             // Bind before start_enter can publish the native control socket or run Guest init.
             start_guest_ready(work, &boot.plan.launch.execution, boot.plan.restore.is_some())?;

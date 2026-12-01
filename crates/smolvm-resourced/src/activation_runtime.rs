@@ -1,8 +1,8 @@
 //! Target identity and activation are driven only over the measured VMM's private authority.
 
 use crate::activation_authority::{IdentityPhase, TargetAuthority, FRAME_SIZE, NETWORK_FRAME_SIZE};
-use crate::activation_catalog::{fixed_hex, ActivationInput, ActivationReceipt};
-use crate::catalog::{Catalog, Execution};
+use crate::activation_catalog::{fixed_hex, ActivationReceipt};
+use crate::catalog::{Catalog, Execution, Operation};
 use crate::ipc::{Fault, Request, Result};
 use crate::network_runtime::NetworkRuntime;
 use sha2::{Digest, Sha256};
@@ -12,15 +12,12 @@ use std::os::fd::OwnedFd;
 
 #[derive(Default)]
 pub(crate) struct ActivationRuntime {
-    authorities: HashMap<String, TargetAuthority>,
-    private_phases: RefCell<HashMap<String, ActivationReceipt>>,
+    targets: HashMap<String, Target>,
 }
 
-fn check_revision(actual: i64, expected: i64) -> Result<()> {
-    if expected == actual {
-        return Ok(());
-    }
-    Err(Fault::new("E_STALE_REVISION", "target activation changed"))
+struct Target {
+    authority: TargetAuthority,
+    private: RefCell<Option<ActivationReceipt>>,
 }
 
 fn held() -> Fault {
@@ -35,26 +32,18 @@ pub(crate) fn receipt(
     execution: &Execution,
     request: &Request,
 ) -> Result<ActivationReceipt> {
-    check_operation(catalog, execution, request)?;
-    let receipt = catalog.activation(&execution.last_operation_id)?;
-    if !receipt.matches(execution) {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "activation belongs to another execution",
-        ));
-    }
-    Ok(receipt)
+    checked_target(&catalog.matching_operation(request)?, execution)?;
+    bound(catalog.activation(&execution.last_operation_id)?, execution)
 }
 
-fn check_operation(catalog: &Catalog, execution: &Execution, request: &Request) -> Result<()> {
-    let operation = catalog.matching_operation(request)?;
-    if operation.operation_id != execution.last_operation_id || operation.kind != "restore_target" {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "operation is outside this target activation",
-        ));
-    }
-    Ok(())
+fn checked_target(op: &Operation, execution: &Execution) -> Result<()> {
+    if op.operation_id == execution.last_operation_id && op.kind == "restore_target" { return Ok(()); }
+    Err(Fault::new("E_STALE_EXECUTION", "operation is outside this target activation"))
+}
+
+fn bound(record: ActivationReceipt, execution: &Execution) -> Result<ActivationReceipt> {
+    if record.matches(execution) { return Ok(record); }
+    Err(Fault::new("E_STALE_EXECUTION", "activation belongs to another execution"))
 }
 
 fn verify_binding(
@@ -73,98 +62,59 @@ fn verify_binding(
 }
 
 impl ActivationRuntime {
-    pub(crate) fn current(&self, catalog: &Catalog, execution: &Execution, request: &Request) -> Result<ActivationReceipt> {
-        if let Some(record) = self.private_phases.borrow().get(&execution.last_operation_id) {
-            check_operation(catalog, execution, request)?;
-            if record.matches(execution) {
-                return Ok(record.clone());
-            }
-            return Err(held());
-        }
-        receipt(catalog, execution, request)
+    pub(crate) fn current(&self, catalog: &Catalog, execution: &Execution, op: &Operation) -> Result<ActivationReceipt> {
+        checked_target(op, execution)?;
+        let id = &op.operation_id;
+        let private = self.targets.get(id).and_then(|target| target.private.borrow().clone());
+        bound(match private { Some(record) => record, None => catalog.activation(id)? }, execution)
     }
 
     pub(crate) fn acquire(
-        &mut self, catalog: &Catalog, execution: &Execution, request: &Request,
-        input: serde_json::Value,
+        &mut self, catalog: &Catalog, execution: &Execution, op: &Operation, input: serde_json::Value,
     ) -> Result<(ActivationReceipt, [OwnedFd; 2])> {
-        let mut record = self.prepare(catalog, execution, request, serde_json::from_value(input)
-            .map_err(|error| Fault::invalid(error.to_string()))?)?;
-        let mut private = self.private_phases.borrow_mut();
-        let id = execution.last_operation_id.clone();
-        if let Some(prior) = private.get(&id) {
-            record = prior.clone();
-        } else if record.phase == "authority_prepared" {
-            record.phase = "offered".into();
-            record.prior_revision = record.revision;
-            record.revision += 1;
-        }
-        if record.phase != "offered" {
-            return Err(held());
-        }
-        let authority = self.authority(&record)?;
-        let fds = [authority.duplicate_for_vmm()?, authority.event.duplicate_fd()
-            .map_err(crate::statepoint_capture::host_io)?];
-        private.insert(id, record.clone());
-        Ok((record, fds))
+        catalog.ready()?;
+        checked_target(op, execution)?;
+        let input = serde_json::from_value(input).map_err(|e| Fault::invalid(e.to_string()))?;
+        let binding = catalog.activation_binding(input, execution)?;
+        let context = catalog.activation_digest(&binding)?;
+        let id = &op.operation_id;
+        let record = match catalog.activation(id) {
+            Ok(record) if record.context_digest == context => bound(record, execution)?,
+            Ok(_) => return Err(Fault::new("E_IDEMPOTENCY_CONFLICT", "activation binding changed")),
+            Err(error) if error.code == "E_NOT_FOUND" => {
+                let mut challenge = [0; 16];
+                getrandom::fill(&mut challenge).map_err(|_| Fault::new("E_HOST_IO", "cannot generate activation challenge"))?;
+                let authority = TargetAuthority::new(challenge, execution.execution_epoch as u64, fixed_hex(&context)?)?;
+                let record = catalog.store_activation(&binding, challenge)?;
+                self.targets.insert(id.clone(), Target { authority, private: RefCell::default() });
+                record
+            }
+            Err(error) => return Err(error),
+        };
+        let target = self.targets.get_mut(id).ok_or_else(held)?;
+        if record.phase != "authority_prepared" { return Err(held()); }
+        let offer = target.private.get_mut().get_or_insert_with(|| {
+            let mut offer = record;
+            offer.phase = "offered".into();
+            offer.prior_revision = offer.revision;
+            offer.revision += 1;
+            offer
+        });
+        if offer.phase != "offered" { return Err(held()); }
+        Ok((offer.clone(), [target.authority.duplicate_for_vmm()?,
+            target.authority.event.duplicate_fd().map_err(crate::statepoint_capture::host_io)?]))
     }
 
     pub(crate) fn events(&self) -> impl Iterator<Item = &crate::capture_wake::Wake> {
-        self.authorities.values().map(|authority| &authority.event)
+        self.targets.values().map(|target| &target.authority.event)
     }
 
     pub(crate) fn take_events(&self) -> std::io::Result<Vec<String>> {
         let mut ready = Vec::new();
-        for (operation, authority) in &self.authorities {
-            if authority.event.take()? {
-                ready.push(operation.clone());
-            }
+        for (operation, target) in &self.targets {
+            if target.authority.event.take()? { ready.push(operation.clone()); }
         }
         Ok(ready)
-    }
-
-    fn prepare(
-        &mut self,
-        catalog: &Catalog,
-        execution: &Execution,
-        request: &Request,
-        input: ActivationInput,
-    ) -> Result<ActivationReceipt> {
-        catalog.ready()?;
-        let operation = catalog.active_operation(request)?;
-        if operation.kind != "restore_target"
-            || operation.operation_id != execution.last_operation_id
-        {
-            return Err(Fault::new(
-                "E_STALE_EXECUTION",
-                "operation is outside this target activation",
-            ));
-        }
-        let binding = catalog.activation_binding(input, execution)?;
-        let context = catalog.activation_digest(&binding)?;
-        match receipt(catalog, execution, request) {
-            Ok(record) if record.context_digest == context => return Ok(record),
-            Ok(_) => {
-                return Err(Fault::new(
-                    "E_IDEMPOTENCY_CONFLICT",
-                    "activation binding changed",
-                ))
-            }
-            Err(error) if error.code == "E_NOT_FOUND" => {}
-            Err(error) => return Err(error),
-        }
-        let mut challenge = [0; 16];
-        getrandom::fill(&mut challenge)
-            .map_err(|_| Fault::new("E_HOST_IO", "cannot generate activation challenge"))?;
-        let authority = TargetAuthority::new(
-            challenge,
-            execution.execution_epoch as u64,
-            fixed_hex(&context)?,
-        )?;
-        let record = catalog.store_activation(&binding, challenge)?;
-        self.authorities
-            .insert(execution.last_operation_id.clone(), authority);
-        Ok(record)
     }
 
     pub(crate) fn begin(
@@ -188,21 +138,17 @@ impl ActivationRuntime {
             }
         };
         verify_binding(catalog, execution, &record)?;
-        let authority = self.authorities.get_mut(&execution.last_operation_id).ok_or_else(held)?;
-        authority.check_frame(&frame)?;
-        let record = {
-            let mut private = self.private_phases.borrow_mut();
-            let current = private.get_mut(&execution.last_operation_id)
-                .filter(|current| current.phase == "offered" && current.revision == record.revision)
-                .ok_or_else(held)?;
-            current.phase = "applying".into();
-            current.wire_digest = Some(hex::encode(Sha256::digest(&frame)));
-            current.begin_revision = Some(current.revision);
-            current.prior_revision = current.revision;
-            current.revision += 1;
-            current.clone()
-        };
-        let phase = authority.begin(&frame)?;
+        let target = self.targets.get_mut(&execution.last_operation_id).ok_or_else(held)?;
+        target.authority.check_frame(&frame)?;
+        let current = target.private.get_mut().as_mut()
+            .filter(|r| r.phase == "offered" && r.revision == record.revision).ok_or_else(held)?;
+        current.phase = "applying".into();
+        current.wire_digest = Some(hex::encode(Sha256::digest(&frame)));
+        current.begin_revision = Some(current.revision);
+        current.prior_revision = current.revision;
+        current.revision += 1;
+        let record = current.clone();
+        let phase = target.authority.begin(&frame)?;
         self.observe_held(catalog, &record, phase)
     }
 
@@ -211,16 +157,9 @@ impl ActivationRuntime {
         catalog: &Catalog,
         network: &NetworkRuntime,
         execution: &Execution,
-        request: &Request,
+        record: ActivationReceipt,
         verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
-        let record = self.current(catalog, execution, request)?;
-        if !matches!(
-            record.phase.as_str(),
-            "applying" | "identity_ready" | "committing" | "policy_armed"
-        ) {
-            return Ok(record);
-        }
         verify_binding(catalog, execution, &record)?;
         let phase = self.authority(&record)?.status()?;
         self.observe_activation(catalog, network, &record, phase, verify_process)
@@ -231,22 +170,20 @@ impl ActivationRuntime {
         catalog: &Catalog,
         network: &NetworkRuntime,
         execution: &Execution,
-        request: &Request,
+        mut record: ActivationReceipt,
+        identity_observed: bool,
         expected_revision: i64,
         verify_process: impl Fn() -> Result<()>,
     ) -> Result<ActivationReceipt> {
         crate::machine_migration::permit_target_activation(catalog, &execution.last_operation_id)?;
         crate::network_transfer::permit_activation(catalog, &execution.last_operation_id)?;
-        let mut record = receipt(catalog, execution, request)?;
-        match record.phase.as_str() {
-            "identity_ready" => check_revision(record.revision, expected_revision)?,
-            "committing" | "policy_armed" | "released" => {
-                check_revision(
-                    record.commit_revision.ok_or_else(held)?,
-                    expected_revision,
-                )?;
-            }
+        let revision = match record.phase.as_str() {
+            "identity_ready" => record.revision,
+            "committing" | "policy_armed" | "released" => record.commit_revision.ok_or_else(held)?,
             _ => return Err(held()),
+        };
+        if revision != expected_revision {
+            return Err(Fault::new("E_STALE_REVISION", "target activation changed"));
         }
         if record.phase == "released" {
             return Ok(record);
@@ -254,10 +191,12 @@ impl ActivationRuntime {
         verify_binding(catalog, execution, &record)?;
         let authority = self.authority(&record)?;
         if record.phase == "identity_ready" {
-            let phase = authority.status()?;
-            if phase != IdentityPhase::IdentityReady {
-                self.observe_held(catalog, &record, phase)?;
-                return Err(held());
+            if !identity_observed {
+                let phase = authority.status()?;
+                if phase != IdentityPhase::IdentityReady {
+                    self.observe_held(catalog, &record, phase)?;
+                    return Err(held());
+                }
             }
             verify_process()?;
             // The caller's decision is durable before policy installation or Guest release.
@@ -327,21 +266,18 @@ impl ActivationRuntime {
             _ => return Err(held()),
         };
         let operation = &record.binding.execution.operation_id;
-        let mut private = self.private_phases.borrow_mut();
-        if private.contains_key(operation) {
+        let target = self.targets.get(operation).ok_or_else(held)?;
+        if target.private.borrow().is_some() {
             let published = catalog.publish_private_activation(record, phase)?;
-            eprintln!("resourced activation operation={operation} phase={phase} unix_ms={}",
-                crate::boot_environment::wall_ms());
-            private.remove(operation);
+            eprintln!("resourced activation operation={operation} phase={phase} unix_ms={}", crate::boot_environment::wall_ms());
+            target.private.take();
             return Ok(published);
         }
         catalog.transition_activation(record, phase, &record.decision)
     }
 
     fn authority(&self, record: &ActivationReceipt) -> Result<&TargetAuthority> {
-        self.authorities
-            .get(&record.binding.execution.operation_id)
-            .ok_or_else(held)
+        self.targets.get(&record.binding.execution.operation_id).map(|target| &target.authority).ok_or_else(held)
     }
 
     pub(crate) fn forget(&mut self, execution: &Execution) {
@@ -349,7 +285,6 @@ impl ActivationRuntime {
     }
 
     pub(crate) fn forget_operation(&mut self, operation: &str) {
-        self.authorities.remove(operation);
-        self.private_phases.get_mut().remove(operation);
+        self.targets.remove(operation);
     }
 }

@@ -265,15 +265,8 @@ impl Enrollment {
         self.channel.shutdown(Shutdown::Write).map_err(failed)
     }
     pub fn commit(&self) -> Result<()> {
-        let (launch, rev) = self
-            .operation
-            .as_ref()
-            .ok_or_else(|| failed("launch has no Worker intent"))?;
-        let client = self.client();
-        client.bind_control(launch, &self.control).map_err(failed)?;
-        client
-            .finish_launch(launch, &launch.execution, false, *rev)
-            .map_err(failed)
+        let (launch, _) = self.operation.as_ref().ok_or_else(|| failed("launch has no Worker intent"))?;
+        self.client().publish_launch_control(launch, &self.control).map_err(failed)
     }
     pub fn abort_after_exit(&self) -> Result<()> {
         let Some((launch, rev)) = &self.operation else {

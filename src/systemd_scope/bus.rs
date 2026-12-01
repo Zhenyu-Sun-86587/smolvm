@@ -1,10 +1,10 @@
 //! Bounded transactions on systemd's system bus.
 
-use std::future::Future;
+use std::{future::Future, ops::Deref, sync::{Arc, Mutex, Weak}};
 use std::time::Duration;
 
 use futures_util::{future, StreamExt};
-use zbus::connection::Builder;
+use tokio::sync::mpsc;
 use zbus::zvariant::{OwnedObjectPath, Value};
 use zbus::{Error as BusError, Proxy};
 
@@ -45,15 +45,51 @@ pub(super) fn collided(error: &BusError) -> bool {
     matches!(error, BusError::MethodError(name, _, _) if name.as_str() == "org.freedesktop.systemd1.UnitExists")
 }
 
-pub(super) async fn manager() -> Result<Proxy<'static>> {
-    let connection = Builder::system()
-        .map_err(|e| failed("system bus address", e))?
-        .build()
-        .await
-        .map_err(|e| failed("system bus connection", e))?;
-    Proxy::new(&connection, SERVICE, "/org/freedesktop/systemd1", MANAGER)
-        .await
-        .map_err(|e| failed("manager proxy", e))
+type Job = (OwnedObjectPath, String);
+type Subscribers = Mutex<Vec<(String, mpsc::UnboundedSender<Job>)>>;
+
+#[derive(Clone)]
+pub(super) struct Manager {
+    proxy: Proxy<'static>,
+    subscribers: Weak<Subscribers>,
+}
+
+impl Deref for Manager {
+    type Target = Proxy<'static>;
+    fn deref(&self) -> &Self::Target { &self.proxy }
+}
+
+pub(super) async fn manager() -> Result<Manager> {
+    static BUS: tokio::sync::Mutex<Option<Manager>> = tokio::sync::Mutex::const_new(None);
+    let mut cache = BUS.lock().await;
+    if let Some(manager) = cache.as_ref().filter(|m| m.subscribers.strong_count() != 0) {
+        return Ok(manager.clone());
+    }
+    let connection = zbus::Connection::system().await.map_err(|e| failed("system bus", e))?;
+    let proxy = Proxy::new(&connection, SERVICE, "/org/freedesktop/systemd1", MANAGER)
+        .await.map_err(|e| failed("manager proxy", e))?;
+    let mut owner = proxy.receive_owner_changed().await.map_err(|e| failed("manager owner", e))?;
+    let mut jobs = proxy.receive_signal("JobRemoved").await.map_err(|e| failed("JobRemoved", e))?;
+    proxy.call::<_, _, ()>("Subscribe", &()).await.map_err(|e| failed("Subscribe", e))?;
+    let subscribers = Arc::new(Subscribers::default());
+    let manager = Manager { proxy, subscribers: Arc::downgrade(&subscribers) };
+    connection.executor().spawn(async move {
+        // A lost connection or systemd owner drops the senders for every in-flight job.
+        loop {
+            let signal = tokio::select! {
+                _ = owner.next() => break,
+                signal = jobs.next() => match signal { Some(signal) => signal, None => break },
+            };
+            let Ok((_, path, unit, outcome)) = signal.body().deserialize::<(u32, OwnedObjectPath, String, String)>() else { break };
+            dispatch(&subscribers, &unit, (path, outcome));
+        }
+    }, "systemd scope jobs").detach();
+    *cache = Some(manager.clone());
+    Ok(manager)
+}
+
+fn dispatch(subscribers: &Subscribers, unit: &str, job: Job) {
+    subscribers.lock().unwrap().retain(|(name, tx)| !tx.is_closed() && (name != unit || tx.send(job.clone()).is_ok()));
 }
 
 pub(super) async fn set_properties(unit: &str, properties: &[Property<'_>]) -> Result<()> {
@@ -76,7 +112,7 @@ pub(super) async fn unit_proxy(
 /// Subscribe before the method call so a fast job can finish before its
 /// method reply without losing the JobRemoved notification.
 pub(super) async fn unit_job<B>(
-    manager: &Proxy<'_>,
+    manager: &Manager,
     method: &str,
     unit: &str,
     body: &B,
@@ -84,38 +120,43 @@ pub(super) async fn unit_job<B>(
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-    let mut jobs = manager
-        .receive_signal_with_args("JobRemoved", &[(2, unit)])
-        .await?;
-    match manager.call::<_, _, ()>("Subscribe", &()).await {
-        Ok(()) => (),
-        Err(BusError::MethodError(name, _, _))
-            if name.as_str() == "org.freedesktop.systemd1.AlreadySubscribed" =>
-        {
-            ()
-        }
-        Err(error) => return Err(error),
+    let (tx, mut jobs) = mpsc::unbounded_channel();
+    let Some(subscribers) = manager.subscribers.upgrade() else {
+        return Ok(Err("systemd connection closed".into()));
+    };
+    {
+        let mut waiting = subscribers.lock().unwrap();
+        waiting.retain(|(_, tx)| !tx.is_closed());
+        waiting.push((unit.into(), tx));
     }
+    drop(subscribers);
     let path: OwnedObjectPath = manager.call(method, body).await?;
-    while let Some(signal) = jobs.next().await {
-        let (id, actual_path, actual_unit, outcome): (u32, OwnedObjectPath, String, String) =
-            signal.body().deserialize()?;
-        if actual_path == path && actual_unit == unit {
-            return Ok(if outcome == "done" {
-                Ok(())
-            } else {
-                Err(format!("{method} {unit} job {id} ended with {outcome}"))
-            });
+    while let Some((actual, outcome)) = jobs.recv().await {
+        if actual == path {
+            return Ok(if outcome == "done" { Ok(()) } else { Err(format!("{method} {unit} ended with {outcome}")) });
         }
     }
-    Ok(Err(format!(
-        "systemd job notification ended before {method} {unit} completed"
-    )))
+    Ok(Err(format!("systemd disconnected during {method} {unit}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_jobs_receive_their_unit_even_before_the_method_replies() {
+        let (a, mut first) = mpsc::unbounded_channel();
+        let (b, mut second) = mpsc::unbounded_channel();
+        let listeners = Mutex::new(vec![("a.scope".into(), a), ("b.scope".into(), b)]);
+        let job = |id: &str| OwnedObjectPath::try_from(format!("/jobs/{id}")).unwrap();
+        dispatch(&listeners, "b.scope", (job("2"), "failed".into()));
+        dispatch(&listeners, "a.scope", (job("1"), "done".into()));
+        assert_eq!(first.try_recv().unwrap(), (job("1"), "done".into()));
+        assert_eq!(second.try_recv().unwrap(), (job("2"), "failed".into()));
+        drop(listeners);
+        assert!(async_io::block_on(first.recv()).is_none());
+        assert!(async_io::block_on(second.recv()).is_none());
+    }
 
     #[test]
     fn a_missing_job_notification_cannot_block_forever() {
