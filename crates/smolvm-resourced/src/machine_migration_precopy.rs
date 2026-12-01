@@ -10,13 +10,12 @@
 //!   into the fenced KVM mapping. The final index reconciles the exact offsets.
 
 use super::{Input, fenced, source_plan, state};
-use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
+use crate::ipc::{Fault, Request, Result, sha256_digest, valid_digest, valid_id};
 use crate::native_control::{Endpoint as NativeEndpoint, VmmPrecopyRegion};
 use crate::statepoint_capture::PrecopyFinal;
 use crate::statepoint_store::{self, DiskStamp, Region};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use smolvm_checkpoint::store::{self as checkpoint_store, CHUNK_SIZE};
 use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,10 +41,6 @@ fn valid_chunk_hash(hash: &str) -> bool {
         && hash
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn sha256_prefixed(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
 fn precopy_unavailable(msg: impl ToString) -> Fault {
@@ -226,6 +221,7 @@ impl TargetPrecopyStore {
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(precopy_invalid)?;
         file.set_len(bytes).map_err(precopy_invalid)?;
+        file.set_modified(std::time::UNIX_EPOCH).map_err(precopy_invalid)?;
         let stamp = statepoint_store::file_stamp(&file).map_err(precopy_invalid)?;
         state.insert(migration.into(), IncomingRam {
             file, bytes, stamp, hashes: vec![None; bytes.div_ceil(CHUNK_SIZE as u64) as usize], chunks: BTreeMap::new(),
@@ -287,7 +283,7 @@ impl TargetPrecopyStore {
         if !valid_id(migration_id) || !valid_chunk_hash(hash) || !valid_digest(compressed_digest) {
             return Err(precopy_invalid("invalid precopy chunk scope or digest"));
         }
-        if sha256_prefixed(compressed) != compressed_digest {
+        if sha256_digest(compressed) != compressed_digest {
             return Err(precopy_invalid(
                 "precopy chunk compressed digest differs from stream header",
             ));
@@ -308,6 +304,8 @@ impl TargetPrecopyStore {
                 ram.hashes[slot] = Some(hash.to_owned());
             }
         }
+        // A subsequent write within the same filesystem clock tick must invalidate this receipt.
+        ram.file.set_modified(std::time::UNIX_EPOCH).map_err(precopy_invalid)?;
         ram.stamp = statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)?;
         Ok(ram.chunks.insert(hash.to_owned(), compressed_digest.to_owned()).is_none())
     }
@@ -447,46 +445,25 @@ fn compress_round_chunks(
         ));
     }
 
-    let threads = thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 4))
-        .unwrap_or(2)
-        .min(slices.len().max(1));
-    if threads <= 1 || slices.len() <= 2 {
-        return slices
-            .into_iter()
-            .map(|(idx, data, len)| {
-                let cached = checkpoint_store::cache_chunk_with_write_check(
+    if slices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    thread::scope(|scope| {
+        let jobs: Vec<_> = slices.chunks(slices.len().div_ceil(workers)).map(|part| {
+            scope.spawn(move || part.iter().map(|&(idx, data, len)| {
+                let chunk = checkpoint_store::cache_chunk_with_write_check(
                     cache_root, data, Some(statepoint_store::check_export_write),
                 )?;
-                Ok((idx, cached, len))
-            })
-            .collect();
-    }
-
-    let mut results: Vec<Option<io::Result<(usize, Option<(String, Vec<u8>)>, usize)>>> =
-        (0..slices.len()).map(|_| None).collect();
-    let results_ref = Mutex::new(&mut results);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if pos >= slices.len() {
-                    break;
-                }
-                let (idx, data, len) = slices[pos];
-                let res = checkpoint_store::cache_chunk_with_write_check(
-                    cache_root, data, Some(statepoint_store::check_export_write),
-                )
-                    .map(|cached| (idx, cached, len));
-                results_ref.lock().unwrap()[pos] = Some(res);
-            });
+                Ok((idx, chunk, len))
+            }).collect::<io::Result<Vec<_>>>())
+        }).collect();
+        let mut result = Vec::with_capacity(slices.len());
+        for job in jobs {
+            result.extend(job.join().map_err(|_| io::Error::other("precopy compression worker panicked"))??);
         }
-    });
-    results
-        .into_iter()
-        .map(|slot| slot.expect("every chunk processed"))
-        .collect()
+        Ok(result)
+    })
 }
 
 fn spawn_stream_writer(
@@ -714,7 +691,7 @@ impl crate::worker::Worker {
                 wire_chunks.push(PrecopyStreamChunk {
                     hash,
                     compressed_bytes: compressed.len() as u64,
-                    compressed_digest: sha256_prefixed(&compressed),
+                    compressed_digest: sha256_digest(&compressed),
                     uncompressed_bytes: uncompressed_len,
                     indices: vec![idx],
                 });
@@ -898,9 +875,9 @@ mod tests {
         let cache = root.path().join(".chunks");
         let raw = vec![0x5Au8; CHUNK_SIZE];
         let (hash, compressed) = checkpoint_store::cache_chunk(&cache, &raw).unwrap().unwrap();
-        let comp_digest = sha256_prefixed(&compressed);
+        let comp_digest = sha256_digest(&compressed);
 
-        let wrong_digest = sha256_prefixed(b"wrong");
+        let wrong_digest = sha256_digest(b"wrong");
         assert!(store.store_verified("mig-1", &hash, &compressed, &wrong_digest, CHUNK_SIZE, &[1]).is_err());
         assert!(store.store_verified("mig-1", &"0".repeat(64), &compressed, &comp_digest, CHUNK_SIZE, &[1]).is_err());
         assert!(store.store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[2]).is_err());
