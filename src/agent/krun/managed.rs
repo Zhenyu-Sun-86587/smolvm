@@ -358,6 +358,16 @@ impl KrunFunctions {
         self.managed_target_authority(ctx, plan, restore, &memory.authority)
     }
 
+    pub(crate) fn prepare_incoming_migration(
+        &self, ctx: u32, cpus: u8, ram: i32, layout: &[u8],
+    ) -> Result<(), String> {
+        type Prepare = unsafe extern "C" fn(u32, u8, i32, *const u8, usize) -> i32;
+        unsafe {
+            let prepare = self.managed_symbol::<Prepare>(b"krun_prepare_worker_migration_v1\0")?;
+            self.check_managed("incoming KVM", prepare(ctx, cpus, ram, layout.as_ptr(), layout.len()))
+        }
+    }
+
     pub(crate) fn managed_statepoint(
         &self,
         ctx: u32,

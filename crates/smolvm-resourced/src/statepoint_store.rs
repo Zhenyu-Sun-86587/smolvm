@@ -778,6 +778,45 @@ pub(crate) fn verify_retained_ram(
     Ok(())
 }
 
+pub(crate) fn finish_migration_import(
+    directory: &Path,
+    manifest: &Manifest,
+    disks: BTreeMap<String, File>,
+    cancel: &crate::bulk_work::Cancel,
+    verified: &BTreeMap<String, VerifiedDigest>,
+    ram: impl FnOnce(&ChunkedFile) -> crate::ipc::Result<File>,
+) -> crate::ipc::Result<(File, File, Vec<VerifiedDigest>)> {
+    let invalid_import = |error: io::Error| crate::ipc::Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
+    let (assets, computed) = disk_digests_verified(disks, false, Some(cancel), verified, "import").map_err(invalid_import)?;
+    if assets != manifest.disk_assets {
+        return Err(invalid_import(invalid("StatePoint disk generation length or hash changed")));
+    }
+    let artifact = directory.join(&manifest.statepoint.representation_id);
+    let image = ChunkedFile::open(&artifact, MEMORY).map_err(invalid_import)?;
+    if image.bundle() != manifest.required_bundle || image.size() != manifest.statepoint.memory_bytes().map_err(invalid_import)? {
+        return Err(invalid_import(invalid("incoming RAM layout differs from StatePoint")));
+    }
+    let data = ChunkedFile::open(&artifact, CHECKPOINT).map_err(invalid_import)?;
+    if data.size() != manifest.statepoint.checkpoint_bytes || data.size() > MAX_CHECKPOINT_BYTES as u64 {
+        return Err(invalid_import(invalid("incoming checkpoint length differs from StatePoint")));
+    }
+    let mut bytes = Vec::with_capacity(data.size() as usize);
+    for idx in 0..data.chunks() {
+        if let Some(chunk) = data.read(idx).map_err(invalid_import)? {
+            bytes.extend(chunk);
+        } else {
+            let left = data.size() - bytes.len() as u64;
+            bytes.resize(bytes.len() + left.min(ChunkedFile::chunk_size()) as usize, 0);
+        }
+    }
+    manifest.statepoint.validate_checkpoint(&bytes).map_err(invalid_import)?;
+    let mut checkpoint = tempfile::tempfile_in(directory).map_err(invalid_import)?;
+    checkpoint.write_all(&bytes).map_err(invalid_import)?;
+    checkpoint.rewind().map_err(invalid_import)?;
+    let checkpoint = File::open(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&checkpoint))).map_err(invalid_import)?;
+    Ok((checkpoint, ram(&image)?, computed))
+}
+
 pub(crate) fn materialize_in(
     directory: &Path,
     manifest: &Manifest,

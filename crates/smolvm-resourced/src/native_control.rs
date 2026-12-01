@@ -43,8 +43,8 @@ pub(crate) struct PrecopyCoverage {
     pub total_ram_bytes: u64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct VmmPrecopyRegion {
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VmmPrecopyRegion {
     pub gpa: u64,
     pub length: u64,
 }
@@ -120,6 +120,8 @@ pub(crate) struct Inventory {
     pub target_event_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_precopy_dirty_epoch_v1: Option<PrecopyCoverage>,
+    #[serde(default)]
+    pub ram_regions: Vec<VmmPrecopyRegion>,
     pub devices: Vec<Value>,
 }
 

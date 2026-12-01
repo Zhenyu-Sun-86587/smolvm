@@ -4,6 +4,7 @@ use crate::backup_closure::{self, Manifest};
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
+use crate::machine_migration::precopy::TargetPrecopyStore;
 use crate::ipc::{Fault, Request, Result, sha256_digest, valid_digest, valid_id};
 use crate::statepoint_store::{self, DiskStamp};
 use crate::verified_digests::{self, VerifiedDigest};
@@ -12,10 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -183,6 +183,7 @@ fn verify_bytes(
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct MigrationCapture {
+    pub migration_id: String,
     pub points: PathBuf,
     pub capture_id: String,
     pub operation_id: String,
@@ -310,6 +311,7 @@ struct Plan {
     incoming: Vec<BlockSpec>,
     operation: String,
     migration: Option<MigrationCapture>,
+    precopy: Option<TargetPrecopyStore>,
 }
 
 impl Plan {
@@ -409,7 +411,7 @@ impl Plan {
             }
             prepared.push(object);
         }
-        let (mut point_copy, mut point_moved) = (0, false);
+        let mut point_moved = false;
         let capture = if let Some(migration) = &self.migration {
             let disks = self
                 .existing
@@ -422,16 +424,17 @@ impl Plan {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let (verified, copied, moved, computed) = publish_capture(
+            let (verified, moved, computed) = publish_capture(
                 &self.archive,
                 &self.manifest,
                 &migration.points,
                 disks,
                 &verified_for_capture,
                 cancel,
+                |ram| self.precopy.as_ref().ok_or_else(|| invalid("target RAM store is missing"))?
+                    .finish_ram(&migration.migration_id, ram, cancel),
             )?;
             verified_to_record.extend(computed);
-            point_copy = copied;
             point_moved = moved;
             Some((self.manifest, verified))
         } else {
@@ -440,10 +443,10 @@ impl Plan {
         cancel.check().map_err(invalid)?;
         if self.migration.is_some() || self.archive.received.is_some() {
             eprintln!(
-                "resourced migration closure import transport={} receive_write_bytes={} block_copy_write_bytes={} point_copy_write_bytes={} moved_blocks={} moved_point={}",
+                "resourced migration closure import transport={} receive_write_bytes={} block_copy_write_bytes={} point_copy_write_bytes=0 moved_blocks={} moved_point={}",
                 if self.archive.received.is_some() { "stream" } else { "directory" },
                 self.archive.received.as_ref().map_or(0, |received| received.written),
-                disk_copy, point_copy, disk_moves, point_moved,
+                disk_copy, disk_moves, point_moved,
             );
         }
         Ok(Prepared {
@@ -524,6 +527,7 @@ fn plan(
     manifest: Manifest,
     layers: &[BlockSpec],
     migration: Option<MigrationCapture>,
+    precopy: Option<TargetPrecopyStore>,
 ) -> Result<Plan> {
     let mut existing = Vec::new();
     let mut incoming = Vec::new();
@@ -614,6 +618,7 @@ fn plan(
         incoming,
         operation,
         migration,
+        precopy,
     })
 }
 
@@ -963,6 +968,7 @@ impl Actor {
             manifest,
             &layers,
             capture.cloned(),
+            self.precopy.clone(),
         )?;
         let existing_count = plan.existing.len();
         self.copying = Some(Copying {
@@ -983,40 +989,15 @@ fn publish_capture(
     disks: BTreeMap<String, File>,
     verified_disks: &BTreeMap<String, VerifiedDigest>,
     cancel: &Cancel,
-) -> Result<(VerifiedStatePoint, u64, bool, Vec<VerifiedDigest>)> {
+    ram: impl FnOnce(&smolvm_checkpoint::store::ChunkedFile) -> Result<File>,
+) -> Result<(VerifiedStatePoint, bool, Vec<VerifiedDigest>)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
-    let prefix = format!("statepoints/{representation}/");
-    let stage = tempfile::Builder::new().prefix(".migrate-point-").tempdir_in(points).map_err(invalid)?;
+    let received = archive.received.as_ref().ok_or_else(|| invalid("live migration requires a verified stream"))?;
     let destination = points.join(representation);
     let existing = destination.exists();
-    let moved = if existing { false } else { stage_received_point(archive, &prefix, manifest, stage.path(), representation)? };
-    let mut copied = 0;
-    if !existing && !moved {
-        for (member, bytes) in manifest.members.iter().filter(|(name, _)| !name.starts_with("blocks/")) {
-            cancel.check().map_err(invalid)?;
-            let path = member.strip_prefix(&prefix).ok_or_else(|| invalid("unexpected migration StatePoint member"))?;
-            // The backup member reader validates every relative component and
-            // refuses symlinks. Check it before creating the destination path.
-            let source = backup_closure::open_member(&archive.directory, member).map_err(invalid)?;
-            let target = stage.path().join(representation).join(path);
-            fs::create_dir_all(target.parent().ok_or_else(|| invalid("missing StatePoint member directory"))?).map_err(invalid)?;
-            let output = OpenOptions::new().write(true).create_new(true).mode(0o400).open(target).map_err(invalid)?;
-            if source.metadata().map_err(invalid)?.len() != *bytes {
-                return Err(invalid("StatePoint member length changed"));
-            }
-            crate::admission::require_storage_write(&output, *bytes)?;
-            // The StatePoint reader verifies the manifest, exact chunk digests,
-            // checkpoint, RAM, and immutable disk hashes before catalog publication.
-            let mut source = cancel.reader(source.take(bytes.saturating_add(1)));
-            if io::copy(&mut source, &mut &output).map_err(invalid)? != *bytes {
-                return Err(invalid("StatePoint member changed during transfer"));
-            }
-            copied += *bytes;
-            output.sync_all().map_err(invalid)?;
-        }
-    }
-    let root = if existing { points } else { stage.path() };
+    let arriving = received.path().join("statepoints");
+    let root = if existing { points } else { &arriving };
     let stored = statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
         .map_err(invalid)?;
     let manifest_digest = stored.digest().map_err(invalid)?;
@@ -1036,61 +1017,30 @@ fn publish_capture(
         file.try_clone().map(|fd| (id.clone(), fd))
     }).collect::<io::Result<_>>().map_err(invalid)?;
     let start = Instant::now();
-    let (checkpoint, ram, computed) = statepoint_store::materialize_in(
-        root,
-        &stored,
-        inputs,
-        stage.path(),
-        Some(cancel),
-        verified_disks,
-        "import",
-    )
-    .map_err(invalid)?;
+    let (checkpoint, ram, computed) = statepoint_store::finish_migration_import(
+        root, &stored, inputs, cancel, verified_disks, ram,
+    )?;
     if statepoint_store::disk_stamps(&disks).map_err(invalid)? != stamps {
         return Err(invalid("immutable StatePoint disk changed during import verification"));
     }
     eprintln!(
-        "resourced statepoint materialized capture={} stage=import duration_us={} disk_bytes={} ram_bytes={}",
+        "resourced statepoint incoming delta capture={} stage=import duration_us={} disk_bytes={} ram_bytes={}",
         item.point.capture_id, start.elapsed().as_micros(),
         stored.disk_hash_bytes(), item.point.memory_bytes().map_err(invalid)?,
     );
     cancel.check().map_err(invalid)?;
     if !existing {
-        let from = stage.path().join(representation);
-        if moved {
-            archive.received.as_ref().expect("moved received StatePoint")
-                .sync_adopted_chunks(&prefix, &from, cancel)?;
-        }
+        let from = arriving.join(representation);
+        received.sync_adopted_chunks(&format!("statepoints/{representation}/"), &from, cancel)?;
         backup_closure::sync_directories(&from).map_err(invalid)?;
         fs::rename(from, &destination).map_err(invalid)?;
         File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;
     }
     Ok((
         VerifiedStatePoint { manifest: stored, manifest_digest, checkpoint, ram, disks: stamps },
-        copied,
-        moved,
+        !existing,
         computed,
     ))
-}
-
-fn stage_received_point(archive: &Archive, prefix: &str, manifest: &Manifest, stage: &Path, representation: &str) -> Result<bool> {
-    let Some(received) = &archive.received else { return Ok(false) };
-    for (member, bytes) in manifest.members.iter().filter(|(name, _)| !name.starts_with("blocks/")) {
-        if !member.starts_with(prefix)
-            || backup_closure::open_member(&archive.directory, member).and_then(|file| file.metadata()).map_err(invalid)?.len() != *bytes
-        {
-            return Err(invalid("received StatePoint differs from its native member list"));
-        }
-    }
-    let parent = received.path().join("statepoints");
-    match fs::rename(parent.join(representation), stage.join(representation)) {
-        Ok(()) => {
-            File::open(parent).and_then(|dir| dir.sync_all()).map_err(invalid)?;
-            Ok(true)
-        }
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => Ok(false),
-        Err(error) => Err(invalid(error)),
-    }
 }
 
 impl Actor {

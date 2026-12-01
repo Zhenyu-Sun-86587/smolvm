@@ -771,6 +771,10 @@ impl Worker {
                     crate::machine_migration::with_operation_change(&self.catalog, request, fault)
                 })
             }
+            "ConfirmMigrationKvm" => {
+                self.require_admin(peer, "confirming a migration KVM requires the Worker administrator")?;
+                crate::migration_preparation::confirm(&self.catalog, request, &self.boot)
+            }
             "MigrationPrecopyRound" => {
                 self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.migration_precopy_round(request, descriptors)

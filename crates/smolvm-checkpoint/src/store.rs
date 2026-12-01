@@ -260,7 +260,7 @@ pub fn verify_compressed_chunk(
     expected_hash: &str,
     compressed: &[u8],
     max_uncompressed: usize,
-) -> io::Result<usize> {
+) -> io::Result<Vec<u8>> {
     if expected_hash.len() != 64
         || !expected_hash
             .bytes()
@@ -284,7 +284,7 @@ pub fn verify_compressed_chunk(
     if digest(&bytes) != expected_hash {
         return Err(invalid("precopy chunk uncompressed digest mismatch"));
     }
-    Ok(bytes.len())
+    Ok(bytes)
 }
 
 /// A capture writes into a private staging directory and publishes it only
@@ -3813,20 +3813,21 @@ pub fn materialize_missing(
 pub struct ChunkedFile {
     objects: std::path::PathBuf,
     file: StoredFile,
+    bundle: String,
 }
 
 impl ChunkedFile {
     /// The file at index path `path` of the stored checkpoint at `directory`.
     pub fn open(directory: &Path, path: &str) -> io::Result<Self> {
-        let file = read_index(directory)?
-            .files
-            .into_iter()
-            .find(|file| file.path == path)
+        let index = read_index(directory)?;
+        let file = index.files.into_iter().find(|file| file.path == path)
             .ok_or_else(|| invalid("the checkpoint has no such file"))?;
-        Ok(Self {
-            objects: directory.join("objects"),
-            file,
-        })
+        Ok(Self { objects: directory.join("objects"), file, bundle: index.manifest.digest })
+    }
+
+    /// Bundle digest pinned by this object's verified index.
+    pub fn bundle(&self) -> &str {
+        &self.bundle
     }
 
     /// The file's size in bytes.
@@ -3842,6 +3843,31 @@ impl ChunkedFile {
     /// How many chunks the file has.
     pub fn chunks(&self) -> usize {
         self.file.chunks.len()
+    }
+
+    /// Expected digests in byte-offset order, with holes represented by None.
+    pub fn hashes(&self) -> &[Option<String>] {
+        &self.file.chunks
+    }
+
+    /// Decode only differing chunks with the store's existing worker budget.
+    pub fn apply_changes(
+        &self,
+        have: &[Option<String>],
+        check: impl Fn() -> io::Result<()> + Sync,
+        apply: impl Fn(u64, usize, Option<&[u8]>) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
+        if have.len() != self.chunks() {
+            return Err(invalid("incoming chunk layout differs"));
+        }
+        let changes = self.hashes().iter().zip(have).enumerate()
+            .filter_map(|(i, (expected, current))| (expected != current).then_some(i));
+        for_each_parallel(worker_threads(), changes, |i| {
+            check()?;
+            let offset = i as u64 * Self::chunk_size();
+            let length = (self.size() - offset).min(Self::chunk_size()) as usize;
+            apply(offset, length, self.read(i)?.as_deref())
+        })
     }
 
     /// Whether chunk `index` is all zeros, held by no object.

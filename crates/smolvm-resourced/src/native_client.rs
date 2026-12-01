@@ -385,6 +385,13 @@ impl Client<'_> {
     pub fn migration_preparations(&self, serve: &str) -> Result<Vec<crate::migration_preparation::Preparation>, QueryError> {
         self.call("PendingFencedMigrationLaunches", None, None, json!({"serve_instance":serve}))
     }
+    pub fn confirm_migration_kvm(&self, prep: &crate::migration_preparation::Preparation) -> Result<(), QueryError> {
+        let _: Value = self.call("ConfirmMigrationKvm", Some(&ExecutionRef {
+            instance_id: prep.instance_id.clone(), incarnation_id: Some(prep.incarnation_id.clone()),
+            execution_epoch: prep.execution_epoch,
+        }), Some((&prep.operation_id, &prep.request_digest)), empty())?;
+        Ok(())
+    }
     pub fn submit_state_restore(&self, input: &Submission) -> Result<OperationReceipt, QueryError> {
         self.submit_recovered("SubmitManagedStateRestore", input, input.parameters.clone())
     }

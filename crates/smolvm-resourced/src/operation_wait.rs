@@ -36,7 +36,8 @@ fn boundary_attempt(operation: &str) -> String {
 pub(crate) fn migration_cursor(catalog: &Catalog, bundle: &str, instance: &str, operation: &str) -> Result<String> {
     // A migration can have a reserved side before its native operation exists.
     let fields: String = catalog.db.query_row(
-            "SELECT json_array(m.state, o.phase, o.revision, f.stage, p.revision, a.revision, b.phase)
+            "SELECT json_array(m.state, o.phase, o.revision, f.stage, p.revision, a.revision, b.phase,
+                (SELECT result FROM machine_migration_receipts WHERE migration_id=m.migration_id AND step='target_kvm'))
              FROM machine_migrations m
              LEFT JOIN operations o ON o.operation_id=m.native_operation_id
                 AND o.instance_id=m.instance_id AND o.route_id='deep' AND o.bundle_digest=?1
@@ -60,6 +61,7 @@ const DEPENDENTS: &[(&str, &str)] = &[
     ("statepoints", "SELECT operation_id FROM statepoints WHERE rowid=?"),
     ("target_activations", "SELECT operation_id FROM target_activations WHERE rowid=?"),
     ("machine_migrations", "SELECT native_operation_id FROM machine_migrations WHERE rowid=?"),
+    ("machine_migration_receipts", "SELECT m.native_operation_id FROM machine_migration_receipts r JOIN machine_migrations m USING(migration_id) WHERE r.rowid=?"),
     ("bucket_storage_attempts", "SELECT 'bucket/'||attempt_id FROM bucket_storage_attempts WHERE rowid=?"),
     ("lifecycle_protections", "SELECT 'access/'||?"),
     ("lifecycle_decisions", "SELECT 'access/'||p.rowid FROM lifecycle_decisions d JOIN lifecycle_protections p ON p.instance_id=d.instance_id AND p.wake_operation=d.id WHERE d.rowid=?"),

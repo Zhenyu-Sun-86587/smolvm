@@ -37,6 +37,46 @@ struct Boot {
     environment: Option<smolvm_resourced::boot_environment::Delivery>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Preboot {
+    preparation: Preparation,
+    uid: u32,
+    gid: u32,
+    scope: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum BootFrame {
+    Prepare(Preboot),
+    Start(Boot),
+}
+
+const MAX_BOOT: usize = smolvm_resourced::boot_environment::MAX_WIRE_BYTES + 131072;
+
+fn write_boot(mut channel: impl Write, frame: &BootFrame) -> Result<()> {
+    let mut bytes = serde_json::to_vec(frame).map_err(failed)?;
+    if bytes.len() > MAX_BOOT {
+        bytes.fill(0);
+        return Err(failed("oversize boot manifest"));
+    }
+    let result = channel.write_all(&(bytes.len() as u32).to_be_bytes()).and_then(|()| channel.write_all(&bytes));
+    bytes.fill(0);
+    result.map_err(Into::into)
+}
+
+fn read_boot(mut channel: impl Read) -> Result<BootFrame> {
+    let mut length = [0; 4];
+    channel.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > MAX_BOOT {
+        return Err(failed("oversize boot manifest"));
+    }
+    let mut bytes = vec![0; length];
+    let frame = channel.read_exact(&mut bytes).map_err(Error::from).and_then(|()| serde_json::from_slice(&bytes).map_err(failed));
+    bytes.fill(0);
+    frame
+}
+
 const RETRY_UNAVAILABLE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -488,8 +528,10 @@ fn prepare_launch(
     }
     valid_incarnation(&preparation.incarnation_id)?;
     let log = host.logs.join(format!("{}.log", preparation.incarnation_id));
+    let work = host.namespace.join(&preparation.incarnation_id);
+    let (uid, gid) = prepare_workdir(&work, &host.logs.join(&preparation.incarnation_id))?;
     let mut child = spawn_scoped(&preparation.operation_id, &preparation.machine_name, &scope,
-        preparation.cpus, preparation.memory_mib, &log)?;
+        preparation.cpus, preparation.memory_mib, &log, true)?;
     let pid_start = match lock.record(child.id() as i32) {
         Ok(start) => start,
         Err(error) => {
@@ -497,6 +539,29 @@ fn prepare_launch(
             return Err(error.into());
         }
     };
+    let preboot = BootFrame::Prepare(Preboot { preparation: preparation.clone(), uid, gid, scope: scope.clone() });
+    let mut stdout = child.stdout.take().ok_or_else(|| failed("lost preparation readiness channel"))?;
+    let result = (|| -> Result<_> {
+        write_boot(child.stdin.as_mut().ok_or_else(|| failed("lost preparation input"))?, &preboot)?;
+        let mut fd = [poll_fd(stdout.as_raw_fd(), libc::POLLIN)];
+        if !poll_until(&mut fd, Some(Instant::now() + Duration::from_secs(10)))? {
+            return Err(failed("target KVM preparation did not report readiness"));
+        }
+        let mut ready = [0];
+        stdout.read_exact(&mut ready)?;
+        if ready != [1] {
+            return Err(failed("invalid target KVM readiness"));
+        }
+        client.confirm_migration_kvm(&preparation).map_err(failed)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        discard_child(&mut child, &preparation.machine_name, &scope);
+        lock.clear()?;
+        return Err(error);
+    }
+    let log = OpenOptions::new().append(true).custom_flags(libc::O_NOFOLLOW).open(log)?;
+    thread::spawn(move || { let _ = std::io::copy(&mut stdout, &mut &log); });
     let parked = ParkedLaunch { preparation, child: Some(child), pid_start };
     tracing::info!(operation_id=%parked.preparation.operation_id, "Fenced migration bootstrap parked");
     // Publish while holding the same launch lock the consumer uses.
@@ -504,7 +569,7 @@ fn prepare_launch(
     Ok(true)
 }
 
-fn spawn_scoped(operation: &str, machine: &str, scope: &str, cpus: u8, memory_mib: u32, log: &Path) -> Result<Child> {
+fn spawn_scoped(operation: &str, machine: &str, scope: &str, cpus: u8, memory_mib: u32, log: &Path, prepare: bool) -> Result<Child> {
     let file = OpenOptions::new()
         .append(true)
         .create(true)
@@ -514,7 +579,7 @@ fn spawn_scoped(operation: &str, machine: &str, scope: &str, cpus: u8, memory_mi
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("_boot-managed")
         .stdin(Stdio::piped())
-        .stdout(file.try_clone()?)
+        .stdout(if prepare { Stdio::piped() } else { Stdio::from(file.try_clone()?) })
         .stderr(file)
         .env("SMOLVM_FORKABLE", "1");
     for (key, _) in std::env::vars_os() {
@@ -609,6 +674,8 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
             machine_name: machine.clone(),
             cpus: plan.machine.cpus,
             memory_mib: plan.machine.memory_mib,
+            ram_path: parked.preparation.ram_path.clone(),
+            ram_regions: parked.preparation.ram_regions.clone(),
         };
         if parked.preparation == candidate && systemd_scope::verify_managed_adoption(&scope, &mut child).is_ok() {
             tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
@@ -637,7 +704,7 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
         // has only stdio until both scope placement and the Worker are ready.
         thread::scope(|threads| -> Result<_> {
             let spawn = threads.spawn(|| spawn_scoped(&launch.operation_id, machine, &scope,
-                plan.machine.cpus, plan.machine.memory_mib, &log));
+                plan.machine.cpus, plan.machine.memory_mib, &log, false));
             let assets = prepare();
             Ok((spawn.join().expect("managed bootstrap thread")?, assets))
         })?
@@ -676,11 +743,7 @@ fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepar
                 None
             },
         };
-        let mut body = serde_json::to_vec(&boot).map_err(failed)?;
-        let result = proc.stdin.take().ok_or_else(|| failed("lost launch channel"))
-            .and_then(|mut channel| channel.write_all(&body).map_err(Into::into));
-        body.fill(0);
-        result?;
+        write_boot(proc.stdin.take().ok_or_else(|| failed("lost launch channel"))?, &BootFrame::Start(boot))?;
         Ok(())
     })();
     if let Err(error) = startup {
@@ -745,19 +808,45 @@ fn repair_empty_scope(machine: &str, scope: &str) {
 
 /// Internal VMM entry point. The parent sends the permit after systemd adopts this PID.
 pub fn boot() -> Result<()> {
-    // A prepared bootstrap may wait here while the source is still running.
-    // Its private stdin pipe and log streams are the only inherited handles it
-    // needs until the validated launch supplies scoped resources.
     process::close_inherited_fds_from(3);
-    let mut msg = Vec::new();
-    const MAX_BOOT: usize = smolvm_resourced::boot_environment::MAX_WIRE_BYTES + 131072;
-    std::io::stdin().take(MAX_BOOT as u64 + 1).read_to_end(&mut msg)?;
-    if msg.len() > MAX_BOOT {
-        return Err(failed("oversize boot manifest"));
+    let mut stdin = std::io::stdin().lock();
+    let initial = read_boot(&mut stdin)?;
+    let lib_dir = std::env::current_exe()?
+        .parent().ok_or_else(|| failed("missing installed bundle"))?.join("lib");
+    // The same nonroot process owns the KVM memslots throughout precopy.
+    let pagemap = File::open("/proc/self/pagemap")?;
+    std::env::set_var("KRUN_PAGEMAP_FD", pagemap.as_raw_fd().to_string());
+    let (mut boot, preboot) = match initial {
+        BootFrame::Start(boot) => (boot, None),
+        BootFrame::Prepare(preboot) => {
+            systemd_scope::verify_boot_scope(&preboot.scope)?;
+            let ram = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
+                .open(&preboot.preparation.ram_path)?;
+            process::drop_privileges(preboot.uid, preboot.gid).map_err(failed)?;
+            let k = unsafe { KrunFunctions::load_managed(&lib_dir) }.map_err(failed)?;
+            let ctx = create_context(&k)?;
+            let layout = serde_json::to_vec(&preboot.preparation.ram_regions).map_err(failed)?;
+            k.prepare_incoming_migration(ctx, preboot.preparation.cpus, ram.as_raw_fd(), &layout).map_err(failed)?;
+            std::io::stdout().lock().write_all(&[1])?;
+            std::io::stdout().lock().flush()?;
+            let BootFrame::Start(boot) = read_boot(&mut stdin)? else {
+                return Err(failed("duplicate target preparation frame"));
+            };
+            if boot.uid != preboot.uid || boot.gid != preboot.gid || boot.scope != preboot.scope ||
+                boot.plan.launch.operation_id != preboot.preparation.operation_id ||
+                boot.plan.launch.request_digest != preboot.preparation.request_digest ||
+                boot.plan.launch.execution.instance_id != preboot.preparation.instance_id ||
+                boot.plan.launch.execution.incarnation_id.as_deref() != Some(&preboot.preparation.incarnation_id) ||
+                boot.plan.launch.execution.execution_epoch != preboot.preparation.execution_epoch {
+                return Err(failed("launch differs from the prepared target KVM"));
+            }
+            (boot, Some((k, ctx)))
+        }
+    };
+    drop(stdin);
+    if boot.plan.launch.operation_id.starts_with("migration-target-") && boot.plan.restore.is_some() && preboot.is_none() {
+        return Err(failed("live migration target lacks prepared KVM"));
     }
-    let parsed = serde_json::from_slice(&msg).map_err(|_| failed("invalid boot manifest"));
-    msg.fill(0);
-    let mut boot: Boot = parsed?;
     let delivery = match (boot.plan.boot_environment.as_ref(), boot.environment.take()) {
         (Some(attempt), Some(delivery)) if attempt.revision == delivery.revision && !attempt.expired() => Some(delivery),
         (None, None) => None,
@@ -766,23 +855,17 @@ pub fn boot() -> Result<()> {
     if boot.uid == 0 || boot.gid == 0 {
         return Err(failed("per-VM identity required"));
     }
-    systemd_scope::verify_boot_scope(&boot.scope)?;
+    if preboot.is_none() {
+        systemd_scope::verify_boot_scope(&boot.scope)?;
+    }
     if let Err(error) = process::set_own_oom_score_adj(500) {
         tracing::warn!(%error, "could not set the managed VMM OOM score");
     }
-    // Guest RAM overlays need this VMM's own page map to capture private pages
-    // on a recursive fork. Open it before dropping the execution identity.
-    let pagemap = File::open("/proc/self/pagemap")?;
-    std::env::set_var("KRUN_PAGEMAP_FD", pagemap.as_raw_fd().to_string());
     let null = File::open("/dev/null")?;
     if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     drop(null);
-    let lib_dir = std::env::current_exe()?
-        .parent()
-        .ok_or_else(|| failed("missing installed bundle"))?
-        .join("lib");
     let work = boot
         .control
         .parent()
@@ -802,7 +885,8 @@ pub fn boot() -> Result<()> {
         execution_epoch: launch.execution.execution_epoch, attachment_id,
     });
     let kernel = boot.plan.machine.kernel_cow();
-    let mut imported = None;
+    let already_scoped = preboot.is_some();
+    let mut imported = preboot;
     if let Some(restore) = boot.plan.restore.as_ref().filter(|_| kernel) {
         if restore.durable.is_some() {
             return Err(failed("a durable checkpoint must use its portable RAM reader"));
@@ -818,7 +902,7 @@ pub fn boot() -> Result<()> {
         tracing::info!(operation_id=%boot.plan.launch.operation_id, duration_us=start.elapsed().as_micros(),
             "Kernel CoW target RAM imported");
         imported = Some((k, ctx));
-    } else {
+    } else if !already_scoped {
         process::drop_privileges(boot.uid, boot.gid).map_err(failed)?;
     }
     if std::env::var("SMOLVM_LANDLOCK").as_deref() == Ok("enforce") {

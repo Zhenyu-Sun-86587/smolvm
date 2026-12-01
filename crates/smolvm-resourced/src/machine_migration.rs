@@ -1156,15 +1156,16 @@ fn hold_source(
 
 fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
     let (execution, plan) = source_plan(catalog, input)?;
-    if input.endpoint().execution.incarnation_id.is_some() {
+    let inventory = if input.endpoint().execution.incarnation_id.is_some() {
         if execution.phase != "registered" || execution.host_boot_id != boot {
             return Err(fenced("source execution is unavailable"));
         }
-        let endpoint = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
-        if !endpoint.inventory()?.target_event_v1 {
-            return Err(unsupported("source VMM does not support the target event ABI"));
+        let inventory = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?.inventory()?;
+        if !inventory.target_event_v1 || input.ticket().mode == "live" && inventory.ram_regions.is_empty() {
+            return Err(unsupported("source VMM does not support the incoming KVM ABI"));
         }
-    }
+        Some(inventory)
+    } else { None };
     let profile = if input.ticket().mode == "live" {
         if plan.machine.live_compute_growth {
             return Err(unsupported(
@@ -1196,13 +1197,8 @@ fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
     } else {
         None
     };
-    let precopy_cap = if input.ticket().mode == "live"
-        && input.endpoint().execution.incarnation_id.is_some()
-    {
-        precopy::inspect_source_capability(catalog, &execution.incarnation_id, boot)
-    } else {
-        None
-    };
+    let live_inventory = inventory.as_ref().filter(|_| input.ticket().mode == "live");
+    let precopy_cap = live_inventory.and_then(precopy::inspect_source_capability);
     make_receipt(
         input,
         json!({"details":{"profile":profile,
@@ -1210,7 +1206,7 @@ fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
         "product_volumes":product_volumes,"reversible_network":attachment.is_some(),
         "source_attachment":attachment, "historical_network":history,
         "network_topology":plan.machine.network,"prewarm_template_root":root,
-        "precopy_ram_v1":precopy_cap}}),
+        "ram_regions":live_inventory.map(|inventory| &inventory.ram_regions), "precopy_ram_v1":precopy_cap}}),
     )
 }
 
@@ -1288,6 +1284,7 @@ fn preflight_target(
     input: &Input,
     boot: &str,
     network: &mut NetworkRuntime,
+    precopy: &precopy::TargetPrecopyStore,
 ) -> Result<Value> {
     let checked = preflight(catalog, input, boot, network)?;
     if input.ticket().mode != "live" {
@@ -1295,6 +1292,32 @@ fn preflight_target(
     }
     let source = input.request.hold.as_ref().unwrap();
     let endpoint = input.endpoint();
+    let ram_regions: Vec<crate::native_control::VmmPrecopyRegion> =
+        serde_json::from_value(source["details"]["ram_regions"].clone()).map_err(|_| unsupported("source does not expose exact incoming RAM geometry"))?;
+    let mut end = 0;
+    let mut bytes = 0u64;
+    for region in &ram_regions {
+        if region.gpa < end || region.length == 0 || region.gpa % 4096 != 0 || region.length % 4096 != 0 {
+            return Err(fenced("incoming RAM regions are not aligned and disjoint"));
+        }
+        end = region.gpa.checked_add(region.length).ok_or_else(|| Fault::invalid("RAM geometry overflow"))?;
+        bytes = bytes.checked_add(region.length).ok_or_else(|| Fault::invalid("RAM geometry overflow"))?;
+    }
+    let memory_mib = source["details"]["memory_mib"].as_u64().and_then(|size| u32::try_from(size).ok())
+        .filter(|size| *size >= 64).ok_or_else(|| Fault::invalid("invalid source memory size"))?;
+    // Native block boot includes a sparse 512 MiB bootstrap virtio-fs window.
+    const BOOTSTRAP_DAX_BYTES: u64 = 1 << 29;
+    if ram_regions.is_empty() || ram_regions.len() > 32 ||
+        bytes > crate::admission::capture_storage(u64::from(memory_mib)) + BOOTSTRAP_DAX_BYTES {
+        return Err(fenced("incoming RAM exceeds the authorized memory geometry"));
+    }
+    reserve(catalog, input)?;
+    if let Some(spec) = serde_json::from_value(source["details"]["network_topology"].clone())
+        .map_err(|_| Fault::invalid("invalid source network topology"))?
+    {
+        network.prewarm_migration_router(catalog, &spec)?;
+    }
+    prewarm::reserve_budget(catalog, input, source)?;
     let environment = crate::migration_preparation::Preparation {
         operation_id: input.op(),
         request_digest: input.ticket_digest.clone(),
@@ -1304,20 +1327,15 @@ fn preflight_target(
         machine_name: endpoint.runtime_name.clone(),
         cpus: source["details"]["vcpus"].as_u64().and_then(|count| count.try_into().ok())
             .filter(|count| *count > 0).ok_or_else(|| Fault::invalid("invalid source CPU count"))?,
-        memory_mib: source["details"]["memory_mib"].as_u64().and_then(|size| size.try_into().ok())
-            .filter(|size| *size >= 64).ok_or_else(|| Fault::invalid("invalid source memory size"))?,
+        memory_mib,
+        ram_path: precopy.reserve_ram(&input.ticket().id, bytes)?,
+        ram_regions,
     };
-    reserve(catalog, input)?;
-    if let Some(spec) = serde_json::from_value(source["details"]["network_topology"].clone())
-        .map_err(|_| Fault::invalid("invalid source network topology"))?
-    {
-        network.prewarm_migration_router(catalog, &spec)?;
-    }
-    prewarm::reserve_budget(catalog, input, source)?;
     let mut details = checked["details"].clone();
     details["source_proof"] = source["proof"].clone();
     details["fenced_launch_preparation"] = json!(environment);
-    remember(catalog, input, "reserved", json!({"details": details}))
+    remember(catalog, input, "reserved", json!({"details": details}))?;
+    Err(pending("waiting for the target KVM to register its stopped memory"))
 }
 
 fn import_spec(input: &Input, id: &str) -> Result<Value> {
@@ -1579,6 +1597,7 @@ fn prepare_target(
         request.fd_table = wire.fd_table.clone();
         let capture = if live {
             Some(crate::disk_closure_import::MigrationCapture {
+                migration_id: input.ticket().id.clone(),
                 points: points.directory().to_owned(),
                 capture_id: hold["capture_id"]
                     .as_str()
@@ -2563,6 +2582,14 @@ impl crate::worker::Worker {
                     if result["details"]["source_proof"] != proof {
                         return Err(fenced("preflight replay changed the original source inspection"));
                     }
+                    if phase == "reserved" && (!self.precopy_target.has_ram(&input.ticket().id) ||
+                        !crate::migration_preparation::ready(&self.catalog, &input.ticket().id, &self.boot)?) {
+                        return if self.precopy_target.has_ram(&input.ticket().id) {
+                            Err(pending("waiting for the target KVM to register its stopped memory"))
+                        } else {
+                            Err(Fault::new("E_CAPTURE_LOST", "target Worker lost incoming RAM"))
+                        };
+                    }
                 }
                 "prewarm_target" => prewarm::replay(&input, &result)?,
                 "activate_target" | "finalize_source" | "finalize_target" => {
@@ -2630,7 +2657,7 @@ impl crate::worker::Worker {
         match (step, phase.as_str()) {
             ("inspect_source", "new") => inspect(&mut self.catalog, &input, &self.boot),
             ("preflight_target", "new" | "reserved") => {
-                preflight_target(&mut self.catalog, &input, &self.boot, &mut self.network)
+                preflight_target(&mut self.catalog, &input, &self.boot, &mut self.network, &self.precopy_target)
             }
             ("prewarm_target", "new" | "reserved") => prewarm::target(
                 &mut self.catalog,
@@ -3351,6 +3378,7 @@ mod tests {
             incarnation_id: endpoint.execution.incarnation_id.clone().unwrap(),
             execution_epoch: endpoint.execution.execution_epoch,
             machine_name: endpoint.runtime_name.clone(), cpus: 1, memory_mib: 256,
+            ram_path: directory.path().join("memory.raw"), ram_regions: Vec::new(),
         };
         reserve(&catalog, &input).unwrap();
         catalog.db.execute(

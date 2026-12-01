@@ -14,7 +14,6 @@
 //!   any miss so Controller retries full transfer cleanly).
 
 use super::{Input, fenced, source_plan, state};
-use crate::catalog::Catalog;
 use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
 use crate::native_control::{Endpoint as NativeEndpoint, VmmPrecopyRegion};
 use crate::statepoint_capture::PrecopyFinal;
@@ -25,10 +24,10 @@ use sha2::{Digest, Sha256};
 use smolvm_checkpoint::store::{self as checkpoint_store, CHUNK_SIZE};
 use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -84,7 +83,6 @@ struct ActiveSourcePrecopy {
     total_chunks: usize,
     round: u32,
     chunks: Vec<Option<String>>,
-    sent_hashes: BTreeSet<String>,
     tainted: bool,
 }
 
@@ -194,6 +192,21 @@ struct VerifiedTargetChunk {
 #[derive(Default)]
 struct TargetPrecopyInner {
     by_migration: BTreeMap<String, BTreeMap<String, VerifiedTargetChunk>>,
+    ram: BTreeMap<String, IncomingRam>,
+}
+
+struct IncomingRam {
+    file: File,
+    hashes: Vec<Option<String>>,
+    bytes: u64,
+    sealed: bool,
+    stamp: DiskStamp,
+}
+
+impl IncomingRam {
+    fn chunk_len(&self, index: usize) -> Option<usize> {
+        (index < self.hashes.len()).then(|| (self.bytes - index as u64 * CHUNK_SIZE as u64).min(CHUNK_SIZE as u64) as usize)
+    }
 }
 
 /// Target-side migration-scoped store of verified precopy chunks.
@@ -216,12 +229,67 @@ impl TargetPrecopyStore {
         })
     }
 
+    pub(crate) fn has_ram(&self, migration: &str) -> bool {
+        self.inner.lock().unwrap().ram.contains_key(migration)
+    }
+
+    pub(crate) fn reserve_ram(&self, migration: &str, bytes: u64) -> Result<PathBuf> {
+        let path = self.root.join(migration).join("memory.raw");
+        let mut state = self.inner.lock().unwrap();
+        if let Some(ram) = state.ram.get(migration) {
+            return if ram.bytes == bytes { Ok(path) } else { Err(precopy_invalid("target RAM geometry changed")) };
+        }
+        fs::create_dir_all(path.parent().unwrap()).map_err(precopy_invalid)?;
+        let file = OpenOptions::new().read(true).write(true).create_new(true)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(precopy_invalid)?;
+        file.set_len(bytes).map_err(precopy_invalid)?;
+        let stamp = statepoint_store::file_stamp(&file).map_err(precopy_invalid)?;
+        state.ram.insert(migration.into(), IncomingRam {
+            file, bytes, stamp, hashes: vec![None; bytes.div_ceil(CHUNK_SIZE as u64) as usize], sealed: false,
+        });
+        Ok(path)
+    }
+
+    pub(crate) fn finish_ram(
+        &self, migration: &str, index: &checkpoint_store::ChunkedFile,
+        cancel: &crate::bulk_work::Cancel,
+    ) -> Result<File> {
+        let mut state = self.inner.lock().unwrap();
+        let ram = state.ram.get_mut(migration).ok_or_else(|| precopy_invalid("missing prepared target RAM"))?;
+        if statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)? != ram.stamp ||
+            ram.bytes != index.size() || ram.hashes.len() != index.chunks() {
+            return Err(precopy_invalid("incoming RAM index differs from the target geometry"));
+        }
+        if ram.sealed && ram.hashes != index.hashes() {
+            return Err(precopy_invalid("sealed target RAM differs from the final index"));
+        }
+        let bytes = index.hashes().iter().zip(&ram.hashes)
+            .filter(|(wanted, have)| wanted.is_some() && wanted != have).count() as u64 * CHUNK_SIZE as u64;
+        if bytes != 0 {
+            crate::admission::require_storage_write(&ram.file, bytes)?;
+        }
+        index.apply_changes(&ram.hashes, || cancel.check(), |offset, length, data| {
+            match data {
+                Some(bytes) => ram.file.write_all_at(bytes, offset),
+                None if unsafe { libc::fallocate(ram.file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset as i64, length as i64) } != 0 => Err(io::Error::last_os_error()),
+                None => Ok(()),
+            }
+        }).map_err(precopy_invalid)?;
+        ram.hashes.clone_from_slice(index.hashes());
+        ram.file.sync_data().map_err(precopy_invalid)?;
+        ram.stamp = statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)?;
+        ram.sealed = true;
+        File::open(format!("/proc/self/fd/{}", ram.file.as_raw_fd())).map_err(precopy_invalid)
+    }
+
     pub(crate) fn remove(&self, migration_id: &str) {
         if !valid_id(migration_id) {
             return;
         }
         if let Ok(mut guard) = self.inner.lock() {
             guard.by_migration.remove(migration_id);
+            guard.ram.remove(migration_id);
         }
         let dir = self.root.join(migration_id);
         if dir.exists() {
@@ -236,6 +304,7 @@ impl TargetPrecopyStore {
         compressed: &[u8],
         compressed_digest: &str,
         max_uncompressed: usize,
+        indices: &[usize],
     ) -> Result<bool> {
         if !valid_id(migration_id) || !valid_chunk_hash(hash) || !valid_digest(compressed_digest) {
             return Err(precopy_invalid("invalid precopy chunk scope or digest"));
@@ -245,9 +314,8 @@ impl TargetPrecopyStore {
                 "precopy chunk compressed digest differs from stream header",
             ));
         }
-        let _uncompressed_len =
-            checkpoint_store::verify_compressed_chunk(hash, compressed, max_uncompressed)
-                .map_err(precopy_invalid)?;
+        let raw = checkpoint_store::verify_compressed_chunk(hash, compressed, max_uncompressed)
+            .map_err(precopy_invalid)?;
 
         let dir = self.root.join(migration_id);
         fs::create_dir_all(&dir).map_err(precopy_invalid)?;
@@ -286,6 +354,22 @@ impl TargetPrecopyStore {
         };
 
         let mut guard = self.inner.lock().unwrap();
+        if !indices.is_empty() {
+            let ram = guard.ram.get_mut(migration_id).ok_or_else(|| precopy_invalid("missing prepared target RAM"))?;
+            if ram.sealed || statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)? != ram.stamp ||
+                indices.iter().any(|&slot| ram.chunk_len(slot) != Some(raw.len())) {
+                return Err(precopy_invalid("ram chunk is outside the open target geometry"));
+            }
+            for &slot in indices {
+                if ram.hashes[slot].as_deref() == Some(hash) {
+                    continue;
+                }
+                crate::admission::require_storage_write(&ram.file, raw.len() as u64)?;
+                ram.file.write_all_at(&raw, slot as u64 * CHUNK_SIZE as u64).map_err(precopy_invalid)?;
+                ram.hashes[slot] = Some(hash.to_owned());
+            }
+            ram.stamp = statepoint_store::file_stamp(&ram.file).map_err(precopy_invalid)?;
+        }
         let map = guard
             .by_migration
             .entry(migration_id.to_owned())
@@ -465,6 +549,7 @@ pub(crate) struct PrecopyStreamChunk {
     pub compressed_bytes: u64,
     pub compressed_digest: String,
     pub uncompressed_bytes: usize,
+    pub indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -637,16 +722,12 @@ fn spawn_stream_writer(
 
 /// Inspect whether the live Source VMM supports x86_64 KVM bitmap precopy.
 pub(super) fn inspect_source_capability(
-    catalog: &Catalog,
-    incarnation_id: &str,
-    boot: &str,
+    inventory: &crate::native_control::Inventory,
 ) -> Option<Value> {
     if std::env::var_os("SMOLVM_DISABLE_MIGRATION_PRECOPY").is_some() {
         return None;
     }
-    let endpoint = NativeEndpoint::load(&catalog.db, incarnation_id, boot).ok()?;
-    let inventory = endpoint.inventory().ok()?;
-    let cov = inventory.ram_precopy_dirty_epoch_v1?;
+    let cov = inventory.ram_precopy_dirty_epoch_v1.as_ref()?;
     if !cov.supported || !cov.manual_protect_available {
         return Some(json!({
             "supported": false,
@@ -732,7 +813,6 @@ impl crate::worker::Worker {
                 total_chunks: started.total_chunks,
                 round: 0,
                 chunks: vec![None; started.total_chunks],
-                sent_hashes: BTreeSet::new(),
                 tainted: false,
             });
         }
@@ -825,31 +905,26 @@ impl crate::worker::Worker {
             }
         }
 
-        // Deduplicate identical hashes both within this round and across earlier rounds.
-        let mut wire_chunks = Vec::new();
+        let mut wire_chunks: Vec<PrecopyStreamChunk> = Vec::new();
         let mut wire_payloads = Vec::new();
+        let mut slots = BTreeMap::new();
         for (idx, cached, uncompressed_len) in compressed_items {
-            match cached {
-                None => {
-                    if idx < active.chunks.len() {
-                        active.chunks[idx] = None;
-                    }
+            active.chunks[idx] = cached.as_ref().map(|(hash, _)| hash.clone());
+            if let Some((hash, compressed)) = cached {
+                if let Some(&slot) = slots.get(&hash) {
+                    let chunk: &mut PrecopyStreamChunk = &mut wire_chunks[slot];
+                    chunk.indices.push(idx);
+                    continue;
                 }
-                Some((hash, compressed)) => {
-                    if idx < active.chunks.len() {
-                        active.chunks[idx] = Some(hash.clone());
-                    }
-                    if active.sent_hashes.insert(hash.clone()) {
-                        let compressed_digest = sha256_prefixed(&compressed);
-                        wire_chunks.push(PrecopyStreamChunk {
-                            hash,
-                            compressed_bytes: compressed.len() as u64,
-                            compressed_digest,
-                            uncompressed_bytes: uncompressed_len,
-                        });
-                        wire_payloads.push(compressed);
-                    }
-                }
+                slots.insert(hash.clone(), wire_chunks.len());
+                wire_chunks.push(PrecopyStreamChunk {
+                    hash,
+                    compressed_bytes: compressed.len() as u64,
+                    compressed_digest: sha256_prefixed(&compressed),
+                    uncompressed_bytes: uncompressed_len,
+                    indices: vec![idx],
+                });
+                wire_payloads.push(compressed);
             }
         }
         active.round = input.round;
@@ -925,8 +1000,9 @@ impl crate::worker::Worker {
                 "invalid target precopy receive scope or descriptor",
             ));
         }
-        if !matches!(state(&self.catalog, &input)?, Some((phase, None)) if phase == "reserved") {
-            return Err(fenced("target migration has no open precopy reservation"));
+        if !matches!(state(&self.catalog, &input)?, Some((phase, None)) if phase == "reserved")
+            || !crate::migration_preparation::ready(&self.catalog, &ticket.id, &self.boot)? {
+            return Err(fenced("target migration has no prepared KVM and open precopy reservation"));
         }
         let mut stream = unix_stream_from_fd(descriptors.into_iter().next().unwrap())?;
         let mut prefix = [0u8; 4];
@@ -952,8 +1028,10 @@ impl crate::worker::Worker {
         let mut wire_bytes = 0u64;
         let mut raw_chunks: Vec<(&PrecopyStreamChunk, Vec<u8>)> =
             Vec::with_capacity(header.chunks.len());
+        let mut indices = BTreeSet::new();
         for chunk in &header.chunks {
-            if chunk.compressed_bytes == 0
+            if chunk.indices.is_empty() || chunk.indices.iter().any(|&idx| idx >= header.total_chunks || !indices.insert(idx))
+                || chunk.compressed_bytes == 0
                 || chunk.compressed_bytes > (CHUNK_SIZE + 128 * 1024) as u64
                 || chunk.uncompressed_bytes == 0
                 || chunk.uncompressed_bytes > CHUNK_SIZE
@@ -990,6 +1068,7 @@ impl crate::worker::Worker {
                             buf,
                             &chunk.compressed_digest,
                             chunk.uncompressed_bytes,
+                            &chunk.indices,
                         )
                         .map(|ins| (ins, chunk.compressed_bytes));
                     results[pos] = Some(res);
@@ -1014,6 +1093,7 @@ impl crate::worker::Worker {
                                     buf,
                                     &chunk.compressed_digest,
                                     chunk.uncompressed_bytes,
+                                    &chunk.indices,
                                 )
                                 .map(|ins| (ins, chunk.compressed_bytes));
                             results_ref.lock().unwrap()[pos] = Some(res);
@@ -1030,9 +1110,6 @@ impl crate::worker::Worker {
             }
         }
         let verify_us = verify_start.elapsed().as_micros() as u64;
-        if header.tainted {
-            self.precopy_target.remove(&ticket.id);
-        }
         eprintln!(
             "resourced precopy target migration={} round={} tainted={} chunks={} stored={} wire_bytes={} verify_us={}",
             ticket.id,
@@ -1134,7 +1211,7 @@ mod tests {
         let bad_digest = sha256_prefixed(b"wrong");
         assert!(
             store
-                .store_verified("mig-1", &hash, &compressed, &bad_digest, CHUNK_SIZE)
+                .store_verified("mig-1", &hash, &compressed, &bad_digest, CHUNK_SIZE, &[])
                 .is_err()
         );
 
@@ -1142,14 +1219,14 @@ mod tests {
         let wrong_hash = "0".repeat(64);
         assert!(
             store
-                .store_verified("mig-1", &wrong_hash, &compressed, &comp_digest, CHUNK_SIZE)
+                .store_verified("mig-1", &wrong_hash, &compressed, &comp_digest, CHUNK_SIZE, &[])
                 .is_err()
         );
 
         // Valid chunk stores and queries cleanly.
         assert!(
             store
-                .store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE)
+                .store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[])
                 .unwrap()
         );
         let valid = store.query_valid("mig-1");

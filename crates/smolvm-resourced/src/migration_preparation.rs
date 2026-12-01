@@ -25,6 +25,8 @@ pub struct Preparation {
     pub machine_name: String,
     pub cpus: u8,
     pub memory_mib: u32,
+    pub ram_path: PathBuf,
+    pub ram_regions: Vec<crate::native_control::VmmPrecopyRegion>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +90,47 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn confirm(catalog: &Catalog, request: &crate::ipc::Request, boot: &str) -> Result<serde_json::Value> {
+    let (id, digest) = request.operation()?;
+    let (_, bundle, expected) = request.scope()?;
+    let plan = lookup(catalog, id)?.ok_or_else(|| Fault::invalid("no prepared migration target"))?;
+    if plan.request_digest != digest || plan.instance_id != expected.instance_id ||
+        Some(&plan.incarnation_id) != expected.incarnation_id.as_ref() || plan.execution_epoch != expected.execution_epoch {
+        return Err(Fault::invalid("incoming KVM confirmation differs from the exact target"));
+    }
+    let serve = managed::serve_id(&plan.instance_id, &plan.machine_name)?;
+    let marker = Path::new(ROOT).join(&serve).join(id);
+    let process = read_process(&marker).map_err(Fault::host_io)?
+        .ok_or_else(|| Fault::invalid("prepared KVM is missing"))?;
+    let (start, pidfd) = worker::observe_pid(process.pid)?;
+    if process.boot != boot || start != process.start ||
+        !worker_scope::contains_process(process.pid, &serve, &plan.machine_name).map_err(Fault::host_io)? {
+        return Err(Fault::invalid("prepared KVM has left its scope"));
+    }
+    worker::verify_executable(process.pid, start, &pidfd, &catalog.bundle(bundle)?)?;
+    let record = serde_json::to_string(&process).map_err(|error| Fault::invalid(error.to_string()))?;
+    if catalog.db.execute("INSERT OR REPLACE INTO machine_migration_receipts
+        SELECT migration_id,'target_kvm',?1 FROM machine_migrations WHERE native_operation_id=?2
+        AND side='target' AND state='reserved' AND decision_json IS NULL
+        AND json_extract(ticket_json,'$.target.bundle_digest')=?3",
+        params![record, id, bundle])? != 1 {
+        return Err(Fault::invalid("target KVM reservation closed"));
+    }
+    Ok(serde_json::json!({}))
+}
+
+pub(crate) fn ready(catalog: &Catalog, migration: &str, boot: &str) -> Result<bool> {
+    let record: Option<String> = catalog.db.query_row(
+        "SELECT result FROM machine_migration_receipts WHERE migration_id=? AND step='target_kvm'", [migration], |r| r.get(0),
+    ).optional()?;
+    let Some(record) = record else { return Ok(false) };
+    let process: Process = serde_json::from_str(&record).map_err(|error| Fault::invalid(error.to_string()))?;
+    if process.boot != boot || worker::recorded_process_exited(process.pid, process.start).map_err(Fault::host_io)? {
+        return Err(Fault::new("E_CAPTURE_LOST", "prepared migration KVM exited"));
+    }
+    Ok(true)
+}
+
 impl PreparationLock {
     pub fn record(&self, pid: i32) -> io::Result<i64> {
         let process = Process {
@@ -121,17 +164,17 @@ impl PreparationLock {
     }
 
     fn process(&self) -> io::Result<Option<Process>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.marker)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        Ok(Some(serde_json::from_reader(file.take(1024))?))
+        read_process(&self.marker)
     }
+}
+
+fn read_process(marker: &Path) -> io::Result<Option<Process>> {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(marker) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(serde_json::from_reader(file.take(1024))?))
 }
 
 pub(crate) fn lookup(catalog: &Catalog, operation: &str) -> Result<Option<Preparation>> {
