@@ -1,7 +1,8 @@
 //! Bind an ordinary named deep VMM to the Worker before entering KVM.
+use super::InstalledProfile;
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
-use smolvm_resourced::client::{query_operation, QueryError};
+use smolvm_resourced::client::{fault, query_operation, QueryError};
 use smolvm_resourced::native_client::{Client, ExecutionRef, Launch};
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -14,7 +15,6 @@ use std::time::Duration;
 
 const BOOT_FD: &str = "SMOLVM_DEEP_ENROLL_FD";
 static WORKER: OnceLock<PathBuf> = OnceLock::new();
-static PROFILE: OnceLock<Profile> = OnceLock::new();
 static GUEST_GATE: OnceLock<Option<[u8; 32]>> = OnceLock::new();
 
 fn failed(error: impl ToString) -> Error {
@@ -29,10 +29,7 @@ pub fn configure_native_launch_worker(socket: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn instance_id(name: &str) -> std::result::Result<String, QueryError> {
-    let instance = crate::deep_state::require_instance().map_err(|err| QueryError {
-        code: "E_RESOURCED_UNAVAILABLE".into(),
-        message: err.to_string(),
-    })?;
+    let instance = crate::deep_state::require_instance().map_err(|err| fault("E_RESOURCED_UNAVAILABLE", err))?;
     Ok(smolvm_resourced::managed::machine_id(&instance, name))
 }
 pub(super) fn require_own(instance_id: &str) -> std::result::Result<(), QueryError> {
@@ -43,10 +40,7 @@ pub(super) fn require_own(instance_id: &str) -> std::result::Result<(), QueryErr
     }) {
         Ok(())
     } else {
-        Err(QueryError {
-            code: "E_NOT_FOUND".into(),
-            message: "unknown execution in this Serve".into(),
-        })
+        Err(fault("E_NOT_FOUND", "unknown execution in this Serve"))
     }
 }
 fn nonce() -> Result<String> {
@@ -54,45 +48,30 @@ fn nonce() -> Result<String> {
     getrandom::fill(&mut bytes).map_err(failed)?;
     Ok(hex::encode(bytes))
 }
-struct Profile {
-    bundle: String,
-    executable: String,
-    helper: Option<[u8; 32]>,
-}
-fn profile() -> Result<&'static Profile> {
-    if let Some(p) = PROFILE.get() {
-        return Ok(p);
-    }
-    let (handshake, manifest, hash) = super::installed_profile().map_err(failed)?;
+pub(super) fn helper_digest(
+    manifest: &serde_json::Value,
+) -> std::result::Result<Option<[u8; 32]>, String> {
     let artifacts = manifest["artifacts"]
         .as_array()
-        .ok_or_else(|| failed("missing bundle artifacts"))?;
+        .ok_or("missing bundle artifacts")?;
     let mut helpers = artifacts
         .iter()
         .filter(|a| a["path"] == "guest/identity-helper");
-    let helper = helpers
-        .next()
-        .map(|a| {
-            let hash = a["sha256"]
-                .as_str()
-                .ok_or_else(|| failed("missing identity helper digest"))?;
-            let mut bytes = [0u8; 32];
-            hex::decode_to_slice(hash, &mut bytes).map_err(failed)?;
-            Ok::<_, Error>(bytes)
-        })
-        .transpose()?;
+    let Some(helper) = helpers.next() else {
+        return Ok(None);
+    };
+    let hash = helper["sha256"].as_str().ok_or("missing identity helper digest")?;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(hash, &mut bytes).map_err(|e| e.to_string())?;
     if helpers.next().is_some() {
-        return Err(failed("ambiguous identity helper"));
+        return Err("ambiguous identity helper".into());
     }
-    Ok(PROFILE.get_or_init(|| Profile {
-        bundle: handshake.bundle_digest,
-        executable: format!("sha256:{hash}"),
-        helper,
-    }))
+    Ok(Some(bytes))
 }
 
-pub(super) fn worker_configured() -> bool {
-    WORKER.get().is_some()
+fn profile() -> Result<(&'static InstalledProfile, Option<[u8; 32]>)> {
+    let profile = super::installed_profile().map_err(failed)?;
+    Ok((profile, *profile.helper.as_ref().map_err(failed)?))
 }
 
 pub(super) fn worker_socket() -> Option<&'static Path> {
@@ -100,13 +79,10 @@ pub(super) fn worker_socket() -> Option<&'static Path> {
 }
 
 pub(super) fn verified_client(socket: &Path) -> std::result::Result<Client<'_>, QueryError> {
-    let profile = profile().map_err(|e| QueryError {
-        code: "E_BUNDLE_UNAVAILABLE".into(),
-        message: e.to_string(),
-    })?;
+    let (profile, _) = profile().map_err(|e| fault("E_BUNDLE_UNAVAILABLE", e))?;
     Ok(Client {
         socket,
-        bundle: &profile.bundle,
+        bundle: &profile.handshake.bundle_digest,
     })
 }
 pub(super) fn ensure_binding(
@@ -115,10 +91,7 @@ pub(super) fn ensure_binding(
 ) -> std::result::Result<smolvm_resourced::native_client::Binding, QueryError> {
     match client.binding(instance) {
         Err(e) if e.code == "E_BUNDLE_UNAVAILABLE" => {
-            let profile = profile().map_err(|e| QueryError {
-                code: "E_BUNDLE_UNAVAILABLE".into(),
-                message: e.to_string(),
-            })?;
+            let (profile, _) = profile().map_err(|e| fault("E_BUNDLE_UNAVAILABLE", e))?;
             client.register_bundle(&profile.executable)?;
             client.binding(instance)
         }
@@ -126,9 +99,8 @@ pub(super) fn ensure_binding(
     }
 }
 pub(super) fn measured_helper() -> Result<[u8; 32]> {
-    profile()?
-        .helper
-        .ok_or_else(|| failed("managed boot requires an installed identity helper"))
+    let (_, helper) = profile()?;
+    helper.ok_or_else(|| failed("managed boot requires an installed identity helper"))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -146,7 +118,8 @@ pub(crate) struct Ticket {
 pub(crate) struct Enrollment {
     channel: UnixStream,
     inherited: Option<UnixStream>,
-    profile: &'static Profile,
+    bundle: &'static str,
+    helper: Option<[u8; 32]>,
     socket: &'static Path,
     control: PathBuf,
     name: String,
@@ -167,7 +140,7 @@ impl Enrollment {
         let uid = uid
             .filter(|id| *id != 0)
             .ok_or_else(|| failed("expected a per-machine VMM UID"))?;
-        let profile = profile()?;
+        let (profile, helper) = profile()?;
         let (channel, child) = UnixStream::pair().map_err(failed)?;
         let fd = child.as_raw_fd();
         cmd.env(BOOT_FD, fd.to_string());
@@ -185,7 +158,8 @@ impl Enrollment {
         Ok(Some(Self {
             channel,
             inherited: Some(child),
-            profile,
+            bundle: &profile.handshake.bundle_digest,
+            helper,
             socket,
             control,
             name: name.to_owned(),
@@ -196,7 +170,7 @@ impl Enrollment {
     fn client(&self) -> Client<'static> {
         Client {
             socket: self.socket,
-            bundle: &self.profile.bundle,
+            bundle: self.bundle,
         }
     }
     pub fn start(&mut self, pid: i32) -> Result<()> {
@@ -211,7 +185,7 @@ impl Enrollment {
         if let Some(id) = &binding.active_operation_id {
             // The outer per-machine launch lock serializes starts. Discard a
             // predecessor's launch only after fencing its registered execution.
-            let prior = query_operation(self.socket, &self.profile.bundle, id).map_err(failed)?;
+            let prior = query_operation(self.socket, self.bundle, id).map_err(failed)?;
             if prior.kind != "launch" || prior.instance_id != instance || prior.phase != "NEW" {
                 return Err(failed(format!("machine has active operation {id}")));
             }
@@ -236,7 +210,7 @@ impl Enrollment {
         let operation_id = nonce()?;
         let intent = serde_json::to_vec(&(
             &operation_id,
-            &self.profile.bundle,
+            self.bundle,
             &prior,
             &execution,
             pid,
@@ -252,8 +226,8 @@ impl Enrollment {
         self.operation = Some((launch.clone(), op.revision));
         let ticket = Ticket {
             socket: self.socket.to_owned(),
-            bundle: self.profile.bundle.clone(),
-            helper: self.profile.helper,
+            bundle: self.bundle.to_owned(),
+            helper: self.helper,
             permit: client
                 .issue_permit(&launch, pid, self.uid)
                 .map_err(failed)?,

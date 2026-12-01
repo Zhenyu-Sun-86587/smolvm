@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use smolvm_resourced::boot_environment::{self as protocol, Attempt, Delivery};
-use smolvm_resourced::client::QueryError;
+use smolvm_resourced::client::fault;
 use smolvm_resourced::managed::Plan;
 use smolvm_resourced::native_client::{Client, ExecutionRef, Launch, Submission};
 use std::collections::BTreeMap;
@@ -98,13 +98,6 @@ pub(super) fn take(plan: &Plan) -> Option<Delivery> {
         return pending.remove(id).map(|entry| entry.delivery);
     }
     None
-}
-
-fn fault(code: &str, message: &str) -> QueryError {
-    QueryError {
-        code: code.into(),
-        message: message.into(),
-    }
 }
 
 pub(super) async fn probe(State(socket): State<PathBuf>) -> Response {

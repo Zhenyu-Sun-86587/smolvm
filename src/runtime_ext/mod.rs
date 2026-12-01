@@ -2,19 +2,29 @@
 use crate::api::error::ApiError;
 use axum::Json;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "deep-runtime")]
+use smolvm_resourced::client::fault;
 use smolvm_runtime_protocol::Handshake;
 use std::{
     fs::File,
     io::{BufReader, Read},
+    sync::OnceLock,
 };
 
-struct InstalledCapabilities {
+struct InstalledProfile {
     handshake: Handshake,
     #[cfg(feature = "deep-runtime")]
-    measured: Option<smolvm_runtime_protocol::MeasuredRelease>,
+    manifest: serde_json::Value,
+    #[cfg(feature = "deep-runtime")]
+    executable: String,
+    #[cfg(feature = "deep-runtime")]
+    helper: Result<Option<[u8; 32]>, String>,
+    #[cfg(feature = "deep-runtime")]
+    measured: OnceLock<Option<smolvm_runtime_protocol::MeasuredRelease>>,
 }
 
-static CAPABILITIES: tokio::sync::OnceCell<InstalledCapabilities> = tokio::sync::OnceCell::const_new();
+static PROFILE: OnceLock<InstalledProfile> = OnceLock::new();
+static PROFILE_INIT: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 #[cfg(feature = "deep-runtime")]
 mod guest_agent;
 #[cfg(feature = "deep-runtime")]
@@ -24,7 +34,21 @@ pub(crate) mod managed;
 #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
 pub(crate) mod boot_environment;
 
-fn installed_profile() -> Result<(Handshake, serde_json::Value, String), String> {
+fn installed_profile() -> Result<&'static InstalledProfile, String> {
+    if let Some(profile) = PROFILE.get() {
+        return Ok(profile);
+    }
+    // Serialize the expensive read across async negotiation and synchronous
+    // launch. An invalid or missing installation can be retried.
+    let _init = PROFILE_INIT.lock();
+    if let Some(profile) = PROFILE.get() {
+        return Ok(profile);
+    }
+    let profile = read_installed_profile()?;
+    Ok(PROFILE.get_or_init(|| profile))
+}
+
+fn read_installed_profile() -> Result<InstalledProfile, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = exe.parent().ok_or("missing bundle directory")?;
     let file = File::open(root.join("runtime-bundle.json"))
@@ -45,13 +69,15 @@ fn installed_profile() -> Result<(Handshake, serde_json::Value, String), String>
     let handshake = smolvm_runtime_protocol::handshake(manifest.clone(), &binary_hash)
         .map_err(str::to_owned)?;
     #[cfg(feature = "deep-runtime")]
+    let worker_configured = launch::worker_socket().is_some();
+    #[cfg(feature = "deep-runtime")]
     let handshake = Handshake {
         capabilities: handshake
             .capabilities
             .into_iter()
             .map(|(name, mut value)| {
                 if matches!(name.as_str(), "boot.system" | "state.independent_fork" | "state.fork_batch" | "state.checkpoint" | "state.hibernate" |
-                    "state.restore" | "state.rollback") && value.supported && !launch::worker_configured() {
+                    "state.restore" | "state.rollback") && value.supported && !worker_configured {
                     value.supported = false;
                     value.status = "unavailable".into();
                     value.reason_code = "WORKER_NOT_CONFIGURED".into();
@@ -66,7 +92,17 @@ fn installed_profile() -> Result<(Handshake, serde_json::Value, String), String>
         ),
         ..handshake
     };
-    Ok((handshake, manifest, binary_hash))
+    Ok(InstalledProfile {
+        handshake,
+        #[cfg(feature = "deep-runtime")]
+        executable: format!("sha256:{binary_hash}"),
+        #[cfg(feature = "deep-runtime")]
+        helper: launch::helper_digest(&manifest),
+        #[cfg(feature = "deep-runtime")]
+        manifest,
+        #[cfg(feature = "deep-runtime")]
+        measured: OnceLock::new(),
+    })
 }
 #[cfg(feature = "deep-runtime")]
 fn measured_profile(manifest: &serde_json::Value) -> Option<smolvm_runtime_protocol::MeasuredRelease> {
@@ -103,31 +139,35 @@ fn measured_profile(manifest: &serde_json::Value) -> Option<smolvm_runtime_proto
     (archive.is_file() && Some(archive.len()) == expected["size"].as_u64()).then_some(release)
 }
 
-fn installed() -> Result<InstalledCapabilities, String> {
-    let (handshake, _manifest, _) = installed_profile()?;
-    Ok(InstalledCapabilities {
-        handshake,
+async fn installed(measure: bool) -> Result<&'static InstalledProfile, ApiError> {
+    #[cfg(not(feature = "deep-runtime"))]
+    let _ = measure;
+    if let Some(profile) = PROFILE.get() {
         #[cfg(feature = "deep-runtime")]
-        measured: measured_profile(&_manifest),
+        if !measure || profile.measured.get().is_some() {
+            return Ok(profile);
+        }
+        #[cfg(not(feature = "deep-runtime"))]
+        return Ok(profile);
+    }
+    tokio::task::spawn_blocking(move || {
+        let profile = installed_profile()?;
+        #[cfg(feature = "deep-runtime")]
+        if measure {
+            profile.measured.get_or_init(|| measured_profile(&profile.manifest));
+        }
+        Ok(profile)
     })
-}
-
-async fn installed_capabilities() -> Result<&'static InstalledCapabilities, ApiError> {
-    CAPABILITIES
-        .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(installed)
-                .await
-                .map_err(ApiError::internal)?
-                .map_err(ApiError::Unavailable)
-        })
-        .await
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::Unavailable)
 }
 
 pub(crate) async fn capabilities() -> Result<Json<Handshake>, ApiError> {
-    let installed = installed_capabilities().await?;
+    let installed = installed(true).await?;
     let handshake = installed.handshake.clone();
     #[cfg(feature = "deep-runtime")]
-    let handshake = if let Some(release) = &installed.measured {
+    let handshake = if let Some(release) = installed.measured.get().and_then(Option::as_ref) {
         let unavailable = if let Some(socket) = launch::worker_socket() {
             use smolvm_resourced::client::worker_executable_release;
             match tokio::task::spawn_blocking(move || worker_executable_release(socket)).await {
@@ -260,20 +300,14 @@ async fn machine_execution(
         let instance = launch::instance_id(&name)?;
         let binding = client.binding(&instance)?;
         if binding.incarnation_id.is_none() {
-            return Err(smolvm_resourced::client::QueryError {
-                code: "E_NOT_FOUND".into(),
-                message: "machine has no registered execution".into(),
-            });
+            return Err(fault("E_NOT_FOUND", "machine has no registered execution"));
         }
         let expected = binding.expected();
         if let Err(observation) = client.inventory(&expected) {
             if client.fence_exit(&expected).is_err() {
                 return Err(observation);
             }
-            return Err(smolvm_resourced::client::QueryError {
-                code: "E_NOT_FOUND".into(),
-                message: "machine execution has exited".into(),
-            });
+            return Err(fault("E_NOT_FOUND", "machine execution has exited"));
         }
         Ok(expected)
     })
@@ -285,7 +319,7 @@ async fn operation(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
-    let handshake = match installed_capabilities().await {
+    let handshake = match installed(false).await {
         Ok(installed) => &installed.handshake,
         Err(err) => return err.into_response(),
     };
@@ -339,10 +373,11 @@ async fn native_call<T: Send + 'static>(
     action: impl FnOnce(&smolvm_resourced::native_client::Client) -> Result<T, smolvm_resourced::client::QueryError> + Send + 'static,
 ) -> Result<T, axum::response::Response> {
     use axum::response::IntoResponse;
-    let handshake = &installed_capabilities().await.map_err(IntoResponse::into_response)?.handshake;
     tokio::task::spawn_blocking(move || {
-        action(&smolvm_resourced::native_client::Client { socket: &socket, bundle: &handshake.bundle_digest })
-    }).await.map_err(|e| ApiError::internal(e).into_response())?.map_err(native_error)
+        let profile = installed_profile().map_err(|err| ApiError::Unavailable(err).into_response())?;
+        action(&smolvm_resourced::native_client::Client { socket: &socket, bundle: &profile.handshake.bundle_digest })
+            .map_err(native_error)
+    }).await.map_err(|e| ApiError::internal(e).into_response())?
 }
 
 #[cfg(feature = "deep-runtime")]
@@ -441,10 +476,7 @@ async fn native_resources(
 ) -> axum::response::Response {
     native(socket, move |client| {
         if input.expected.instance_id != id {
-            return Err(smolvm_resourced::client::QueryError {
-                code: "E_INVALID_REQUEST".into(),
-                message: "resource query refers to another instance".into(),
-            });
+            return Err(fault("E_INVALID_REQUEST", "resource query refers to another instance"));
         }
         launch::require_own(&id)?;
         client.native_resources(&input.expected)
@@ -472,4 +504,76 @@ async fn machine_binding(
         Ok(current)
     })
     .await
+}
+
+#[cfg(all(test, feature = "deep-runtime"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, process::Command};
+
+    #[tokio::test]
+    async fn launch_and_capabilities_share_the_verified_installation() {
+        const CHILD: &str = "SMOLVM_TEST_INSTALLED_PROFILE";
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            // Keep the test's installed manifest and deep state out of the
+            // test runner and other tests in this process.
+            let installation = tempfile::tempdir().unwrap();
+            let child = installation.path().join("smolvm-test");
+            if fs::hard_link(&exe, &child).is_err() {
+                fs::copy(&exe, &child).unwrap();
+            }
+            let output = Command::new(child)
+                .env(CHILD, "1")
+                .env_remove("SMOLVM_CONFIG")
+                .env_remove("SMOLVM_PACK_STAGING")
+                .env_remove("SMOLVM_USAGE_DIR")
+                .args(["--exact", "runtime_ext::tests::launch_and_capabilities_share_the_verified_installation"])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let root = exe.parent().unwrap();
+        let manifest_path = root.join("runtime-bundle.json");
+        crate::deep_state::initialize(Some(&root.join("state"))).unwrap();
+        assert_eq!(installed_profile().err().as_deref(), Some("no installed RuntimeBundle/1 manifest"));
+
+        let mut hash = Sha256::new();
+        std::io::copy(&mut File::open("/proc/self/exe").unwrap(), &mut hash).unwrap();
+        let binary_hash = format!("{:x}", hash.finalize());
+        let mut manifest = json!({
+            "schema": "RuntimeBundle/1", "platform": "linux-x86_64",
+            "artifacts": [
+                {"path": "smolvm-bin", "sha256": binary_hash},
+                {"path": "guest/identity-helper", "sha256": hex::encode([42u8; 32])}
+            ],
+            "contracts": {"state_reader_id": "fixture-reader", "worker_resource": 1, "statepoint": 1,
+                "block_attachment": 1, "guest_identity": 1, "network_attachment": 1, "capture_control": 1}
+        });
+        manifest.sort_all_objects();
+        manifest["bundle_digest"] = json!(format!(
+            "sha256:{:x}", Sha256::digest(serde_json::to_vec(&manifest).unwrap())
+        ));
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let installed = installed(false).await.unwrap();
+        assert_eq!(installed.handshake.state_reader_id, "fixture-reader");
+        assert_eq!(installed.executable, format!("sha256:{binary_hash}"));
+        assert!(installed.measured.get().is_none());
+        fs::remove_file(&manifest_path).unwrap();
+        let socket = root.join("worker.sock");
+        let client = launch::verified_client(&socket).unwrap();
+        assert_eq!(client.bundle, installed.handshake.bundle_digest);
+        assert_eq!(launch::measured_helper().unwrap(), [42; 32]);
+        let native_bundle = native_call(socket, |client| Ok(client.bundle.to_owned())).await.unwrap();
+        assert_eq!(native_bundle, installed.handshake.bundle_digest);
+        assert!(installed.measured.get().is_none());
+        let Json(handshake) = capabilities().await.unwrap();
+        assert_eq!(handshake.bundle_digest, installed.handshake.bundle_digest);
+        assert!(matches!(installed.measured.get(), Some(None)));
+    }
 }

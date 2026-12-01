@@ -8,7 +8,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use smolvm_resourced::{client::QueryError, native_client::ExecutionRef};
+use smolvm_resourced::{client::{fault, QueryError}, native_client::ExecutionRef};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use crate::{agent::AgentClient, platform::uds::UdsStream};
@@ -68,17 +68,11 @@ struct Reply {
 }
 
 fn invalid(message: &str) -> QueryError {
-    QueryError {
-        code: "E_INVALID_REQUEST".into(),
-        message: message.into(),
-    }
+    fault("E_INVALID_REQUEST", message)
 }
 
 fn unavailable(_error: impl std::fmt::Display) -> QueryError {
-    QueryError {
-        code: "E_GUEST_MANAGEMENT_UNAVAILABLE".into(),
-        message: "could not finish a Guest Agent request on this execution".into(),
-    }
+    fault("E_GUEST_MANAGEMENT_UNAVAILABLE", "could not finish a Guest Agent request on this execution")
 }
 
 async fn run<T: Send + 'static>(
@@ -196,7 +190,7 @@ async fn exec(
             Some(Duration::from_secs(input.timeout_seconds)), input.stdin,
         ).map_err(unavailable)?;
         if stdout.len().saturating_add(stderr.len()) > MAX_PAYLOAD {
-            return Err(QueryError { code: "E_RESOURCE_LIMIT".into(), message: "Guest command output exceeds the private API response limit".into() });
+            return Err(fault("E_RESOURCE_LIMIT", "Guest command output exceeds the private API response limit"));
         }
         Ok(json!({"exit_code": code, "stdout": STANDARD.encode(stdout), "stderr": STANDARD.encode(stderr)}))
     }).await
@@ -222,10 +216,7 @@ async fn upload(
             return Err(invalid("Guest file exceeds the private API payload limit"));
         }
         if !agent.supports_capability(smolvm_protocol::SYSTEM_FILE_WRITE_CAPABILITY).map_err(unavailable)? {
-            return Err(QueryError {
-                code: "E_CAPABILITY_UNSUPPORTED".into(),
-                message: "the guest does not advertise System file writes".into(),
-            });
+            return Err(fault("E_CAPABILITY_UNSUPPORTED", "the guest does not advertise System file writes"));
         }
         agent.write_system_file(&input.path, &data, input.mode).map_err(unavailable)?;
         Ok(json!({"bytes_written": data.len()}))
