@@ -138,12 +138,10 @@ pub(super) fn target(
 ) -> Result<Value> {
     let (source, root) = inspection(input)?;
     let id = &input.ticket().id;
-    let known: bool = catalog.db.query_row(
+    if !catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migration_prewarms WHERE migration_id=?)",
         [id],
-        |row| row.get(0),
-    )?;
-    if !known {
+    )? {
         preflight(catalog, input, boot, network)?;
         reserve(catalog, input)?;
     }
@@ -244,20 +242,7 @@ pub(super) fn release(catalog: &mut Catalog, imports: &mut Actor, input: &Input)
         )
         .optional()?;
     if let Some(raw) = prior.flatten() {
-        let spec: Value = serde_json::from_str(&raw)
-            .map_err(|error| Fault::new("E_CATALOG", error.to_string()))?;
-        let request = input.native(
-            input.endpoint().execution.clone(),
-            json!({
-                "import_id":spec["import_id"], "closure_digest":spec["closure_digest"],
-                "worker_manifest_digest":spec["worker_manifest_digest"]
-            }),
-        );
-        if let Err(error) = imports.release(catalog, &request, None) {
-            if error.code != "E_NOT_FOUND" {
-                return Err(error);
-            }
-        }
+        super::release_saved_import(catalog, imports, input, &raw, None)?;
     }
     catalog.db.execute(
         "UPDATE machine_migration_prewarms SET reserved_until=0 WHERE migration_id=?",

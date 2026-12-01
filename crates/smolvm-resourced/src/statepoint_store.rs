@@ -1,6 +1,7 @@
 //! Local sparse and portable chunk representations of a parked StatePoint.
 
 use crate::catalog::Execution;
+use crate::ipc::sha256_digest as digest;
 use crate::statepoint_capture::{Capture, Device, Export, KernelCapture, MAX_CHECKPOINT_BYTES};
 use crate::verified_digests::VerifiedDigest;
 use serde::{Deserialize, Serialize};
@@ -47,10 +48,16 @@ pub(crate) struct Point {
 }
 
 impl Point {
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn build(
         source: &Execution,
         export: &Export,
-        capture: &Capture,
+        source_ram_digest: String,
+        checkpoint: &[u8],
+        capture_anchor: String,
+        helper_digest: String,
+        regions: Vec<Region>,
+        devices: Vec<Device>,
         disk_generations: Vec<String>,
     ) -> Self {
         Self {
@@ -59,23 +66,40 @@ impl Point {
             representation_id: export.representation_id.clone(),
             incarnation_id: source.incarnation_id.clone(),
             execution_epoch: source.execution_epoch,
-            source_ram_digest: digest(capture.descriptor_json.to_string().as_bytes()),
-            checkpoint_digest: digest(&capture.checkpoint),
-            checkpoint_bytes: capture.checkpoint.len() as u64,
-            capture_anchor: capture.anchor.clone(),
-            helper_digest: capture.helper_digest.clone(),
-            regions: capture
-                .descriptor
-                .regions
-                .iter()
-                .map(|region| Region {
-                    gpa: region.gpa,
-                    length: region.length,
-                })
-                .collect(),
-            devices: capture.devices.clone(),
+            source_ram_digest,
+            checkpoint_digest: digest(checkpoint),
+            checkpoint_bytes: checkpoint.len() as u64,
+            capture_anchor,
+            helper_digest,
+            regions,
+            devices,
             disk_generations,
         }
+    }
+
+    pub fn new(
+        source: &Execution,
+        export: &Export,
+        capture: &Capture,
+        disk_generations: Vec<String>,
+    ) -> Self {
+        let regions = capture
+            .descriptor
+            .regions
+            .iter()
+            .map(|r| Region { gpa: r.gpa, length: r.length })
+            .collect();
+        Self::build(
+            source,
+            export,
+            digest(capture.descriptor_json.to_string().as_bytes()),
+            &capture.checkpoint,
+            capture.anchor.clone(),
+            capture.helper_digest.clone(),
+            regions,
+            capture.devices.clone(),
+            disk_generations,
+        )
     }
 
     pub fn new_kernel(
@@ -85,24 +109,22 @@ impl Point {
         layout_digest: String,
         disk_generations: Vec<String>,
     ) -> Self {
-        Self {
-            schema: "StatePoint/1".into(),
-            capture_id: export.capture_id.clone(),
-            representation_id: export.representation_id.clone(),
-            incarnation_id: source.incarnation_id.clone(),
-            execution_epoch: source.execution_epoch,
-            source_ram_digest: layout_digest,
-            checkpoint_digest: digest(&capture.checkpoint),
-            checkpoint_bytes: capture.checkpoint.len() as u64,
-            capture_anchor: capture.anchor.clone(),
-            helper_digest: capture.helper_digest.clone(),
-            regions: capture.regions.iter().map(|region| Region {
-                gpa: region.guest_start,
-                length: region.size,
-            }).collect(),
-            devices: capture.devices.clone(),
+        let regions = capture
+            .regions
+            .iter()
+            .map(|r| Region { gpa: r.guest_start, length: r.size })
+            .collect();
+        Self::build(
+            source,
+            export,
+            layout_digest,
+            &capture.checkpoint,
+            capture.anchor.clone(),
+            capture.helper_digest.clone(),
+            regions,
+            capture.devices.clone(),
             disk_generations,
-        }
+        )
     }
 
     pub fn validate_checkpoint(&self, bytes: &[u8]) -> io::Result<()> {
@@ -175,14 +197,6 @@ pub(crate) struct DiskStamp {
     pub(crate) modified: (i64, i64),
 }
 
-#[derive(Debug)]
-pub(crate) struct ComputedDiskDigest {
-    pub resource_id: String,
-    pub bytes: u64,
-    pub digest: String,
-    pub stamp: DiskStamp,
-}
-
 pub(crate) fn file_stamp(file: &File) -> io::Result<DiskStamp> {
     let meta = file.metadata()?;
     Ok(DiskStamp {
@@ -201,10 +215,6 @@ pub(crate) fn disk_stamps(
         .iter()
         .map(|(id, file)| Ok((id.clone(), file_stamp(file)?)))
         .collect()
-}
-
-fn digest(data: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(data))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -276,7 +286,7 @@ fn disk_digests_verified(
     cancel: Option<&crate::bulk_work::Cancel>,
     verified: &BTreeMap<String, VerifiedDigest>,
     stage: &str,
-) -> io::Result<(Vec<DiskAsset>, Vec<ComputedDiskDigest>)> {
+) -> io::Result<(Vec<DiskAsset>, Vec<VerifiedDigest>)> {
     let start = Instant::now();
     let mut assets = Vec::with_capacity(disks.len());
     let mut computed = Vec::new();
@@ -306,7 +316,7 @@ fn disk_digests_verified(
         }
         hashed_count += 1;
         hashed_bytes = hashed_bytes.saturating_add(bytes);
-        computed.push(ComputedDiskDigest {
+        computed.push(VerifiedDigest {
             resource_id: resource_id.clone(),
             bytes,
             digest: digest.clone(),
@@ -416,30 +426,11 @@ impl<'a> FlatRamMap<'a> {
     }
 }
 
-type PrecopyPlan = crate::machine_migration::precopy::SourcePrecopyPlan;
+pub(crate) type PrecopyPlan = crate::machine_migration::precopy::SourcePrecopyPlan;
 
-enum MemoryOutput<'a> {
+pub(crate) enum MemoryOutput<'a> {
     Local,
     Portable(Option<(&'a Capture, &'a PrecopyPlan)>),
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_native_with_precopy(
-    directory: &Path,
-    point: Point,
-    required_bundle: String,
-    commit_id: String,
-    capture: Capture,
-    disks: BTreeMap<String, File>,
-    verified: &BTreeMap<String, VerifiedDigest>,
-    mountinfo: Option<Vec<u8>>,
-    precopy: Option<PrecopyPlan>,
-) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
-    write_capture(
-        directory, point, required_bundle, commit_id, &capture.checkpoint,
-        &mut RamReader::new(&capture), disks, verified, mountinfo,
-        MemoryOutput::Portable(precopy.as_ref().map(|plan| (&capture, plan))),
-    )
 }
 
 #[cfg(test)]
@@ -453,29 +444,11 @@ pub(crate) fn write(
     disks: BTreeMap<String, File>,
     mountinfo: Option<Vec<u8>>,
 ) -> io::Result<Manifest> {
-    let (manifest, _) = write_verified(
+    let (manifest, _) = write_capture(
         directory, point, required_bundle, commit_id, checkpoint, ram,
-        disks, &BTreeMap::new(), mountinfo,
+        disks, &BTreeMap::new(), mountinfo, MemoryOutput::Portable(None),
     )?;
     Ok(manifest)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_verified(
-    directory: &Path,
-    point: Point,
-    required_bundle: String,
-    commit_id: String,
-    checkpoint: &[u8],
-    ram: &mut impl Read,
-    disks: BTreeMap<String, File>,
-    verified: &BTreeMap<String, VerifiedDigest>,
-    mountinfo: Option<Vec<u8>>,
-) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
-    write_capture(
-        directory, point, required_bundle, commit_id, checkpoint, ram,
-        disks, verified, mountinfo, MemoryOutput::Portable(None),
-    )
 }
 
 fn write_portable(
@@ -511,7 +484,7 @@ fn write_portable(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_capture(
+pub(crate) fn write_capture(
     directory: &Path,
     point: Point,
     required_bundle: String,
@@ -522,7 +495,7 @@ fn write_capture(
     verified: &BTreeMap<String, VerifiedDigest>,
     mountinfo: Option<Vec<u8>>,
     output: MemoryOutput<'_>,
-) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
+) -> io::Result<(Manifest, Vec<VerifiedDigest>)> {
     let started = Instant::now();
     point.validate_checkpoint(checkpoint)?;
     require_export_space(directory, &point)?;
@@ -594,24 +567,6 @@ fn publish_manifest(
     }
     File::open(staging)?.sync_all()?;
     store::publish(staging, &directory.join(&manifest.statepoint.representation_id))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_local(
-    directory: &Path,
-    point: Point,
-    required_bundle: String,
-    commit_id: String,
-    checkpoint: &[u8],
-    ram: &mut impl Read,
-    disks: BTreeMap<String, File>,
-    verified: &BTreeMap<String, VerifiedDigest>,
-    mountinfo: Option<Vec<u8>>,
-) -> io::Result<(Manifest, Vec<ComputedDiskDigest>)> {
-    write_capture(
-        directory, point, required_bundle, commit_id, checkpoint, ram,
-        disks, verified, mountinfo, MemoryOutput::Local,
-    )
 }
 
 fn write_sparse(staging: &Path, checkpoint: &[u8], size: u64, ram: &mut dyn Read) -> io::Result<DiskStamp> {
@@ -773,7 +728,16 @@ pub(crate) fn materialize(
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
 ) -> io::Result<(File, File)> {
-    materialize_in(directory, manifest, disks, directory)
+    let (checkpoint, memory, _) = materialize_in(
+        directory,
+        manifest,
+        disks,
+        directory,
+        None,
+        &BTreeMap::new(),
+        "materialize",
+    )?;
+    Ok((checkpoint, memory))
 }
 
 /// Validate a surviving Restore RAM file against the verified durable index.
@@ -819,48 +783,10 @@ pub(crate) fn materialize_in(
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
     scratch_dir: &Path,
-) -> io::Result<(File, File)> {
-    let (checkpoint, memory, _) = materialize_in_with_cancel(
-        directory,
-        manifest,
-        disks,
-        scratch_dir,
-        None,
-        &BTreeMap::new(),
-        "materialize",
-    )?;
-    Ok((checkpoint, memory))
-}
-
-pub(crate) fn materialize_in_verified(
-    directory: &Path,
-    manifest: &Manifest,
-    disks: BTreeMap<String, File>,
-    scratch_dir: &Path,
-    cancel: &crate::bulk_work::Cancel,
-    verified: &BTreeMap<String, VerifiedDigest>,
-    stage: &str,
-) -> io::Result<(File, File, Vec<ComputedDiskDigest>)> {
-    materialize_in_with_cancel(
-        directory,
-        manifest,
-        disks,
-        scratch_dir,
-        Some(cancel),
-        verified,
-        stage,
-    )
-}
-
-fn materialize_in_with_cancel(
-    directory: &Path,
-    manifest: &Manifest,
-    disks: BTreeMap<String, File>,
-    scratch_dir: &Path,
     cancel: Option<&crate::bulk_work::Cancel>,
     verified: &BTreeMap<String, VerifiedDigest>,
     stage: &str,
-) -> io::Result<(File, File, Vec<ComputedDiskDigest>)> {
+) -> io::Result<(File, File, Vec<VerifiedDigest>)> {
     let (assets, computed) = disk_digests_verified(disks, false, cancel, verified, stage)?;
     if assets != manifest.disk_assets {
         return Err(invalid("StatePoint disk generation length or hash changed"));
@@ -887,12 +813,12 @@ fn materialize_in_with_cancel(
         .take(MAX_CHECKPOINT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     manifest.statepoint.validate_checkpoint(&bytes)?;
+    checkpoint.rewind()?;
     if memory.metadata()?.len() != manifest.statepoint.memory_bytes()? {
         return Err(invalid(
             "materialized checkpoint or RAM layout differs from StatePoint",
         ));
     }
-    let checkpoint = File::open(output.join(CHECKPOINT))?;
     scratch.close()?;
     Ok((checkpoint, memory, computed))
 }
@@ -905,7 +831,7 @@ pub(crate) fn verify_replay(
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
 ) -> io::Result<()> {
-    let _ = materialize_in_with_cancel(
+    let _ = materialize_in(
         directory,
         manifest,
         disks,
@@ -978,8 +904,8 @@ mod tests {
             disk_generations: Vec::new(),
         };
         let bundle = digest(b"bundle");
-        let (local, _) = write_local(temp.path(), point.clone(), bundle.clone(), "commit".into(),
-            checkpoint, &mut Cursor::new(&ram), BTreeMap::new(), &BTreeMap::new(), None).unwrap();
+        let (local, _) = write_capture(temp.path(), point.clone(), bundle.clone(), "commit".into(),
+            checkpoint, &mut Cursor::new(&ram), BTreeMap::new(), &BTreeMap::new(), None, MemoryOutput::Local).unwrap();
         let local_path = temp.path().join("sparse/memory.bin");
         let before = fs::metadata(&local_path).unwrap();
         assert!(local.is_local());
@@ -1158,7 +1084,7 @@ mod tests {
 
         // Export reuses verified digest -> computed (hashed) list is empty.
         let ro = File::open(&disk_path).unwrap();
-        let (manifest, computed) = write_verified(
+        let (manifest, computed) = write_capture(
             temp.path(),
             point.clone(),
             digest(b"bundle"),
@@ -1168,6 +1094,7 @@ mod tests {
             BTreeMap::from([("disk".to_string(), ro)]),
             &verified,
             None,
+            MemoryOutput::Portable(None),
         )
         .unwrap();
         assert!(computed.is_empty());
@@ -1175,12 +1102,12 @@ mod tests {
 
         // Materialize reuses verified digest -> computed list is empty.
         let ro = File::open(&disk_path).unwrap();
-        let (_, _, mat_computed) = materialize_in_verified(
+        let (_, _, mat_computed) = materialize_in(
             temp.path(),
             &manifest,
             BTreeMap::from([("disk".to_string(), ro)]),
             temp.path(),
-            &crate::bulk_work::Cancel::default(),
+            Some(&crate::bulk_work::Cancel::default()),
             &verified,
             "import",
         )
@@ -1189,12 +1116,12 @@ mod tests {
 
         // Missing proof -> falls back to full SHA-256 and returns computed entry.
         let ro = File::open(&disk_path).unwrap();
-        let (_, _, fallback_computed) = materialize_in_verified(
+        let (_, _, fallback_computed) = materialize_in(
             temp.path(),
             &manifest,
             BTreeMap::from([("disk".to_string(), ro)]),
             temp.path(),
-            &crate::bulk_work::Cancel::default(),
+            Some(&crate::bulk_work::Cancel::default()),
             &BTreeMap::new(),
             "restore",
         )
@@ -1211,12 +1138,12 @@ mod tests {
         drop(rw);
         fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o400)).unwrap();
         let ro = File::open(&disk_path).unwrap();
-        let err = materialize_in_verified(
+        let err = materialize_in(
             temp.path(),
             &manifest,
             BTreeMap::from([("disk".to_string(), ro)]),
             temp.path(),
-            &crate::bulk_work::Cancel::default(),
+            Some(&crate::bulk_work::Cancel::default()),
             &verified,
             "import",
         )

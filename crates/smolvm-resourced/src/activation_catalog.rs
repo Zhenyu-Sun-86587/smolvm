@@ -35,7 +35,7 @@ pub(crate) struct ActivationBinding {
     pub writer_set_digest: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ExecutionBinding {
     pub route_id: String,
     pub bundle_digest: String,
@@ -47,6 +47,23 @@ pub(crate) struct ExecutionBinding {
     pub pid: i32,
     pub pid_start_time: i64,
     pub uid: u32,
+}
+
+impl From<&Execution> for ExecutionBinding {
+    fn from(execution: &Execution) -> Self {
+        Self {
+            route_id: execution.route_id.clone(),
+            bundle_digest: execution.bundle_digest.clone(),
+            operation_id: execution.last_operation_id.clone(),
+            instance_id: execution.instance_id.clone(),
+            incarnation_id: execution.incarnation_id.clone(),
+            epoch: execution.execution_epoch,
+            host_boot_id: execution.host_boot_id.clone(),
+            pid: execution.pid,
+            pid_start_time: execution.pid_start_time,
+            uid: execution.uid,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -375,12 +392,11 @@ pub(crate) fn captured_network_input(
         }
         None => legacy_source_tap(catalog, &source)?,
     };
-    let mut query = catalog.db.prepare(
+    let targets = catalog.query_vec(
         "SELECT attachment_id FROM network_tap_leases WHERE operation_id=? AND state<>'retired'",
+        [&target.operation_id],
+        |row| row.get::<_, String>(0),
     )?;
-    let targets = query
-        .query_map([&target.operation_id], |row| row.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
     match (bound, targets.as_slice()) {
         (None, []) => Ok(None),
         (Some(source), [id]) => {
@@ -414,12 +430,10 @@ fn legacy_source_tap(catalog: &Catalog, source: &Execution) -> Result<Option<Bou
     match catalog.tap_leases_for_execution(source)?.as_slice() {
         [lease] if lease.state == "attached" => Ok(Some(BoundTap::try_from(lease.clone())?)),
         [] => {
-            let had_port = catalog.db.query_row(
+            if catalog.exists(
                 "SELECT EXISTS(SELECT 1 FROM network_tap_leases WHERE incarnation_id=? AND execution_epoch=?)",
                 params![source.incarnation_id, source.execution_epoch],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if had_port {
+            )? {
                 return Err(tap_fence(
                     "earlier networked capture lacks its source TAP attestation",
                 ));
@@ -472,17 +486,7 @@ pub(crate) struct ActivationReceipt {
 
 impl ActivationReceipt {
     pub fn matches(&self, execution: &Execution) -> bool {
-        let binding = &self.binding.execution;
-        binding.route_id == execution.route_id
-            && binding.bundle_digest == execution.bundle_digest
-            && binding.operation_id == execution.last_operation_id
-            && binding.instance_id == execution.instance_id
-            && binding.incarnation_id == execution.incarnation_id
-            && binding.epoch == execution.execution_epoch
-            && binding.host_boot_id == execution.host_boot_id
-            && binding.pid == execution.pid
-            && binding.pid_start_time == execution.pid_start_time
-            && binding.uid == execution.uid
+        self.binding.execution == ExecutionBinding::from(execution)
     }
 }
 
@@ -748,18 +752,7 @@ impl Catalog {
         execution: &Execution,
     ) -> Result<ActivationBinding> {
         let source_capture = source_capture(self, &input, execution)?;
-        let world = ExecutionBinding {
-            route_id: execution.route_id.clone(),
-            bundle_digest: execution.bundle_digest.clone(),
-            operation_id: execution.last_operation_id.clone(),
-            instance_id: execution.instance_id.clone(),
-            incarnation_id: execution.incarnation_id.clone(),
-            epoch: execution.execution_epoch,
-            host_boot_id: execution.host_boot_id.clone(),
-            pid: execution.pid,
-            pid_start_time: execution.pid_start_time,
-            uid: execution.uid,
-        };
+        let world = ExecutionBinding::from(execution);
         let writer_set_digest = writer_digest(self, execution)?;
         let network = network_binding(
             self,

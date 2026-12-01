@@ -4,7 +4,7 @@ mod pressure;
 pub(crate) mod protections;
 mod scheduler;
 use crate::catalog::Catalog;
-use crate::ipc::{valid_id, Expected, Fault, Request, Result};
+use crate::ipc::{self, sha256_digest, valid_id, Expected, Fault, Request, Result};
 use policy::Policy;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
@@ -97,18 +97,15 @@ pub(crate) fn binding(c: &Catalog, r: &Request) -> Result<(Expected, Option<Stri
     if route != "deep" {
         return Err(invalid("lifecycle owner requires the deep route"));
     }
-    let row =
-        c.query_binding(&r.derived("QueryBinding", json!({"instance_id":expected.instance_id})))?;
-    let actual = Expected {
-        instance_id: expected.instance_id.clone(),
-        incarnation_id: row["incarnation_id"].as_str().map(str::to_owned),
-        execution_epoch: row["execution_epoch"]
-            .as_i64()
-            .ok_or_else(|| invalid("missing binding epoch"))?,
-    };
+    let (execution_epoch, incarnation_id, active) =
+        crate::catalog::binding(&c.db, route, &expected.instance_id)?;
     Ok((
-        actual,
-        row["active_operation_id"].as_str().map(str::to_owned),
+        Expected {
+            instance_id: expected.instance_id.clone(),
+            incarnation_id,
+            execution_epoch,
+        },
+        active,
     ))
 }
 fn bump(tx: &Transaction<'_>, id: &str, reset_idle: bool) -> Result<()> {
@@ -122,27 +119,27 @@ fn bump(tx: &Transaction<'_>, id: &str, reset_idle: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Apply {
-    expected_applied_revision: i64,
-    new_revision: i64,
-    effective_policy: Policy,
-    #[serde(default)]
-    initialize_replacement: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Report {
-    collector: String,
-    session: String,
-    seq: i64,
-    valid_for_ms: i64,
-    #[serde(default)]
-    generation: Option<String>,
-    #[serde(default)]
-    supersedes: Option<String>,
-    counts: BTreeMap<String, Option<i64>>,
+ipc::wire_payload! {
+    struct Apply {
+        expected_applied_revision: i64,
+        new_revision: i64,
+        effective_policy: Policy,
+        #[serde(default)]
+        initialize_replacement: bool,
+    }
+    struct Report {
+        collector: String,
+        session: String,
+        seq: i64,
+        valid_for_ms: i64,
+        #[serde(default)]
+        generation: Option<String>,
+        #[serde(default)]
+        supersedes: Option<String>,
+        counts: BTreeMap<String, Option<i64>>,
+    }
+    struct Since { after: i64 }
+    struct QueryProtection { protection_id: String, principal: String }
 }
 
 fn collector_generation(db: &Connection, incarnation: Option<&str>) -> Result<Option<String>> {
@@ -230,9 +227,14 @@ fn report(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> Result<Valu
             "activity report must describe the complete collector scope",
         ));
     }
-    let previous:Option<(String,i64,String)>=tx.query_row("SELECT session,seq,incarnation_id FROM lifecycle_reports WHERE instance_id=? AND collector=?",
-        params![expected.instance_id,input.collector],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    if let Some((session, seq, previous_inc)) = &previous {
+    let previous: Option<(String, i64, String, String)> = tx
+        .query_row(
+            "SELECT session,seq,incarnation_id,busy_json FROM lifecycle_reports WHERE instance_id=? AND collector=?",
+            params![expected.instance_id, input.collector],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((session, seq, previous_inc, _)) = &previous {
         if session == &input.session && (input.seq <= *seq || previous_inc != inc) {
             return Err(changed("collector sequence or execution changed"));
         }
@@ -262,13 +264,7 @@ fn report(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> Result<Valu
     }
     let valid = monotonic()? + input.valid_for_ms;
     let busy = serde_json::to_string(&blockers).map_err(invalid)?;
-    let prior: Option<String> = tx
-        .query_row(
-            "SELECT busy_json FROM lifecycle_reports WHERE instance_id=? AND collector=?",
-            params![expected.instance_id, input.collector],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let prior = previous.map(|(_, _, _, busy_json)| busy_json);
     tx.execute("INSERT INTO lifecycle_reports VALUES(?,?,?,?,?,?,?) ON CONFLICT(instance_id,collector)
         DO UPDATE SET incarnation_id=excluded.incarnation_id,session=excluded.session,seq=excluded.seq,valid_until=excluded.valid_until,busy_json=excluded.busy_json",
         params![expected.instance_id,inc,input.collector,input.session,input.seq,valid,busy])?;
@@ -284,22 +280,20 @@ pub(crate) fn handle(c: &mut Catalog, r: &Request) -> Result<Value> {
     let (_, bundle, expected) = r.scope()?;
     if r.method == "QueryLifecycleEvents" {
         let (actual, _) = binding(c, r)?;
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Since {
-            after: i64,
-        }
         let since: Since = r.payload()?;
         if since.after < 0 {
             return Err(invalid("negative event cursor"));
         }
-        let mut q=c.db.prepare("SELECT seq,decision_id,kind,origin,stage,occurred_at,error FROM lifecycle_events WHERE instance_id=? AND seq>? ORDER BY seq LIMIT 100")?;
-        let rows=q.query_map(params![actual.instance_id,since.after],|r|{
-            let (kind, origin, stage): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
-            Ok(json!({"seq":r.get::<_,i64>(0)?,"operation_id":r.get::<_,String>(1)?,"kind":kind,
-                "origin":origin,"stage":stage,"reason":scheduler::pressure_reason(&kind, &origin, &stage),
-                "occurred_at_ms":r.get::<_,i64>(5)?,"error":r.get::<_,Option<String>>(6)?}))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = c.query_vec(
+            "SELECT seq,decision_id,kind,origin,stage,occurred_at,error FROM lifecycle_events WHERE instance_id=? AND seq>? ORDER BY seq LIMIT 100",
+            params![actual.instance_id, since.after],
+            |r| {
+                let (kind, origin, stage): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
+                Ok(json!({"seq":r.get::<_,i64>(0)?,"operation_id":r.get::<_,String>(1)?,"kind":kind,
+                    "origin":origin,"stage":stage,"reason":scheduler::pressure_reason(&kind, &origin, &stage),
+                    "occurred_at_ms":r.get::<_,i64>(5)?,"error":r.get::<_,Option<String>>(6)?}))
+            },
+        )?;
         return Ok(json!({"events":rows}));
     }
     if r.method == "GetLifecycleStatus" {
@@ -308,18 +302,12 @@ pub(crate) fn handle(c: &mut Catalog, r: &Request) -> Result<Value> {
     }
     if r.method == "QueryProtection" {
         let (actual, _) = binding(c, r)?;
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Query {
-            protection_id: String,
-            principal: String,
-        }
-        let input: Query = r.payload()?;
+        let input: QueryProtection = r.payload()?;
         return protections::receipt(&c.db, &actual.instance_id, &input.protection_id, &input.principal);
     }
     let (id, digest) = r.operation()?;
     let scope = json!([r.method, r.route_id, bundle, expected, r.payload, digest]);
-    let fingerprint = format!("sha256:{:x}", Sha256::digest(scope.to_string()));
+    let fingerprint = sha256_digest(scope.to_string().as_bytes());
     // Take the WAL writer before reading the binding and request receipt. A
     // concurrent native state transition must serialize with this decision.
     let tx = Transaction::new_unchecked(&c.db, TransactionBehavior::Immediate)?;

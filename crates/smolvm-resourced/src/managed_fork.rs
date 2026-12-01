@@ -3,7 +3,7 @@ use crate::admission::{self, Capacity};
 use crate::capture_wake::Wake;
 use crate::catalog::{Catalog, Execution, Operation, VolumeHead};
 use crate::escrow::Escrow;
-use crate::ipc::{valid_id, Fault, Request, Result};
+use crate::ipc::{self, sha256_digest, valid_id, Fault, Request, Result};
 use crate::kernel_mm_anchor::{self, Prepared};
 use crate::managed::{key, machine_id, Machine, Restore};
 use crate::native_control::{Endpoint, Inventory};
@@ -479,9 +479,10 @@ pub(crate) fn retry(c: &mut Catalog, r: &Request, control: Control) -> Result<Op
     let op = control_scope(c,r)?;
     if !matches!(op.kind.as_str(),"fork_batch"|"independent_fork") {return Err(conflict("only failed fork children can be retried"))}
     let id = &op.operation_id;
-    let replay: bool = c.db.query_row(
+    let replay = c.exists(
         "SELECT EXISTS(SELECT 1 FROM managed_fork_retries WHERE batch_id=? AND prior_revision=?)",
-        params![id,control.expected_revision], |r|r.get(0))?;
+        params![id, control.expected_revision],
+    )?;
     if replay {
         return Ok(op);
     }
@@ -499,19 +500,29 @@ pub(crate) fn retry(c: &mut Catalog, r: &Request, control: Control) -> Result<Op
         [id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let failed = {
-        let mut stmt = c.db.prepare("SELECT ch.ordinal,ch.attempt,ch.instance_id,b.execution_epoch,
+    let failed = c.query_vec(
+        "SELECT ch.ordinal,ch.attempt,ch.instance_id,b.execution_epoch,
             h.vcpus,h.memory_mib,h.storage_bytes
-            FROM managed_fork_children ch JOIN operations o ON ch.operation_id=o.operation_id
-            JOIN managed_budget_holds h ON h.operation_id=o.operation_id AND h.instance_id=ch.instance_id
-            JOIN instance_bindings b ON b.route_id=o.route_id AND b.instance_id=ch.instance_id
-            WHERE ch.batch_id=? AND ch.cancelled=0 AND ch.capture_lost=0 AND o.phase='ABORTED' AND h.state='released'
-              AND b.incarnation_id IS NULL AND b.active_operation_id IS NULL")?;
-        let rows=stmt.query_map([id],|row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,
-            row.get::<_,String>(2)?,row.get::<_,i64>(3)?,Capacity { vcpus:row.get::<_,i64>(4)? as u64,memory_mib:row.get::<_,i64>(5)? as u64,storage_bytes:row.get::<_,i64>(6)? as u64 })))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
+         FROM managed_fork_children ch JOIN operations o ON ch.operation_id=o.operation_id
+         JOIN managed_budget_holds h ON h.operation_id=o.operation_id AND h.instance_id=ch.instance_id
+         JOIN instance_bindings b ON b.route_id=o.route_id AND b.instance_id=ch.instance_id
+         WHERE ch.batch_id=? AND ch.cancelled=0 AND ch.capture_lost=0 AND o.phase='ABORTED' AND h.state='released'
+           AND b.incarnation_id IS NULL AND b.active_operation_id IS NULL",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                Capacity {
+                    vcpus: row.get::<_, i64>(4)? as u64,
+                    memory_mib: row.get::<_, i64>(5)? as u64,
+                    storage_bytes: row.get::<_, i64>(6)? as u64,
+                },
+            ))
+        },
+    )?;
     if selected == "kernel_cow" && (lost_child || !failed.is_empty()) {
         crate::kernel_mm_anchor::acquire(c, id, &capture)?;
     }
@@ -563,7 +574,36 @@ pub(crate) fn cancel(c: &mut Catalog, r: &Request, control: Control) -> Result<O
 }
 
 pub(crate) fn target_cancelled(c: &Catalog, id: &str) -> Result<bool> {
-    Ok(c.db.query_row("SELECT EXISTS(SELECT 1 FROM managed_fork_children WHERE operation_id=? AND cancelled=1)",[id],|r|r.get(0))?)
+    c.exists(
+        "SELECT EXISTS(SELECT 1 FROM managed_fork_children WHERE operation_id=? AND cancelled=1)",
+        [id],
+    )
+}
+
+pub(crate) fn kernel_export_expired(c: &Catalog, id: &str) -> Result<bool> {
+    Ok(c.db.query_row(
+        "UPDATE managed_fork_batches
+         SET kernel_export_deadline=coalesce(kernel_export_deadline,unixepoch()+45)
+         WHERE operation_id=? RETURNING kernel_export_deadline<=unixepoch()",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn batch_error(c: &Catalog, id: &str) -> Result<Option<String>> {
+    Ok(c.db.query_row(
+        "SELECT error FROM managed_fork_batches WHERE operation_id=?",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn set_batch_error(c: &Catalog, id: &str, message: &str) -> Result<()> {
+    c.db.execute(
+        "UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
+        params![message, id, message],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn capture_span(id: &str, capture: &str, phase: &str, started: Instant) {
@@ -723,13 +763,7 @@ impl Job {
                      prepared: Option<&mut Prepared>) -> Result<()> {
         // Allow rediscovery of the same paused point after a broker restart.
         // The deadline starts after the writer transition is reconciled.
-        let expired: bool = c.db.query_row(
-            "UPDATE managed_fork_batches
-             SET kernel_export_deadline=coalesce(kernel_export_deadline,unixepoch()+45)
-             WHERE operation_id=? RETURNING kernel_export_deadline<=unixepoch()",
-            [&self.id],
-            |row| row.get(0),
-        )?;
+        let expired = kernel_export_expired(c, &self.id)?;
         let result = if expired {
             Err(Fault::new("E_CAPTURE_TIMEOUT", "Kernel CoW anchor import did not settle while the source was held"))
         } else if self.stage == "exporting" {
@@ -769,11 +803,7 @@ impl Job {
                 ep.command(&format!("STANDBY_WAKE {scope}"))?;
             }
             current if current == self.original => {
-                let reason: Option<String> = c.db.query_row(
-                    "SELECT error FROM managed_fork_batches WHERE operation_id=?",
-                    [&self.id],
-                    |row| row.get(0),
-                )?;
+                let reason = batch_error(c, &self.id)?;
                 finish_abort(c, &self.id, reason.as_deref())?;
             }
             _ => {}
@@ -1052,6 +1082,25 @@ impl Actor {
         }
     }
 
+    fn spawn(
+        &self,
+        name: &str,
+        error_code: &'static str,
+        work: impl FnOnce() -> Completion + Send + 'static,
+    ) -> Result<()> {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                if tx.send(work()).is_ok() {
+                    wake.notify();
+                }
+            })
+            .map_err(|error| Fault::new(error_code, error.to_string()))?;
+        Ok(())
+    }
+
     fn prepare_anchor(&mut self, c: &Catalog, j: &Job, ep: &Endpoint) -> Result<bool> {
         if let Some(entry) = self.anchors.get_mut(&j.id) {
             return match entry {
@@ -1071,14 +1120,9 @@ impl Actor {
         }
         let preparation = kernel_mm_anchor::prepare(c, &j.resource, c.execution(&j.inc)?)?;
         let id = j.id.clone();
-        let tx = self.tx.clone();
-        let wake = self.wake.clone();
-        thread::Builder::new().name("capture-anchor".into()).spawn(move || {
-            let reply = preparation.start();
-            if tx.send(Completion::Anchor(id, reply)).is_ok() {
-                wake.notify();
-            }
-        }).map_err(|error| Fault::new("E_KERNEL_ANCHOR_UNAVAILABLE", error.to_string()))?;
+        self.spawn("capture-anchor", "E_KERNEL_ANCHOR_UNAVAILABLE", move || {
+            Completion::Anchor(id, preparation.start())
+        })?;
         self.anchors.insert(j.id.clone(), Anchor::Preparing);
         Ok(false)
     }
@@ -1196,8 +1240,7 @@ impl Actor {
                             _ => false,
                         },
                         Err(error) => {
-                            c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
-                                params![error.message,job.id,error.message])?;
+                            set_batch_error(c, &job.id, &error.message)?;
                             let delay = Duration::from_millis(240);
                             self.pivot_backoff.insert(job.id.clone(), (Instant::now() + delay, delay));
                             false
@@ -1244,10 +1287,10 @@ impl Actor {
         for id in discard {
             self.anchors.remove(&id);
         }
-        let jobs = {
+        let jobs = c.query_vec(
             // Keep the original command stable across reconnects. The running
             // VMM may already have accepted it even before the first catalog write.
-            let mut q=c.db.prepare("SELECT operation_id,source_incarnation,capture_id,session,token,anchor,stage,original,network_gate,
+            "SELECT operation_id,source_incarnation,capture_id,session,token,anchor,stage,original,network_gate,
                 json_remove(pivot_json,'$.admitted_grant_id','$.reconciled_writer'),o.kind,
                 selected_memory_fork_backend='kernel_cow',credential_relay_hold,cancel_requested,restore_capture_id,volume_restore_policy
                 FROM managed_fork_batches b JOIN operations o USING(operation_id)
@@ -1259,31 +1302,18 @@ impl Actor {
                 ORDER BY CASE
                     WHEN stage IN ('kernel_abandon','failure_return','source_return','waking') THEN 0
                     WHEN stage IN ('standby','holding','pivoting','pivot_aborting','exporting','kernel_confirming') THEN 1
-                    WHEN stage='children' THEN 3 ELSE 2 END, b.rowid")?;
-            let result = q
-                .query_map([], |r| {
-                    Ok(Job {
-                        id: r.get(0)?,
-                        inc: r.get(1)?,
-                        resource: r.get(2)?,
-                        session: r.get(3)?,
-                        token: r.get(4)?,
-                        anchor: r.get(5)?,
-                        stage: r.get(6)?,
-                        original: r.get(7)?,
-                        network: r.get(8)?,
-                        pivot: r.get(9)?,
-                        kind: r.get(10)?,
-                        kernel_cow: r.get(11)?,
-                        credential_relay_hold: r.get(12)?,
-                        cancel_requested: r.get(13)?,
-                        target: r.get(14)?,
-                        mode: r.get(15)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            result
-        };
+                    WHEN stage='children' THEN 3 ELSE 2 END, b.rowid",
+            [],
+            |r| {
+                Ok(Job {
+                    id: r.get(0)?, inc: r.get(1)?, resource: r.get(2)?, session: r.get(3)?,
+                    token: r.get(4)?, anchor: r.get(5)?, stage: r.get(6)?, original: r.get(7)?,
+                    network: r.get(8)?, pivot: r.get(9)?, kind: r.get(10)?, kernel_cow: r.get(11)?,
+                    credential_relay_hold: r.get(12)?, cancel_requested: r.get(13)?,
+                    target: r.get(14)?, mode: r.get(15)?,
+                })
+            },
+        )?;
         for job in jobs {
             let durable = job.durable_step();
             // The capture can stay parked while a transfer or Bucket commit owns the next action.
@@ -1299,8 +1329,7 @@ impl Actor {
                 if job.stage == "kernel_abandon" {
                     eprintln!("resourced Kernel CoW source return {}: {}", job.id, error.message);
                 } else {
-                    c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
-                        params![error.message,job.id,error.message])?;
+                    set_batch_error(c, &job.id, &error.message)?;
                 }
                 if durable {
                     job.reconcile_durable_failure(c, error)?;
@@ -1387,10 +1416,7 @@ impl Actor {
                     }
                 };
                 if done {
-                    let reason: Option<String> = c.db.query_row(
-                        "SELECT error FROM managed_fork_batches WHERE operation_id=?", [&j.id],
-                        |row| row.get(0),
-                    )?;
+                    let reason = batch_error(c, &j.id)?;
                     finish_abort(c, &j.id, reason.as_deref())?;
                 }
             }
@@ -1400,15 +1426,11 @@ impl Actor {
                     crate::saved_files::record_mounts(c, &ep, &j.id)?;
                 }
                 let job = j.clone();
-                let tx = self.tx.clone();
-                let wake = self.wake.clone();
                 let started = Instant::now();
-                thread::Builder::new().name("capture-source-gate".into()).spawn(move || {
+                self.spawn("capture-source-gate", "E_RESOURCED_UNAVAILABLE", move || {
                     let reply = job.await_source(&ep);
-                    if tx.send(Completion::Source(job, started, reply)).is_ok() {
-                        wake.notify();
-                    }
-                }).map_err(|error| Fault::new("E_RESOURCED_UNAVAILABLE", error.to_string()))?;
+                    Completion::Source(job, started, reply)
+                })?;
                 self.active.insert(j.id.clone());
             }
             "standby" => {
@@ -1445,12 +1467,8 @@ impl Actor {
                     j.gate(&ep, "ABORT", "")?;
                     return Ok(());
                 }
-                if inv.source_disposition==j.original {
-                    let reason: Option<String> = c.db.query_row(
-                        "SELECT error FROM managed_fork_batches WHERE operation_id=?",
-                        [&j.id],
-                        |row| row.get(0),
-                    )?;
+                if inv.source_disposition == j.original {
+                    let reason = batch_error(c, &j.id)?;
                     let reason = reason.as_deref().or((!j.cancel_requested).then_some("native capture refused"));
                     finish_abort(c, &j.id, reason)?;
                 }
@@ -1518,14 +1536,10 @@ impl Actor {
                 let plan = j.pivot.as_deref().ok_or_else(|| conflict("missing pivot plan"))?;
                 let command = format!("{verb} {scope} {plan}");
                 let id = j.id.clone();
-                let tx = self.tx.clone();
-                let wake = self.wake.clone();
-                thread::Builder::new().name("capture-pivot".into()).spawn(move || {
+                self.spawn("capture-pivot", "E_RESOURCED_UNAVAILABLE", move || {
                     let reply = ep.command_with_timeout(&command, Duration::from_secs(90));
-                    if tx.send(Completion::Pivot(id, action, reply)).is_ok() {
-                        wake.notify();
-                    }
-                }).map_err(|error| Fault::new("E_RESOURCED_UNAVAILABLE", error.to_string()))?;
+                    Completion::Pivot(id, action, reply)
+                })?;
                 self.active.insert(j.id.clone());
             }
             "exporting" | "kernel_confirming" if j.kernel_cow => j.kernel_export(c, objects, escrow, &ep, self.prepared(&j.id))?,
@@ -1594,15 +1608,32 @@ pub(crate) fn source_exited(tx:&rusqlite::Transaction<'_>,inc:&str)->Result<()> 
     }
     Ok(())
 }
-pub(crate) fn finish_abort(c:&mut Catalog,id:&str,error:Option<&str>)->Result<()> {
-    let tx=c.db.transaction()?;
-    tx.execute("UPDATE managed_fork_batches SET source_released=1,stage='aborted',error=? WHERE operation_id=?",params![error,id])?;
+pub(crate) fn abort_batch(
+    c: &mut Catalog,
+    id: &str,
+    stage: &str,
+    release_source: bool,
+    error: Option<&str>,
+    release_budget: bool,
+) -> Result<()> {
+    let tx = c.db.transaction()?;
+    tx.execute(
+        "UPDATE managed_fork_batches SET stage=?, source_released=CASE WHEN ? THEN 1 ELSE source_released END,
+         error=CASE WHEN ? IS NOT NULL OR ? THEN ? ELSE error END WHERE operation_id=?",
+        params![stage, release_source, error, release_budget, error, id],
+    )?;
     drop_capture_pins(&tx, id)?;
-    tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1 WHERE operation_id=? AND phase='NEW'",[id])?;
-    tx.execute("UPDATE managed_budget_holds SET state='released' WHERE operation_id=? AND state='reserved'",[id])?;
-    tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?",[id])?;
+    tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1 WHERE operation_id=? AND phase='NEW'", [id])?;
+    if release_budget {
+        tx.execute("UPDATE managed_budget_holds SET state='released' WHERE operation_id=? AND state='reserved'", [id])?;
+    }
+    tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?", [id])?;
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn finish_abort(c: &mut Catalog, id: &str, error: Option<&str>) -> Result<()> {
+    abort_batch(c, id, "aborted", true, error, true)
 }
 pub(crate) fn drop_capture_pins(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind IN ('fork_capture','kernel_anchor_export','rollback_target') AND owner_id=? AND state='active'", [id])?;
@@ -1632,20 +1663,14 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
     )?;
     let base: Machine = serde_json::from_str(&template).map_err(invalid)?;
     let disks: BTreeMap<String, (String,String)> = serde_json::from_str(&disks).map_err(invalid)?;
-    let mut pending = {
-        let mut q=c.db.prepare("SELECT ch.operation_id,ch.name,ch.instance_id,ch.prior_epoch FROM managed_fork_children ch LEFT JOIN operations o ON o.operation_id=ch.operation_id WHERE ch.batch_id=? AND o.operation_id IS NULL AND ch.cancelled=0 AND ch.capture_lost=0 AND ch.admission_error IS NULL ORDER BY ch.ordinal")?;
-        let rows = q
-            .query_map([&j.id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
+    let mut pending = c.query_vec(
+        "SELECT ch.operation_id,ch.name,ch.instance_id,ch.prior_epoch FROM managed_fork_children ch
+         LEFT JOIN operations o ON o.operation_id=ch.operation_id
+         WHERE ch.batch_id=? AND o.operation_id IS NULL AND ch.cancelled=0 AND ch.capture_lost=0
+           AND ch.admission_error IS NULL ORDER BY ch.ordinal",
+        [&j.id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+    )?;
     if j.kernel_cow && !pending.is_empty() {
         if let Err(error) = crate::kernel_mm_anchor::acquire(c, &j.id, &j.resource) {
             if error.code != "E_CAPTURE_LOST" {
@@ -1688,13 +1713,7 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
             }
         }
         let inc = key(&op, "vmm", 0);
-        let digest = format!(
-            "sha256:{}",
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(format!(
-                "{}:{}:{}",
-                parent.request_digest, j.resource, name
-            )))
-        );
+        let digest = sha256_digest(format!("{}:{}:{}", parent.request_digest, j.resource, name).as_bytes());
         let spec = serde_json::to_string(&machine).map_err(invalid)?;
         let devices = serde_json::to_string(&devices).map_err(invalid)?;
         launches.push((op, name, instance, epoch, inc, digest, spec, devices));
@@ -1803,15 +1822,7 @@ pub(crate) fn metadata(
         sealed_file(&checkpoint)?,
         sealed_file(descriptor.as_bytes())?,
     ];
-    let table = ["checkpoint", "ram_descriptor"]
-        .iter()
-        .enumerate()
-        .map(|(index, role)| crate::ipc::FdEntry {
-            index,
-            resource_id: spec.capture_id.clone(),
-            role: role.to_string(),
-        })
-        .collect();
+    let table = ipc::fd_entries(&spec.capture_id, &["checkpoint", "ram_descriptor"]);
     Ok((
         json!({"capture_id":spec.capture_id,"checkpoint_bytes":checkpoint.len(),"descriptor_bytes":descriptor.len()}),
         table,
@@ -1822,7 +1833,6 @@ pub(crate) fn kernel_metadata(
     c: &Catalog,
     op: &Operation,
 ) -> Result<(Value, Vec<crate::ipc::FdEntry>, Vec<std::os::fd::OwnedFd>, crate::managed_kernel_cow::Import)> {
-    use sha2::{Digest, Sha256};
     let target = &op.operation_id;
     let restore = restore(c, target)?.ok_or_else(|| invalid("missing fork source"))?;
     let checkpoint: Vec<u8> = c.db.query_row(
@@ -1833,24 +1843,19 @@ pub(crate) fn kernel_metadata(
         |row| row.get(0),
     ).optional()?.ok_or_else(|| conflict("target has no authorized Kernel CoW capture"))?;
     let (anchor, donor) = crate::kernel_mm_anchor::acquire(c, &restore.batch_id, &restore.capture_id)?;
-    let checkpoint_digest = format!("sha256:{:x}", Sha256::digest(&checkpoint));
+    let checkpoint_digest = sha256_digest(&checkpoint);
     let import = crate::managed_kernel_cow::Import {
         capture_id: restore.capture_id.clone(),
-        proof_digest: format!("sha256:{:x}", Sha256::digest(format!(
-            "KernelCowImport/1\0{}\0{target}\0{}\0{checkpoint_digest}",
-            restore.capture_id, anchor.layout_digest,
-        ))),
+        proof_digest: sha256_digest(
+            format!(
+                "KernelCowImport/1\0{}\0{target}\0{}\0{checkpoint_digest}",
+                restore.capture_id, anchor.layout_digest,
+            )
+            .as_bytes(),
+        ),
     };
     let descriptors = vec![donor, sealed_file(&checkpoint)?];
-    let table = ["kernel_mm_anchor", "checkpoint"]
-        .into_iter()
-        .enumerate()
-        .map(|(index, role)| crate::ipc::FdEntry {
-            index,
-            resource_id: restore.capture_id.clone(),
-            role: role.into(),
-        })
-        .collect();
+    let table = ipc::fd_entries(&restore.capture_id, &["kernel_mm_anchor", "checkpoint"]);
     Ok((
         json!({"capture_id":restore.capture_id, "checkpoint_bytes":checkpoint.len(), "regions":anchor.regions}),
         table,
@@ -1866,12 +1871,8 @@ pub(crate) fn activation_input(c: &Catalog, op: &Operation) -> Result<Value> {
         |row| row.get(0),
     )?;
     let profile = if selected == "kernel_cow" { PROFILE } else { "parked" };
-    let profile_digest = format!(
-        "sha256:{:x}",
-        <sha2::Sha256 as sha2::Digest>::digest(format!(
-            "{}:{profile}:{}",
-            op.bundle_digest, spec.helper_digest
-        ))
+    let profile_digest = sha256_digest(
+        format!("{}:{profile}:{}", op.bundle_digest, spec.helper_digest).as_bytes(),
     );
     let mut plan = json!({"capture_resource_id":spec.capture_id,"capture_anchor":spec.anchor,"profile_digest":profile_digest,"helper_digest":spec.helper_digest});
     if let Some(network)=crate::activation_catalog::captured_network_input(c,&spec.capture_id,op)? {

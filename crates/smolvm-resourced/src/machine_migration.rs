@@ -3,7 +3,7 @@
 use crate::activation_runtime::ActivationRuntime;
 use crate::boot_environment;
 use crate::catalog::{Catalog, Execution, Operation};
-use crate::ipc::{valid_digest, valid_id, Expected, Fault, Request, Result, PROTOCOL};
+use crate::ipc::{sha256_digest as digest, valid_digest, valid_id, Expected, Fault, Request, Result};
 use crate::managed::{self, Device, Machine};
 use crate::migration_product_volumes as products;
 use crate::native_control::Endpoint as NativeEndpoint;
@@ -16,7 +16,6 @@ use crate::statepoints::StatePoints;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -209,10 +208,6 @@ fn fenced(message: &str) -> Fault {
     Fault::new("E_FENCE_UNPROVEN", message)
 }
 
-fn digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
-
 fn encode(value: impl Serialize) -> Result<String> {
     serde_json::to_string(&value).map_err(|error| Fault::invalid(error.to_string()))
 }
@@ -363,18 +358,19 @@ impl Input {
     }
 
     fn native(&self, expected: Expected, payload: Value) -> Request {
-        Request {
-            protocol: PROTOCOL.into(),
-            request_id: "machine-migration".into(),
-            method: "MachineMigrationStep".into(),
-            route_id: Some("deep".into()),
-            bundle_digest: Some(self.endpoint().bundle_digest.clone()),
-            operation_id: Some(self.op()),
-            request_digest: Some(self.ticket_digest.clone()),
-            expected: Some(expected),
-            fd_table: Vec::new(),
+        Request::for_operation(
+            "MachineMigrationStep",
+            Some(self.op()),
+            Some(self.ticket_digest.clone()),
+            "deep".into(),
+            self.endpoint().bundle_digest.clone(),
+            Some(expected),
             payload,
-        }
+        )
+    }
+
+    fn native_current(&self) -> Request {
+        self.native(self.endpoint().execution.clone(), json!({}))
     }
 
     fn check(&self, received: Option<&Value>, step: &str, endpoint: &Endpoint) -> Result<String> {
@@ -431,7 +427,7 @@ impl Input {
     }
 }
 
-fn verify_bundle_handshake(manifest: &Value, executable: &str, bundle: &str, reader: &str) -> Result<()> {
+pub(crate) fn verify_bundle_handshake(manifest: &Value, executable: &str, bundle: &str, reader: &str) -> Result<()> {
     struct Verified {
         executable: String,
         bundle: String,
@@ -1083,119 +1079,79 @@ fn hold_source(
         [&op.operation_id],
         |row| row.get(0),
     )?;
-    if input.ticket().mode == "cold" {
+    let (generation_ids, devices, capture_id, manifest_digest, paused_at, profile) = if input.ticket().mode == "cold" {
         if stage != "cold_hold" {
             return Err(pending("source is still entering the disk-only capture boundary"));
         }
         let (session, token) = source_hold_scope(catalog, &op.operation_id)?;
-        let endpoint = crate::native_control::Endpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+        let endpoint = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
         require_held_reply(&endpoint.command(&format!("CAPTURE_QUERY {session} {token}"))?, session, &token, false)?;
         let devices = cold_source_disks(catalog, objects, &execution, &op.operation_id, &token, plan.devices)?;
-        let generation_ids = devices.iter().map(|device| device.disk.generation_id.clone())
-            .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let generation_ids: Vec<_> = devices.iter().map(|d| d.disk.generation_id.clone())
+            .collect::<BTreeSet<_>>().into_iter().collect();
         if !crate::bucket_online::require_commit(catalog, &op, &generation_ids)? {
             return Err(pending("the complete held Bucket writer set is awaiting its remote commit"));
         }
-        let product_volumes = product_volumes(catalog, input, &devices)?;
-        products::check_held(catalog, &input.ticket().id, &product_volumes)?;
-        let details = HeldDetails { generation_ids, capture_operation_id: op.operation_id,
-            machine: plan.machine, devices, profile: None, product_volumes };
-        let manifest_digest = digest(encode(&details)?.as_bytes());
-        return remember(catalog, input, "held", json!({"details":details,"manifest_digest":manifest_digest}));
-    }
-    if stage != "durable_hold" {
-        return Err(pending(
-            "source is still entering the held capture boundary",
-        ));
-    }
-    let record = source_point(catalog, input)?;
-    if record.phase != "durable" {
-        return Err(pending("source StatePoint bytes are being exported"));
-    }
-    if !crate::bucket_online::require_capture_commit(catalog, &op, &record)? {
-        return Err(pending("the complete held Bucket writer set is awaiting its remote commit"));
-    }
-    let endpoint =
-        crate::native_control::Endpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
-    let reply = endpoint.command(&format!(
-        "CAPTURE_QUERY {} {}",
-        record.export.session, record.export.hold_token
-    ))?;
-    require_held_reply(&reply, record.export.session, &record.export.hold_token, false)?;
-    let mut devices = Vec::new();
-    for (slot, device) in record
-        .point
-        .devices
-        .iter()
-        .filter_map(|d| d.block())
-        .enumerate()
-    {
-        let generation = device
-            .writable_head_id
-            .as_ref()
-            .unwrap_or(&device.generation_id);
-        let disk = plan
-            .machine
-            .disks
-            .get(slot)
-            .ok_or_else(|| fenced("captured disk slot is absent from managed launch"))?;
-        if disk.attachment_id != device.attachment_id
-            || disk.device_id != device.device_id
-            || disk.role != device.role
-        {
-            return Err(fenced("captured disk differs from managed launch"));
+        (generation_ids, devices, None, None, None, None)
+    } else {
+        if stage != "durable_hold" {
+            return Err(pending("source is still entering the held capture boundary"));
         }
-        devices.push(Device {
-            disk: managed::Disk {
-                generation_id: generation.clone(),
-                volume_id: None,
-                ..disk.clone()
-            },
-            volume_id: device.volume_id.clone(),
-            head_id: None,
-            capacity_bytes: device.capacity_bytes,
-            reattach: false,
-        });
-    }
-    if devices.len() != plan.machine.disks.len() {
-        return Err(fenced(
-            "captured writable device set differs from managed launch",
-        ));
-    }
-    if record
-        .point
-        .devices
-        .iter()
-        .filter(|device| device.is_network())
-        .count()
-        != usize::from(plan.machine.network.is_some())
-    {
-        return Err(fenced(
-            "captured network inventory differs from the managed launch",
-        ));
-    }
+        let record = source_point(catalog, input)?;
+        if record.phase != "durable" {
+            return Err(pending("source StatePoint bytes are being exported"));
+        }
+        if !crate::bucket_online::require_capture_commit(catalog, &op, &record)? {
+            return Err(pending("the complete held Bucket writer set is awaiting its remote commit"));
+        }
+        let endpoint = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+        let reply = endpoint.command(&format!("CAPTURE_QUERY {} {}", record.export.session, record.export.hold_token))?;
+        require_held_reply(&reply, record.export.session, &record.export.hold_token, false)?;
+        let mut devices = Vec::new();
+        for (slot, device) in record.point.devices.iter().filter_map(|d| d.block()).enumerate() {
+            let generation = device.writable_head_id.as_ref().unwrap_or(&device.generation_id);
+            let disk = plan.machine.disks.get(slot)
+                .ok_or_else(|| fenced("captured disk slot is absent from managed launch"))?;
+            if disk.attachment_id != device.attachment_id || disk.device_id != device.device_id || disk.role != device.role {
+                return Err(fenced("captured disk differs from managed launch"));
+            }
+            devices.push(Device {
+                disk: managed::Disk { generation_id: generation.clone(), volume_id: None, ..disk.clone() },
+                volume_id: device.volume_id.clone(), head_id: None, capacity_bytes: device.capacity_bytes, reattach: false,
+            });
+        }
+        if devices.len() != plan.machine.disks.len() {
+            return Err(fenced("captured writable device set differs from managed launch"));
+        }
+        if record.point.devices.iter().filter(|d| d.is_network()).count() != usize::from(plan.machine.network.is_some()) {
+            return Err(fenced("captured network inventory differs from the managed launch"));
+        }
+        let parked_at: Option<i64> = catalog.db.query_row(
+            "SELECT parked_at_unix_ms FROM machine_migrations WHERE migration_id=?",
+            [&input.ticket().id],
+            |row| row.get(0),
+        )?;
+        (record.point.disk_generations, devices, Some(capture), Some(record.manifest_digest), parked_at, profile)
+    };
     let product_volumes = product_volumes(catalog, input, &devices)?;
     products::check_held(catalog, &input.ticket().id, &product_volumes)?;
-    let parked_at: Option<i64> = catalog.db.query_row(
-        "SELECT parked_at_unix_ms FROM machine_migrations WHERE migration_id=?",
-        [&input.ticket().id],
-        |row| row.get(0),
-    )?;
     let details = HeldDetails {
-        generation_ids: record.point.disk_generations,
+        generation_ids,
         capture_operation_id: op.operation_id,
         machine: plan.machine,
         devices,
         profile,
         product_volumes,
     };
-    remember(
-        catalog,
-        input,
-        "held",
-        json!({"capture_id":capture,"manifest_digest":record.manifest_digest,
-        "paused_at_unix_ms":parked_at,"details":details}),
-    )
+    let mut body = json!({
+        "manifest_digest": match manifest_digest { Some(d) => json!(d), None => json!(digest(encode(&details)?.as_bytes())) },
+        "details": details,
+    });
+    if let Some(id) = capture_id {
+        body["capture_id"] = json!(id);
+        body["paused_at_unix_ms"] = json!(paused_at);
+    }
+    remember(catalog, input, "held", body)
 }
 
 fn inspect(catalog: &mut Catalog, input: &Input, boot: &str) -> Result<Value> {
@@ -2108,106 +2064,78 @@ fn source_fence(
     }
     let transfer = requested_transfer(input);
     check_ready_network(input, transfer.as_ref())?;
-    if input.endpoint().execution.incarnation_id.is_none() {
-        let (epoch, incarnation, active) =
-            crate::catalog::binding(&catalog.db, "deep", &input.endpoint().execution.instance_id)?;
-        if epoch != input.endpoint().execution.execution_epoch
-            || incarnation.is_some()
-            || active.as_deref() != Some(&input.op())
-        {
-            return Err(fenced("stopped writer slot or migration operation changed"));
-        }
-        let (execution, _) = source_plan(catalog, input)?;
-        let details: HeldDetails = serde_json::from_value(hold["details"].clone())
-            .map_err(|_| fenced("stopped source hold receipt is malformed"))?;
-        for device in details
-            .devices
-            .iter()
-            .filter(|device| !device.disk.read_only)
-        {
-            let head: String = catalog.db.query_row(
-                "SELECT head_resource_id FROM volume_heads WHERE volume_id=?",
-                [&device.volume_id],
-                |r| r.get(0),
-            )?;
-            let closure = catalog.block_closure(&head)?;
-            crate::blocks::fence_head_for_seal(objects, &closure[0], false)?;
-        }
-        let overlay_fence = match transfer.as_ref() {
-            Some(transfer) => close_source_tap(catalog, input, network, &execution, transfer)?,
-            None => None,
+    let (execution, capture_id, manifest_digest, writer_gate, relay_gate, tap_gate) =
+        if input.endpoint().execution.incarnation_id.is_none() {
+            let (epoch, incarnation, active) =
+                crate::catalog::binding(&catalog.db, "deep", &input.endpoint().execution.instance_id)?;
+            if epoch != input.endpoint().execution.execution_epoch
+                || incarnation.is_some()
+                || active.as_deref() != Some(&input.op())
+            {
+                return Err(fenced("stopped writer slot or migration operation changed"));
+            }
+            let (execution, _) = source_plan(catalog, input)?;
+            let details: HeldDetails = serde_json::from_value(hold["details"].clone())
+                .map_err(|_| fenced("stopped source hold receipt is malformed"))?;
+            for device in details.devices.iter().filter(|d| !d.disk.read_only) {
+                let head: String = catalog.db.query_row(
+                    "SELECT head_resource_id FROM volume_heads WHERE volume_id=?",
+                    [&device.volume_id],
+                    |r| r.get(0),
+                )?;
+                let closure = catalog.block_closure(&head)?;
+                crate::blocks::fence_head_for_seal(objects, &closure[0], false)?;
+            }
+            (execution, None, hold["manifest_digest"].clone(), "confirmed_stopped", "exited", "retired")
+        } else {
+            let (execution, session, token, capture_id, manifest_digest) = if input.ticket().mode == "cold" {
+                let (execution, plan) = source_plan(catalog, input)?;
+                let (session, token) = source_hold_scope(catalog, &input.op())?;
+                let details: HeldDetails = serde_json::from_value(hold["details"].clone())
+                    .map_err(|_| fenced("cold source hold receipt is malformed"))?;
+                let current = cold_source_disks(catalog, objects, &execution, &input.op(), &token, plan.devices)?;
+                if encode(current)? != encode(&details.devices)? {
+                    return Err(fenced("cold migration writer cut changed"));
+                }
+                (execution, session, token, None, hold["manifest_digest"].clone())
+            } else {
+                let record = source_point(catalog, input)?;
+                if record.phase != "durable" {
+                    return Err(fenced("source StatePoint no longer owns the exact held writer pivot"));
+                }
+                let execution = catalog.execution(&record.point.incarnation_id)?;
+                let operation = catalog.operation(&record.operation_id)?;
+                let sealed = points.migration_disk_roots(catalog, objects, &record, &operation, &execution)?;
+                if sealed != record.point.disk_generations
+                    || record.point.devices.iter().filter(|d| d.is_network()).count() != usize::from(transfer.is_some())
+                {
+                    return Err(fenced("source writer set or measured network inventory changed"));
+                }
+                (execution, record.export.session, record.export.hold_token, Some(record.export.capture_id), json!(record.manifest_digest))
+            };
+            let endpoint = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+            require_held_reply(&endpoint.command(&format!("CAPTURE_STOP_RESERVE {session} {token}"))?, session, &token, true)?;
+            (execution, capture_id, manifest_digest, "capture_stop_reserved", "parked", "closed")
         };
-        return remember(
-            catalog,
-            input,
-            "fenced",
-            json!({
-            "manifest_digest":hold["manifest_digest"],"details":{"ready_proof":ready,
-                "writer_gate":"confirmed_stopped","relay_gate":"exited",
-                "tap_gate":transfer.as_ref().map(|_|"retired"),"overlay_fence":overlay_fence}}),
-        );
-    }
-    if input.ticket().mode == "cold" {
-        let (execution, plan) = source_plan(catalog, input)?;
-        let (session, token) = source_hold_scope(catalog, &input.op())?;
-        let details: HeldDetails = serde_json::from_value(hold["details"].clone())
-            .map_err(|_| fenced("cold source hold receipt is malformed"))?;
-        let current = cold_source_disks(catalog, objects, &execution, &input.op(), &token, plan.devices)?;
-        if encode(current)? != encode(&details.devices)? {
-            return Err(fenced("cold migration writer cut changed"));
+    let overlay_fence = transfer
+        .as_ref()
+        .map(|transfer| close_source_tap(catalog, input, network, &execution, transfer))
+        .transpose()?
+        .flatten();
+    let mut body = json!({
+        "manifest_digest": manifest_digest,
+        "details": {
+            "ready_proof": ready,
+            "writer_gate": writer_gate,
+            "relay_gate": relay_gate,
+            "tap_gate": transfer.as_ref().map(|_| tap_gate),
+            "overlay_fence": overlay_fence,
         }
-        let endpoint = crate::native_control::Endpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
-        require_held_reply(&endpoint.command(&format!("CAPTURE_STOP_RESERVE {session} {token}"))?, session, &token, true)?;
-        let overlay_fence = match transfer.as_ref() {
-            Some(transfer) => close_source_tap(catalog, input, network, &execution, transfer)?,
-            None => None,
-        };
-        return remember(catalog, input, "fenced", json!({
-            "manifest_digest":hold["manifest_digest"], "details":{"ready_proof":ready,
-            "writer_gate":"capture_stop_reserved","relay_gate":"parked",
-            "tap_gate":transfer.as_ref().map(|_|"closed"),"overlay_fence":overlay_fence}
-        }));
+    });
+    if let Some(id) = capture_id {
+        body["capture_id"] = json!(id);
     }
-    let record = source_point(catalog, input)?;
-    if record.phase != "durable" {
-        return Err(fenced(
-            "source StatePoint no longer owns the exact held writer pivot",
-        ));
-    }
-    let endpoint =
-        crate::native_control::Endpoint::load(&catalog.db, &record.point.incarnation_id, boot)?;
-    let execution = catalog.execution(&record.point.incarnation_id)?;
-    let operation = catalog.operation(&record.operation_id)?;
-    let sealed = points.migration_disk_roots(catalog, objects, &record, &operation, &execution)?;
-    if sealed != record.point.disk_generations
-        || record
-            .point
-            .devices
-            .iter()
-            .filter(|device| device.is_network())
-            .count()
-            != usize::from(transfer.is_some())
-    {
-        return Err(fenced(
-            "source writer set or measured network inventory changed",
-        ));
-    }
-    let scope = format!("{} {}", record.export.session, record.export.hold_token);
-    let status = endpoint.command(&format!("CAPTURE_STOP_RESERVE {scope}"))?;
-    require_held_reply(&status, record.export.session, &record.export.hold_token, true)?;
-    let overlay_fence = match transfer.as_ref() {
-        Some(transfer) => close_source_tap(catalog, input, network, &execution, transfer)?,
-        None => None,
-    };
-    remember(
-        catalog,
-        input,
-        "fenced",
-        json!({"capture_id":record.export.capture_id,
-        "manifest_digest":record.manifest_digest, "details":{"ready_proof": ready,
-        "writer_gate":"capture_stop_reserved","relay_gate":"parked",
-        "tap_gate":transfer.as_ref().map(|_|"closed"),"overlay_fence":overlay_fence}}),
-    )
+    remember(catalog, input, "fenced", body)
 }
 
 fn require_local(
@@ -2237,6 +2165,29 @@ fn record_decision(catalog: &Catalog, input: &Input, prior: Option<&str>) -> Res
     Ok(())
 }
 
+fn release_saved_import(
+    catalog: &mut Catalog,
+    imports: &mut crate::disk_closure_import::Actor,
+    input: &Input,
+    raw: &str,
+    migration_id: Option<&str>,
+) -> Result<()> {
+    let spec: Value =
+        serde_json::from_str(raw).map_err(|error| Fault::invalid(error.to_string()))?;
+    let request = input.native(
+        input.endpoint().execution.clone(),
+        json!({
+            "import_id": spec["import_id"],
+            "closure_digest": spec["closure_digest"],
+            "worker_manifest_digest": spec["worker_manifest_digest"]
+        }),
+    );
+    match imports.release(catalog, &request, migration_id) {
+        Err(error) if error.code != "E_NOT_FOUND" => Err(error),
+        _ => Ok(()),
+    }
+}
+
 fn release_import(
     catalog: &mut Catalog,
     imports: &mut crate::disk_closure_import::Actor,
@@ -2249,15 +2200,7 @@ fn release_import(
         |row| row.get(0),
     )?;
     if let Some(raw) = present {
-        let spec: Value =
-            serde_json::from_str(&raw).map_err(|error| Fault::invalid(error.to_string()))?;
-        let request = input.native(input.endpoint().execution.clone(), json!({"import_id":spec["import_id"],
-            "closure_digest":spec["closure_digest"],"worker_manifest_digest":spec["worker_manifest_digest"]}));
-        if let Err(error) = imports.release(catalog, &request, Some(&input.ticket().id)) {
-            if error.code != "E_NOT_FOUND" {
-                return Err(error);
-            }
-        }
+        release_saved_import(catalog, imports, input, &raw, Some(&input.ticket().id))?;
     }
     if input.ticket().mode == "live" {
         // An interrupted StatePoint import can have published the verified
@@ -2354,11 +2297,11 @@ pub(crate) fn query_boot_environment(catalog: &Catalog, request: &Request) -> Re
     let (_, _, expected) = request.scope()?;
     let attempt: boot_environment::Attempt = request.payload()?;
     let id = &operation.operation_id;
-    let eligible: bool = catalog.db.query_row(
+    let eligible = catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='target' AND native_operation_id=?
          AND ticket_digest=? AND json_extract(ticket_json,'$.mode')='cold'
          AND state IN ('prepared','active','complete'))",
-        params![id,operation.request_digest], |r|r.get(0),
+        params![id, operation.request_digest],
     )?;
     if !eligible
         || operation.kind != "launch"
@@ -2375,7 +2318,7 @@ pub(crate) fn query_boot_environment(catalog: &Catalog, request: &Request) -> Re
 }
 
 fn seal_aborted_target_heads(catalog: &mut Catalog, objects: &File, input: &Input) -> Result<()> {
-    let native = input.native(input.endpoint().execution.clone(), json!({}));
+    let native = input.native_current();
     let operation = match catalog.matching_operation(&native) {
         Ok(operation) => operation,
         Err(error) if error.code == "E_NOT_FOUND" => return Ok(()),
@@ -2508,12 +2451,10 @@ fn abort_target_tap(catalog: &Catalog, network: &mut NetworkRuntime, input: &Inp
         Err(error) if error.code == "E_NOT_FOUND" => (),
         Err(error) => return Err(error),
     }
-    let unresolved: bool = catalog.db.query_row(
+    if catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM network_attachments WHERE operation_id=? AND state='unknown')",
         [&input.op()],
-        |r| r.get(0),
-    )?;
-    if unresolved {
+    )? {
         return Err(fenced(
             "target network preparation must be reconciled before abort",
         ));
@@ -2539,7 +2480,7 @@ impl crate::worker::Worker {
         }
         let incarnation = execution.incarnation_id.clone();
         self.finalize_scoped_execution(execution)?;
-        let fenced: bool = self.catalog.db.query_row(
+        if !self.catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM instance_bindings b JOIN executions e
                 ON e.instance_id=b.instance_id AND e.route_id=b.route_id AND e.execution_epoch=b.execution_epoch
                 WHERE e.incarnation_id=?1 AND e.execution_epoch=?2 AND e.bundle_digest=?3
@@ -2548,9 +2489,7 @@ impl crate::worker::Worker {
             AND NOT EXISTS(SELECT 1 FROM writer_grants WHERE incarnation_id=?1 AND state<>'released')
             AND NOT EXISTS(SELECT 1 FROM network_tap_leases WHERE incarnation_id=?1 AND state<>'retired')",
             params![incarnation, source.execution.execution_epoch, source.bundle_digest],
-            |row| row.get(0),
-        )?;
-        if !fenced {
+        )? {
             return Err(crate::grants::fence_unproven("cold migration source exit still has unsettled authority"));
         }
         Ok(true)
@@ -2570,7 +2509,8 @@ impl crate::worker::Worker {
         if matches!(step, "hold_source" | "fence_source") && self.cold_migration_source_exited(&input)? {
             return Err(Fault::new("E_MIGRATION_COLD_SOURCE_EXITED", "cold migration source exited before the owner decision"));
         }
-        if state(&self.catalog, &input)?.is_none() {
+        let mut current = state(&self.catalog, &input)?;
+        if current.is_none() {
             if !matches!(
                 step,
                 "inspect_source"
@@ -2593,11 +2533,12 @@ impl crate::worker::Worker {
                     source_plan(&self.catalog, &input)?;
                 }
                 reserve(&self.catalog, &input)?;
+                current = Some(("reserved".into(), None));
             }
         }
         verify_network_intent(&self.catalog, &input)?;
         if let Some(result) = previous(&self.catalog, &input, step)? {
-            let (phase, decision) = state(&self.catalog, &input)?.unwrap();
+            let (phase, decision) = current.as_ref().expect("recorded step has migration state");
             if (phase == "aborted" && step != "abort_target")
                 || (phase == "resumed" && step != "resume_source")
                 || (step == "hold_source" && phase != "held")
@@ -2618,8 +2559,7 @@ impl crate::worker::Worker {
                     }
                     if step == "activate_target" {
                         validate_boot_intent(&self.catalog, &input)?;
-                        let native = input.native(input.endpoint().execution.clone(), json!({}));
-                        let execution = self.scoped_execution(&native)?;
+                        let execution = self.scoped_execution(&input.native_current())?;
                         self.verify_live_execution(&execution)?;
                     }
                 }
@@ -2653,8 +2593,7 @@ impl crate::worker::Worker {
                         ));
                     }
                     if input.ticket().mode == "live" {
-                        let native = input.native(input.endpoint().execution.clone(), json!({}));
-                        self.verify_live_execution(&self.scoped_execution(&native)?)?;
+                        self.verify_live_execution(&self.scoped_execution(&input.native_current())?)?;
                     }
                 }
                 "fence_source" => {
@@ -2672,8 +2611,7 @@ impl crate::worker::Worker {
             }
             return Ok(result);
         }
-        let (phase, decision) =
-            state(&self.catalog, &input)?.unwrap_or_else(|| ("new".into(), None));
+        let (phase, decision) = current.unwrap_or_else(|| ("new".into(), None));
         match (step, phase.as_str()) {
             ("inspect_source", "new") => inspect(&mut self.catalog, &input, &self.boot),
             ("preflight_target", "new" | "reserved") => {
@@ -2784,7 +2722,7 @@ impl crate::worker::Worker {
                         published = Some(receipt);
                     }
                 }
-                let native = input.native(input.endpoint().execution.clone(), json!({}));
+                let native = input.native_current();
                 if input.ticket().mode == "live" && self.catalog.operation(&input.op())?.phase == "NEW" {
                     self.progress_managed_target(&native)?;
                 }
@@ -2937,7 +2875,7 @@ impl crate::worker::Worker {
                         finish_stopped_source(&mut self.catalog, &self.objects, &input)?;
                     }
                     Ok(operation) if operation.phase == "NEW" => {
-                        let native = input.native(input.endpoint().execution.clone(), json!({}));
+                        let native = input.native_current();
                         crate::managed_fork::cancel(
                             &mut self.catalog,
                             &native,
@@ -2957,7 +2895,7 @@ impl crate::worker::Worker {
                     Err(error) => return Err(error),
                 }
                 let reopened = if input.endpoint().execution.incarnation_id.is_some() {
-                    let native = input.native(input.endpoint().execution.clone(), json!({}));
+                    let native = input.native_current();
                     let execution = self.scoped_execution(&native)?;
                     self.verify_live_execution(&execution)?;
                     let reopened =
@@ -2991,17 +2929,16 @@ impl crate::worker::Worker {
                 if input.ticket().mode == "cold" {
                     let operation = self.catalog.operation(&input.op())?;
                     if operation.phase == "NEW" {
-                        let native = input.native(input.endpoint().execution.clone(), json!({}));
+                        let native = input.native_current();
                         let execution = self.scoped_execution(&native)?;
                         self.catalog.db.execute(
                             "UPDATE managed_fork_batches SET stage='cold_retiring' WHERE operation_id=? AND stage='cold_hold'",
                             [&operation.operation_id],
                         )?;
-                        let retiring: bool = self.catalog.db.query_row(
+                        if !self.catalog.exists(
                             "SELECT EXISTS(SELECT 1 FROM managed_fork_batches WHERE operation_id=? AND stage='cold_retiring')",
-                            [&operation.operation_id], |row| row.get(0),
-                        )?;
-                        if !retiring {
+                            [&operation.operation_id],
+                        )? {
                             return Err(fenced("source cannot retire without its exact stopped cut"));
                         }
                         if !self.stop_vmm(&execution)? {
@@ -3068,23 +3005,25 @@ pub(crate) fn consume_prewarm_budget(
 }
 
 pub(crate) fn source_operation(catalog: &Catalog, op: &str) -> Result<bool> {
-    Ok(catalog.db.query_row(
+    catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='source' AND native_operation_id=?)",
-        [op], |row| row.get(0))?)
+        [op],
+    )
 }
 
 pub(crate) fn cold_source_operation(catalog: &Catalog, op: &str) -> Result<bool> {
-    Ok(catalog.db.query_row(
+    catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='source' AND native_operation_id=?
          AND json_extract(ticket_json,'$.mode')='cold')",
-        [op], |row| row.get(0),
-    )?)
+        [op],
+    )
 }
 
 pub(crate) fn is_held_source(catalog: &Catalog, op: &str) -> Result<bool> {
-    Ok(catalog.db.query_row(
+    catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='source' AND native_operation_id=? AND state='held')",
-        [op], |row| row.get(0))?)
+        [op],
+    )
 }
 
 pub(crate) fn reject_source_command(catalog: &Catalog, op: &str) -> Result<()> {
@@ -3099,18 +3038,19 @@ pub(crate) fn reject_source_command(catalog: &Catalog, op: &str) -> Result<()> {
 // A migrated cold launch can have a captured root layered on top of the
 // original installed base. Later managed starts must preserve that root slot.
 pub(crate) fn has_committed_target(catalog: &Catalog, operation: &str) -> Result<bool> {
-    Ok(catalog.db.query_row(
+    catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='target'
          AND native_operation_id=? AND decision_json IS NOT NULL AND state IN ('active','complete'))",
-        [operation], |row| row.get(0))?)
+        [operation],
+    )
 }
 
 pub(crate) fn permit_target_process(catalog: &Catalog, operation: &Operation) -> Result<()> {
-    let held: bool = catalog.db.query_row(
+    if catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='target' AND native_operation_id=?
           AND (state IN ('aborting','aborted') OR (? AND decision_json IS NULL)))",
-        params![operation.operation_id,operation.kind=="launch"], |row| row.get(0))?;
-    if held {
+        params![operation.operation_id, operation.kind == "launch"],
+    )? {
         return Err(fenced(
             "migration target process does not have launch authority",
         ));
@@ -3126,13 +3066,11 @@ pub(crate) fn permit_target_process(catalog: &Catalog, operation: &Operation) ->
 }
 
 pub(crate) fn permit_target_abort(catalog: &Catalog, operation: &str) -> Result<()> {
-    let committed: bool = catalog.db.query_row(
+    if catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE side='target'
          AND native_operation_id=? AND decision_json IS NOT NULL)",
         [operation],
-        |r| r.get(0),
-    )?;
-    if committed {
+    )? {
         return Err(fenced("a committed target cannot be aborted"));
     }
     Ok(())
@@ -3145,32 +3083,11 @@ pub(crate) fn permit_target_activation(catalog: &Catalog, operation: &str) -> Re
     Ok(())
 }
 
-fn clone_fenced_disk(mut source: File, mut target: &File) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::PermissionsExt;
+fn clone_fenced_disk(mut source: File, target: &File) -> Result<()> {
     let fault = crate::statepoint_capture::host_io;
     let bytes = source.metadata().map_err(fault)?.len();
-    let mut buffer = vec![0; 1 << 20];
-    let mut remaining = bytes;
-    while remaining > 0 {
-        let count = remaining.min(buffer.len() as u64) as usize;
-        let chunk = &mut buffer[..count];
-        source.read_exact(chunk).map_err(fault)?;
-        if chunk.iter().any(|byte| *byte != 0) {
-            crate::admission::require_storage_write(target, count as u64)?;
-            target.write_all(chunk).map_err(fault)?;
-        } else {
-            target
-                .seek(SeekFrom::Current(count as i64))
-                .map_err(fault)?;
-        }
-        remaining -= count as u64;
-    }
-    target.set_len(bytes).map_err(fault)?;
-    target
-        .set_permissions(std::fs::Permissions::from_mode(0o400))
-        .map_err(fault)?;
-    target.sync_all().map_err(fault)
+    crate::blocks::copy_sparse(&mut source, Some(target), bytes, |_| Ok(()), fault)?;
+    Ok(())
 }
 
 fn hold_stopped_source(
@@ -3274,23 +3191,8 @@ fn hold_stopped_source(
 fn finish_stopped_source(catalog: &mut Catalog, objects: &File, input: &Input) -> Result<()> {
     let operation = catalog.operation(&input.op())?;
     if operation.phase == "NEW" {
-        let staged: Vec<String> = {
-            let mut query = catalog.db.prepare(
-                "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL")?;
-            let rows = query.query_map([&operation.operation_id], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        for raw in staged {
-            let spec =
-                serde_json::from_str(&raw).map_err(|error| Fault::invalid(error.to_string()))?;
-            crate::blocks::discard_staged(objects, &operation.operation_id, &spec)?;
-        }
-        catalog.db.execute(
-            "DELETE FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
-            [&operation.operation_id],
-        )?;
-        let native = input.native(input.endpoint().execution.clone(), json!({}));
-        catalog.finish(&native, false, operation.revision)?;
+        crate::blocks::discard_operation_staged(catalog, objects, &operation.operation_id)?;
+        catalog.finish(&input.native_current(), false, operation.revision)?;
     }
     catalog.db.execute(
         "UPDATE root_refs SET state='dropped',revision=revision+1

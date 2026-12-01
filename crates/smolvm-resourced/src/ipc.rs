@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Write};
 use std::mem::{size_of, zeroed};
@@ -69,6 +70,18 @@ impl Fault {
         Self::new("E_INVALID_REQUEST", message)
     }
 
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new("E_IDEMPOTENCY_CONFLICT", message)
+    }
+
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new("E_CAPABILITY_UNSUPPORTED", message)
+    }
+
+    pub fn host_io(error: impl std::fmt::Display) -> Self {
+        Self::new("E_HOST_IO", error.to_string())
+    }
+
     pub fn response(self, id: Option<&str>) -> Value {
         let mut error = json!({"code":self.code, "message":self.message});
         if let Some(change) = self.operation_change {
@@ -115,7 +128,65 @@ pub fn valid_digest(value: &str) -> bool {
     })
 }
 
+pub fn sha256_digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+pub fn sha256_reader(reader: &mut impl io::Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(reader, &mut hasher)?;
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+pub fn fd_entries(resource_id: &str, roles: &[&str]) -> Vec<FdEntry> {
+    roles
+        .iter()
+        .enumerate()
+        .map(|(index, role)| FdEntry {
+            index,
+            resource_id: resource_id.into(),
+            role: (*role).into(),
+        })
+        .collect()
+}
+
+macro_rules! wire_payload {
+    ($($vis:vis struct $name:ident { $($(#[$meta:meta])* $fvis:vis $field:ident : $ty:ty),* $(,)? })*) => {
+        $(
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            $vis struct $name {
+                $($(#[$meta])* $fvis $field: $ty,)*
+            }
+        )*
+    };
+}
+pub(crate) use wire_payload;
+
 impl Request {
+    pub(crate) fn for_operation(
+        method: &str,
+        operation_id: Option<String>,
+        request_digest: Option<String>,
+        route_id: String,
+        bundle_digest: String,
+        expected: Option<Expected>,
+        payload: Value,
+    ) -> Self {
+        Self {
+            protocol: PROTOCOL.into(),
+            method: method.into(),
+            request_id: operation_id.clone().unwrap_or_else(|| method.into()),
+            operation_id,
+            request_digest,
+            route_id: Some(route_id),
+            bundle_digest: Some(bundle_digest),
+            expected,
+            fd_table: Vec::new(),
+            payload,
+        }
+    }
+
     pub(crate) fn derived(&self, method: &str, payload: Value) -> Self {
         Self {
             protocol: self.protocol.clone(),

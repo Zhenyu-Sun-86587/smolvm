@@ -1,11 +1,9 @@
 //! Cut complete immutable writer sets before sending them to the local Bucket broker.
 use crate::catalog::{Catalog, Operation, binding};
-use crate::ipc::{Expected, Fault, PROTOCOL, Request, Result, valid_digest, valid_id};
+use crate::ipc::{Expected, Fault, Request, Result, sha256_digest, valid_digest, valid_id, wire_payload};
 use crate::managed::{self, DiskSet};
 use rusqlite::{OptionalExtension, params};
-use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,14 +14,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Configure {
-    attempt_id: String,
-    #[serde(default)]
-    backend: String,
-    #[serde(default)]
-    sync: bool,
+wire_payload! {
+    struct Configure {
+        attempt_id: String,
+        #[serde(default)]
+        backend: String,
+        #[serde(default)]
+        sync: bool,
+    }
 }
 
 #[derive(Debug)]
@@ -148,51 +146,29 @@ fn exact(
         if !live.matches("deep", bundle, expected) || live.phase != "registered" {
             return Err(stale());
         }
-    } else {
-        let belongs: bool = catalog.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions WHERE route_id='deep' AND instance_id=?
-             AND bundle_digest=? AND execution_epoch=? AND phase='exited')",
-            params![expected.instance_id, bundle, epoch],
-            |row| row.get(0),
-        )?;
-        if !belongs {
-            return Err(stale());
-        }
+    } else if !catalog.exists(
+        "SELECT EXISTS(SELECT 1 FROM executions WHERE route_id='deep' AND instance_id=?
+         AND bundle_digest=? AND execution_epoch=? AND phase='exited')",
+        params![expected.instance_id, bundle, epoch],
+    )? {
+        return Err(stale());
     }
     Ok((incarnation, operation))
 }
 
 fn cut_id(id: &str, activation: bool) -> String {
-    managed::key(
-        id,
-        if activation {
-            "bucket-attach"
-        } else {
-            "bucket-cut"
-        },
-        0,
-    )
+    managed::key(id, if activation { "bucket-attach" } else { "bucket-cut" }, 0)
 }
 
-fn pin_id(id: &str) -> String {
-    managed::key(id, "bucket-pin", 0)
-}
+fn pin_id(id: &str) -> String { managed::key(id, "bucket-pin", 0) }
 
 fn snapshot_request(attempt: &Attempt, activation: bool) -> Request {
     let id = cut_id(&attempt.id, activation);
-    let digest = format!("sha256:{:x}", Sha256::digest(id.as_bytes()));
-    Request {
-        protocol: PROTOCOL.into(),
-        method: "ManagedStatePoint".into(),
-        request_id: "bucket-cut".into(),
-        route_id: Some("deep".into()),
-        bundle_digest: Some(attempt.bundle.clone()),
-        operation_id: Some(id),
-        request_digest: Some(digest),
-        expected: Some(attempt.expected.clone()),
-        fd_table: vec![],
-        payload: Value::Null,
-    }
+    let digest = sha256_digest(id.as_bytes());
+    Request::for_operation(
+        "ManagedStatePoint", Some(id), Some(digest), "deep".into(),
+        attempt.bundle.clone(), Some(attempt.expected.clone()), Value::Null,
+    )
 }
 
 fn cut(
@@ -398,10 +374,11 @@ pub(crate) fn require_commit(
     if state(catalog, &op.instance_id, &op.bundle_digest)?.0 != "bucket" {
         return Ok(true);
     }
-    let explicit: bool = catalog.db.query_row(
+    let explicit = catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM bucket_storage_attempts WHERE instance_id=? AND bundle_digest=?
           AND target<>'automatic' AND phase NOT IN ('ready','failed'))",
-        params![op.instance_id,op.bundle_digest],|row|row.get(0))?;
+        params![op.instance_id, op.bundle_digest],
+    )?;
     // The explicit operation uploads its own first cut and only uses its
     // second cut to install ranges. These are ordinary managed snapshot IDs.
     if explicit {
@@ -615,17 +592,13 @@ impl Actor {
                 )?;
             }
         }
-        let ids = {
-            let mut query = catalog.db.prepare(
-                "SELECT attempt_id FROM bucket_storage_attempts
+        let ids = catalog.query_vec(
+            "SELECT attempt_id FROM bucket_storage_attempts
              WHERE phase IN ('capture','upload','activate') AND retry_at<=unixepoch()
              ORDER BY rowid",
-            )?;
-            let result = query
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            result
-        };
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
         for id in ids {
             let Some(attempt) = get(catalog, &id)? else {
                 continue;
@@ -684,9 +657,10 @@ impl Actor {
         for generation in &attempt.generations {
             for item in catalog.block_closure(generation)? {
                 let id = item.spec.resource_id;
-                let present:bool=catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM bucket_online_bases WHERE resource_id=? AND bundle_digest=?)",
-                    params![id,attempt.bundle],|row|row.get(0))?;
-                if present {
+                if catalog.exists(
+                    "SELECT EXISTS(SELECT 1 FROM bucket_online_bases WHERE resource_id=? AND bundle_digest=?)",
+                    params![id, attempt.bundle],
+                )? {
                     indexed.insert(id);
                 }
             }

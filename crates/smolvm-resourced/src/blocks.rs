@@ -4,7 +4,7 @@ use crate::backing_identity;
 use crate::catalog::{Catalog, Execution, VolumeHead};
 use crate::escrow::{Acquire, Escrow, LeasePacket};
 use crate::escrow_catalog::LeaseRecord;
-use crate::ipc::{valid_digest, valid_id, Fault, FdEntry, Request, Result};
+use crate::ipc::{sha256_digest, valid_digest, valid_id, wire_payload, Fault, FdEntry, Request, Result};
 use imago::file::File as ImageFile;
 use imago::qcow2::Qcow2;
 use imago::{DynStorage, FormatAccess, FormatCreateBuilder};
@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -52,19 +52,12 @@ pub(crate) struct VerifiedBacking {
     pub durable_identity: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlockId {
-    resource_id: String,
+wire_payload! {
+    struct BlockId { resource_id: String }
 }
 
-fn io_fault(error: io::Error) -> Fault {
-    Fault::new("E_HOST_IO", error.to_string())
-}
-
-fn conflict(message: &str) -> Fault {
-    Fault::new("E_IDEMPOTENCY_CONFLICT", message)
-}
+fn io_fault(error: io::Error) -> Fault { Fault::host_io(error) }
+fn conflict(message: &str) -> Fault { Fault::conflict(message) }
 
 impl BlockSpec {
     fn verify(&self, import: bool) -> Result<()> {
@@ -281,7 +274,7 @@ pub(crate) fn open_for_statepoint_verification(
     })))
 }
 
-fn import_bytes(source: File, target: &File, spec: &BlockSpec) -> Result<()> {
+fn import_bytes(mut source: File, target: &File, spec: &BlockSpec) -> Result<()> {
     let metadata = source.metadata().map_err(io_fault)?;
     let flags = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) };
     if !metadata.is_file()
@@ -290,31 +283,14 @@ fn import_bytes(source: File, target: &File, spec: &BlockSpec) -> Result<()> {
         || flags & libc::O_ACCMODE != libc::O_RDONLY
         || flags & libc::O_PATH != 0
     {
-        return Err(Fault::invalid(
-            "block import requires a correctly sized read-only regular file",
-        ));
+        return Err(Fault::invalid("block import requires a correctly sized read-only regular file"));
     }
-    target.set_len(spec.capacity_bytes).map_err(io_fault)?;
-    let mut buffer = [0u8; 128 * 1024];
-    let mut offset = 0;
+    source.rewind().map_err(io_fault)?;
     let mut hash = Sha256::new();
-    while offset < spec.capacity_bytes {
-        let length = (spec.capacity_bytes - offset).min(buffer.len() as u64) as usize;
-        let bytes = &mut buffer[..length];
-        source.read_exact_at(bytes, offset).map_err(io_fault)?;
-        hash.update(&*bytes);
-        if bytes.iter().any(|byte| *byte != 0) {
-            crate::admission::require_storage_write(target, length as u64)?;
-            target.write_all_at(bytes, offset).map_err(io_fault)?;
-        }
-        offset += length as u64;
-    }
+    copy_sparse(&mut source, Some(target), spec.capacity_bytes, |chunk| { hash.update(chunk); Ok(()) }, io_fault)?;
     let actual = format!("sha256:{:x}", hash.finalize());
     if spec.content_sha256.as_deref() != Some(actual.as_str()) {
-        return Err(Fault::new(
-            "E_CONTENT_MISMATCH",
-            "imported block bytes differ from their expected SHA-256",
-        ));
+        return Err(Fault::new("E_CONTENT_MISMATCH", "imported block bytes differ from their expected SHA-256"));
     }
     Ok(())
 }
@@ -1013,11 +989,7 @@ impl Catalog {
     }
 
     pub fn has_managed_block(&self, resource: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM managed_blocks WHERE resource_id=?)",
-            [resource],
-            |row| row.get(0),
-        )?)
+        self.exists("SELECT EXISTS(SELECT 1 FROM managed_blocks WHERE resource_id=?)", [resource])
     }
     pub(crate) fn block_intent(
         &self,
@@ -1126,25 +1098,20 @@ impl Catalog {
     }
 
     fn seal_pins(&self, op: &str) -> Result<Vec<(String, String)>> {
-        let mut query = self.db.prepare(
+        self.query_vec(
             "SELECT resource_id,state FROM root_refs
-            WHERE owner_kind='block_seal' AND owner_id=? ORDER BY resource_id",
-        )?;
-        let mut pins = Vec::new();
-        for row in query.query_map([op], |row| Ok((row.get(0)?, row.get(1)?)))? {
-            pins.push(row?);
-        }
-        Ok(pins)
+             WHERE owner_kind='block_seal' AND owner_id=? ORDER BY resource_id",
+            [op],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     pub fn require_unsealed_head(&self, resource: &str) -> Result<()> {
-        let pending: bool = self.db.query_row(
+        if self.exists(
             "SELECT EXISTS(SELECT 1 FROM root_refs
                 WHERE owner_kind='block_seal' AND resource_id=? AND state='active')",
             [resource],
-            |row| row.get(0),
-        )?;
-        if pending {
+        )? {
             return Err(crate::grants::fence_unproven("volume head is being sealed"));
         }
         Ok(())
@@ -1213,7 +1180,7 @@ pub(crate) fn publish_block_record(
     object: &BlockObject,
 ) -> Result<()> {
     let descriptor = json!({"schema":"ManagedBlockObject/1", "object":object}).to_string();
-    let digest = format!("sha256:{:x}", Sha256::digest(descriptor.as_bytes()));
+    let digest = sha256_digest(descriptor.as_bytes());
     let mutable = object.spec.mutable();
     tx.execute(
         "INSERT INTO resources VALUES(?,?,'available','durable',?,?,?, ?,1)",
@@ -1246,7 +1213,7 @@ pub(crate) fn publish_seal_record(
 ) -> Result<()> {
     let id = &object.spec.resource_id;
     let descriptor = json!({"schema":"ManagedBlockObject/1", "object":object}).to_string();
-    let digest = format!("sha256:{:x}", Sha256::digest(descriptor.as_bytes()));
+    let digest = sha256_digest(descriptor.as_bytes());
     let applied = tx.execute(
         "UPDATE resources SET kind='descriptor',immutable=1,descriptor_json=?,descriptor_digest=?,revision=revision+1
         WHERE resource_id=? AND kind='block_head' AND state='available'",
@@ -1266,6 +1233,60 @@ pub(crate) fn publish_seal_record(
         ON CONFLICT(owner_kind,owner_id,resource_id) DO UPDATE SET
             state='active',revision=root_refs.revision+1 WHERE root_refs.state='dropped'",
         params![op, id, op],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn copy_sparse(
+    source: &mut File,
+    mut target: Option<&File>,
+    bytes: u64,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+    fault: impl Fn(io::Error) -> Fault,
+) -> Result<u64> {
+    let (mut remaining, mut written) = (bytes, 0);
+    let mut buffer = vec![0u8; 1 << 20];
+    while remaining > 0 {
+        let size = remaining.min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..size];
+        source.read_exact(chunk).map_err(&fault)?;
+        on_chunk(chunk)?;
+        if let Some(output) = &mut target {
+            if chunk.iter().all(|byte| *byte == 0) {
+                output.seek(io::SeekFrom::Current(size as i64)).map_err(&fault)?;
+            } else {
+                crate::admission::require_storage_write(output, size as u64)?;
+                output.write_all(chunk).map_err(&fault)?;
+                written += size as u64;
+            }
+        }
+        remaining -= size as u64;
+    }
+    if let Some(output) = target {
+        output.set_len(bytes).map_err(&fault)?;
+        output.set_permissions(Permissions::from_mode(0o400)).map_err(&fault)?;
+        output.sync_all().map_err(&fault)?;
+    }
+    Ok(written)
+}
+
+pub(crate) fn discard_operation_staged(
+    catalog: &Catalog,
+    objects: &File,
+    operation: &str,
+) -> Result<()> {
+    for raw in catalog.query_vec(
+        "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
+        [operation],
+        |row| row.get::<_, String>(0),
+    )? {
+        let spec: BlockSpec =
+            serde_json::from_str(&raw).map_err(|e| Fault::invalid(e.to_string()))?;
+        discard_staged(objects, operation, &spec)?;
+    }
+    catalog.db.execute(
+        "DELETE FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
+        [operation],
     )?;
     Ok(())
 }

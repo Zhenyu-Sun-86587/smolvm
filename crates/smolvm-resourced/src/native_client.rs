@@ -129,7 +129,77 @@ fn sealed_bytes(fd: OwnedFd, size: &Value, limit: u64) -> Result<Vec<u8>, QueryE
     Ok(value)
 }
 
+fn expect_fds<const N: usize>(
+    table: &[ipc::FdEntry],
+    fds: Vec<OwnedFd>,
+    resource: &str,
+    roles: [&str; N],
+    err: impl Fn() -> QueryError,
+) -> Result<[OwnedFd; N], QueryError> {
+    if table.len() != N
+        || table
+            .iter()
+            .zip(roles)
+            .any(|(entry, role)| entry.resource_id != resource || entry.role != role)
+    {
+        return Err(err());
+    }
+    fds.try_into().map_err(|_| err())
+}
+
 impl Client<'_> {
+    fn call_launch<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        launch: &Launch,
+        payload: Value,
+    ) -> Result<T, QueryError> {
+        self.call(
+            method,
+            Some(&launch.execution),
+            Some((&launch.operation_id, &launch.request_digest)),
+            payload,
+        )
+    }
+
+    fn exchange_launch<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        launch: &Launch,
+        payload: Value,
+    ) -> Result<(T, Vec<ipc::FdEntry>, Vec<OwnedFd>), QueryError> {
+        self.exchange(
+            method,
+            Some(&launch.execution),
+            Some((&launch.operation_id, &launch.request_digest)),
+            payload,
+        )
+    }
+
+    fn submit_recovered(
+        &self,
+        method: &str,
+        input: &Submission,
+        payload: Value,
+    ) -> Result<OperationReceipt, QueryError> {
+        self.recover_and_retry(|| {
+            self.receipt(
+                method,
+                &input.operation_id,
+                &input.request_digest,
+                &input.expected,
+                payload.clone(),
+            )
+        })
+    }
+
+    fn matches_execution(&self, execution: &Value, expected: &ExecutionRef) -> bool {
+        execution["bundle_digest"] == self.bundle
+            && execution["instance_id"] == expected.instance_id
+            && execution["incarnation_id"].as_str() == expected.incarnation_id.as_deref()
+            && execution["execution_epoch"] == expected.execution_epoch
+    }
+
     pub fn register_bundle(&self, exe_hash: &str) -> Result<(), QueryError> {
         let r: Value = self.call(
             "RegisterBundle",
@@ -180,12 +250,7 @@ impl Client<'_> {
         }
     }
     pub fn issue_permit(&self, launch: &Launch, pid: i32, uid: u32) -> Result<String, QueryError> {
-        let permit: Permit = self.call(
-            "IssueLaunchPermit",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            json!({"pid":pid,"uid":uid}),
-        )?;
+        let permit: Permit = self.call_launch("IssueLaunchPermit", launch, json!({"pid":pid,"uid":uid}))?;
         Ok(permit.launch_permit)
     }
     pub fn managed_launch_claimed(&self, launch: &Launch) -> Result<bool, QueryError> {
@@ -193,28 +258,15 @@ impl Client<'_> {
         struct Claim {
             claimed: bool,
         }
-        let claim: Claim = self.call(
-            "CheckManagedLaunch",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            empty(),
-        )?;
+        let claim: Claim = self.call_launch("CheckManagedLaunch", launch, empty())?;
         Ok(claim.claimed)
     }
     pub fn register(&self, launch: &Launch, permit: &str) -> Result<(), QueryError> {
-        let r: Value = self.call(
-            "RegisterExecution",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            json!({"launch_permit":permit}),
-        )?;
+        let r: Value = self.call_launch("RegisterExecution", launch, json!({"launch_permit":permit}))?;
         let execution = &r["execution"];
         if execution["pid"] != std::process::id()
             || execution["uid"] != unsafe { libc::geteuid() }
-            || execution["bundle_digest"] != self.bundle
-            || execution["instance_id"] != launch.execution.instance_id
-            || execution["incarnation_id"].as_str() != launch.execution.incarnation_id.as_deref()
-            || execution["execution_epoch"] != launch.execution.execution_epoch
+            || !self.matches_execution(execution, &launch.execution)
         {
             return Err(fault(
                 "E_PROTOCOL_UNSUPPORTED",
@@ -381,13 +433,13 @@ impl Client<'_> {
         }
     }
     pub fn watch_managed_launches(&self) -> Result<ManagedLaunchWatch, QueryError> {
-        let (_, table, mut fds, socket) = self.exchange_with_socket::<Value>(
+        let (_, table, fds, socket) = self.exchange_with_socket::<Value>(
             crate::managed_events::METHOD, None, None, empty(),
         )?;
-        if table.len() != 1 || table[0].resource_id != "managed-launch-events" || table[0].role != "event" {
-            return Err(fault("E_PROTOCOL_UNSUPPORTED", "invalid managed launch watch descriptor"));
-        }
-        Ok(ManagedLaunchWatch { socket, event: crate::LaunchEvent::from_fd(fds.remove(0)) })
+        let [event] = expect_fds(&table, fds, "managed-launch-events", ["event"], || {
+            fault("E_PROTOCOL_UNSUPPORTED", "invalid managed launch watch descriptor")
+        })?;
+        Ok(ManagedLaunchWatch { socket, event: crate::LaunchEvent::from_fd(event) })
     }
     pub fn native_resources(&self, expected: &ExecutionRef) -> Result<Value, QueryError> {
         self.call("QueryNativeResources", Some(expected), None, empty())
@@ -396,37 +448,24 @@ impl Client<'_> {
         self.call("QueryKernelCowBoot", None, None, empty())
     }
     pub fn submit_resize(&self, input: &Submission) -> Result<OperationReceipt, QueryError> {
-        self.recover_and_retry(|| self.receipt("SubmitNativeResize", &input.operation_id,
-            &input.request_digest, &input.expected, input.parameters.clone()))
+        self.submit_recovered("SubmitNativeResize", input, input.parameters.clone())
     }
     pub fn submit_fork(&self, input: &Submission) -> Result<OperationReceipt, QueryError> {
-        self.recover_and_retry(|| {
-            self.receipt(
-                if matches!(input.kind.as_str(),"independent_fork"|"fork_batch") {"SubmitManagedFork"} else {"SubmitManagedStatePoint"},
-                &input.operation_id,
-                &input.request_digest,
-                &input.expected,
-                json!({"kind":input.kind,"parameters":input.parameters}),
-            )
-        })
+        let method = if matches!(input.kind.as_str(), "independent_fork" | "fork_batch") {
+            "SubmitManagedFork"
+        } else {
+            "SubmitManagedStatePoint"
+        };
+        self.submit_recovered(method, input, json!({"kind":input.kind,"parameters":input.parameters}))
     }
     pub fn managed_submit(&self, input: &Submission) -> Result<OperationReceipt, QueryError> {
-        self.recover_and_retry(|| {
-            self.receipt(
-                "SubmitManagedLaunch",
-                &input.operation_id,
-                &input.request_digest,
-                &input.expected,
-                input.parameters.clone(),
-            )
-        })
+        self.submit_recovered("SubmitManagedLaunch", input, input.parameters.clone())
     }
     pub fn boot_environment(&self) -> Result<Value, QueryError> {
         self.call("QueryBootEnvironment", None, None, empty()).map_err(boot_environment_error)
     }
     pub fn submit_boot_environment(&self, input: &Submission, attempt: &crate::boot_environment::Attempt) -> Result<OperationReceipt, QueryError> {
-        self.recover_and_retry(|| self.receipt("SubmitBootEnvironment", &input.operation_id,
-            &input.request_digest, &input.expected, json!({"machine":input.parameters,"environment":attempt})))
+        self.submit_recovered("SubmitBootEnvironment", input, json!({"machine":input.parameters,"environment":attempt}))
             .map_err(boot_environment_error)
     }
     pub fn query_migration_boot_environment(
@@ -441,8 +480,7 @@ impl Client<'_> {
     }
 
     pub fn acknowledge_boot_environment(&self, launch: &Launch, revision: crate::boot_environment::Revision) -> Result<(), QueryError> {
-        let reply: Value = self.call("AckBootEnvironment", Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)), json!(revision))?;
+        let reply: Value = self.call_launch("AckBootEnvironment", launch, json!(revision))?;
         if reply["applied"] != true {
             return Err(fault("E_PROTOCOL_UNSUPPORTED", "invalid boot environment acknowledgement"));
         }
@@ -460,15 +498,7 @@ impl Client<'_> {
         self.call("PendingFencedMigrationLaunches", None, None, json!({"serve_instance":serve}))
     }
     pub fn submit_state_restore(&self, input: &Submission) -> Result<OperationReceipt, QueryError> {
-        self.recover_and_retry(|| {
-            self.receipt(
-                "SubmitManagedStateRestore",
-                &input.operation_id,
-                &input.request_digest,
-                &input.expected,
-                input.parameters.clone(),
-            )
-        })
+        self.submit_recovered("SubmitManagedStateRestore", input, input.parameters.clone())
     }
     pub fn prepare_state_restore(
         &self,
@@ -489,30 +519,17 @@ impl Client<'_> {
         restore: &crate::managed::Restore,
     ) -> Result<ForkMemory, QueryError> {
         let launch = &plan.launch;
-        let expected = Some(&launch.execution);
-        let intent = Some((launch.operation_id.as_str(), launch.request_digest.as_str()));
         let protocol = || fault("E_PROTOCOL_UNSUPPORTED", "invalid captured memory receipt");
-        let (meta, table, mut files): (Value, _, _) =
-            self.exchange("AcquireManagedForkMetadata", expected, intent, empty())?;
-        if meta["capture_id"] != restore.capture_id
-            || files.len() != 2
-            || table.len() != 2
-            || table[0].role != "checkpoint"
-            || table[1].role != "ram_descriptor"
-            || table.iter().any(|f| f.resource_id != restore.capture_id)
-        {
+        let (meta, table, files): (Value, _, _) =
+            self.exchange_launch("AcquireManagedForkMetadata", launch, empty())?;
+        if meta["capture_id"] != restore.capture_id {
             return Err(protocol());
         }
-        let descriptor = sealed_bytes(
-            files.pop().ok_or_else(protocol)?,
-            &meta["descriptor_bytes"],
-            4 << 20,
+        let [checkpoint_fd, descriptor_fd] = expect_fds(
+            &table, files, &restore.capture_id, ["checkpoint", "ram_descriptor"], protocol,
         )?;
-        let checkpoint = sealed_bytes(
-            files.pop().ok_or_else(protocol)?,
-            &meta["checkpoint_bytes"],
-            64 << 20,
-        )?;
+        let descriptor = sealed_bytes(descriptor_fd, &meta["descriptor_bytes"], 4 << 20)?;
+        let checkpoint = sealed_bytes(checkpoint_fd, &meta["checkpoint_bytes"], 64 << 20)?;
         let json: Value = serde_json::from_slice(&descriptor).map_err(|_| protocol())?;
         let ordered: Vec<_> = json["backing_sizes"]
             .as_object()
@@ -529,7 +546,11 @@ impl Client<'_> {
         let mut ram = Vec::new();
         while ram.len() < ordered.len() {
             let offset = ram.len();
-            let (batch,table,fds):(Value,_,_)=self.exchange("AcquireResourceLease",expected,intent,json!({"lease_id":lease_id,"resource_id":restore.capture_id,"access":"ro","offset":offset}))?;
+            let (batch, table, fds): (Value, _, _) = self.exchange_launch(
+                "AcquireResourceLease",
+                launch,
+                json!({"lease_id":lease_id,"resource_id":restore.capture_id,"access":"ro","offset":offset}),
+            )?;
             if batch["lease"]["lease_id"] != lease_id
                 || batch["lease"]["resource_id"] != restore.capture_id
                 || batch["offset"] != offset
@@ -547,10 +568,9 @@ impl Client<'_> {
             }
             ram.extend(fds);
         }
-        let ack: Value = self.call(
+        let ack: Value = self.call_launch(
             "AckAttached",
-            expected,
-            intent,
+            launch,
             json!({"lease_id":lease_id,"expected_revision":1}),
         )?;
         if ack["state"] != "attached" || ack["lease_id"] != lease_id {
@@ -571,21 +591,14 @@ impl Client<'_> {
         permit: &str,
     ) -> Result<KernelForkMemory, QueryError> {
         let protocol = || fault("E_PROTOCOL_UNSUPPORTED", "invalid Kernel CoW import receipt");
-        let (meta, table, files): (Value, _, _) = self.exchange(
-            "AcquireManagedKernelCow",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            json!({"launch_permit":permit}),
-        )?;
-        if meta["capture_id"] != restore.capture_id
-            || table.len() != 2
-            || table[0].role != "kernel_mm_anchor"
-            || table[1].role != "checkpoint"
-            || table.iter().any(|entry| entry.resource_id != restore.capture_id)
-        {
+        let (meta, table, files): (Value, _, _) =
+            self.exchange_launch("AcquireManagedKernelCow", launch, json!({"launch_permit":permit}))?;
+        if meta["capture_id"] != restore.capture_id {
             return Err(protocol());
         }
-        let [donor, checkpoint] = files.try_into().map_err(|_| protocol())?;
+        let [donor, checkpoint] = expect_fds(
+            &table, files, &restore.capture_id, ["kernel_mm_anchor", "checkpoint"], protocol,
+        )?;
         let regions = serde_json::from_value::<Vec<_>>(meta["regions"].clone()).map_err(|_| protocol())?;
         smolvm_runtime_protocol::kernel_cow::packed_size(&regions).map_err(|_| protocol())?;
         Ok(KernelForkMemory {
@@ -601,27 +614,24 @@ impl Client<'_> {
         restore: &crate::managed::Restore,
     ) -> Result<TargetAuthority, QueryError> {
         let protocol = || fault("E_PROTOCOL_UNSUPPORTED", "invalid Worker restore authority");
-        let expected = Some(&launch.execution);
-        let intent = Some((launch.operation_id.as_str(), launch.request_digest.as_str()));
         let resource = restore
             .durable
             .as_ref()
             .map_or(restore.capture_id.as_str(), |point| {
                 &point.representation_id
             });
-        let (offer, table, fds): (Value, _, _) = self.exchange(
-            "AcquireManagedForkAuthority", expected, intent, empty(),
-        )?;
-        let scope = launch.execution.incarnation_id.as_deref();
-        if !matches!(table.as_slice(), [authority, event] if
-            authority.role == "target_authority" && event.role == "target_event")
-            || table.iter().any(|entry| Some(entry.resource_id.as_str()) != scope)
-            || offer["binding"]["input"]["capture_resource_id"] != resource
+        let (offer, table, fds): (Value, _, _) =
+            self.exchange_launch("AcquireManagedForkAuthority", launch, empty())?;
+        let scope = launch.execution.incarnation_id.as_deref().ok_or_else(protocol)?;
+        if offer["binding"]["input"]["capture_resource_id"] != resource
             || offer["binding"]["input"]["capture_anchor"] != restore.anchor
             || offer["binding"]["input"]["helper_digest"] != restore.helper_digest
         {
             return Err(protocol());
         }
+        let [authority, event] = expect_fds(
+            &table, fds, scope, ["target_authority", "target_event"], protocol,
+        )?;
         let mut context = [0; 32];
         hex::decode_to_slice(
             offer["context_digest"].as_str().ok_or_else(protocol)?,
@@ -630,21 +640,15 @@ impl Client<'_> {
         .map_err(|_| protocol())?;
         let mut anchor = [0; 16];
         hex::decode_to_slice(&restore.anchor, &mut anchor).map_err(|_| protocol())?;
-        let mut fds = fds.into_iter();
         Ok(TargetAuthority {
             context,
             anchor,
-            authority: fds.next().ok_or_else(protocol)?,
-            event: fds.next().ok_or_else(protocol)?,
+            authority,
+            event,
         })
     }
     pub fn progress_fork_target(&self, launch: &Launch) -> Result<bool, QueryError> {
-        let v: Value = self.call(
-            "ProgressManagedForkTarget",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            empty(),
-        )?;
+        let v: Value = self.call_launch("ProgressManagedForkTarget", launch, empty())?;
         if v["execution"]["incarnation_id"].as_str() != launch.execution.incarnation_id.as_deref()
             || v["execution"]["execution_epoch"] != launch.execution.execution_epoch
         {
@@ -744,10 +748,9 @@ impl Client<'_> {
             storage_floor: Option<StorageFloor>,
         }
         let launch = &plan.launch;
-        let (packet, table, fds): (Disks, _, _) = self.exchange(
+        let (packet, table, fds): (Disks, _, _) = self.exchange_launch(
             "AcquireManagedLaunchDisks",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
+            launch,
             json!({"storage_floor_v1":storage_floor_v1}),
         )?;
         let protocol = || {
@@ -826,12 +829,7 @@ impl Client<'_> {
         })
     }
     pub fn ack_managed_disks(&self, launch: &Launch) -> Result<(), QueryError> {
-        let result: Value = self.call(
-            "AckManagedLaunchDisks",
-            Some(&launch.execution),
-            Some((&launch.operation_id, &launch.request_digest)),
-            empty(),
-        )?;
+        let result: Value = self.call_launch("AckManagedLaunchDisks", launch, empty())?;
         if result["disks_attached"] != true
             || result["incarnation_id"].as_str() != launch.execution.incarnation_id.as_deref()
             || result["execution_epoch"] != launch.execution.execution_epoch
@@ -860,26 +858,22 @@ impl Client<'_> {
                 "Guest Agent requires a live execution",
             ));
         }
-        let (execution, table, mut descriptors): (Value, _, _) =
+        let (execution, table, descriptors): (Value, _, _) =
             self.exchange("OpenGuestAgent", Some(expected), None, empty())?;
-        if execution["route_id"] != "deep"
-            || execution["bundle_digest"] != self.bundle
-            || execution["instance_id"] != expected.instance_id
-            || execution["incarnation_id"] != incarnation
-            || execution["execution_epoch"] != expected.execution_epoch
-            || execution["phase"] != "registered"
-            || descriptors.len() != 1
-            || table.len() != 1
-            || table[0].index != 0
-            || table[0].role != "guest_agent"
-            || table[0].resource_id != incarnation
-        {
-            return Err(fault(
+        let protocol = || {
+            fault(
                 "E_PROTOCOL_UNSUPPORTED",
                 "Guest Agent descriptor scope differs from the verified execution",
-            ));
+            )
+        };
+        if execution["route_id"] != "deep"
+            || execution["phase"] != "registered"
+            || !self.matches_execution(&execution, expected)
+        {
+            return Err(protocol());
         }
-        Ok(descriptors.pop().expect("one checked descriptor"))
+        let [fd] = expect_fds(&table, descriptors, incarnation, ["guest_agent"], protocol)?;
+        Ok(fd)
     }
     pub fn binding(&self, instance: &str) -> Result<Binding, QueryError> {
         let r: Binding = self.call(
@@ -895,10 +889,7 @@ impl Client<'_> {
     }
     pub fn inventory(&self, expected: &ExecutionRef) -> Result<Value, QueryError> {
         let r: Value = self.call("QueryNativeInventory", Some(expected), None, empty())?;
-        if r["execution"]["bundle_digest"] != self.bundle
-            || r["execution"]["instance_id"] != expected.instance_id
-            || r["execution"]["execution_epoch"] != expected.execution_epoch
-            || r["execution"]["incarnation_id"].as_str() != expected.incarnation_id.as_deref()
+        if !self.matches_execution(&r["execution"], expected)
             || r["inventory"]["protocol"] != "CaptureControl/1"
         {
             return Err(fault("E_PROTOCOL_UNSUPPORTED", "inventory scope mismatch"));

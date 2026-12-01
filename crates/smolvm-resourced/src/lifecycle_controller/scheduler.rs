@@ -225,22 +225,12 @@ fn observe(c: &Catalog, m: &Machine, boot: &str, now: i64) -> Result<Observation
     if m.active.is_some() {
         blockers.push("operation_in_progress".into())
     }
-    let protections: Vec<String> = {
-        let mut q=c.db.prepare("SELECT kind||':'||reason FROM lifecycle_protections WHERE instance_id=?
-              AND ((kind='wake' AND state='pending') OR (incarnation_id=? AND state IN ('active','suspect') AND (kind='hold' OR kind='lease' AND ?))) ORDER BY id")?;
-        let items = q
-            .query_map(
-                params![
-                    id,
-                    m.expected.incarnation_id,
-                    m.policy.activity.protect_running_leases
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        items
-    };
-    blockers.extend(protections);
+    blockers.extend(c.query_vec(
+        "SELECT kind||':'||reason FROM lifecycle_protections WHERE instance_id=?
+         AND ((kind='wake' AND state='pending') OR (incarnation_id=? AND state IN ('active','suspect') AND (kind='hold' OR kind='lease' AND ?))) ORDER BY id",
+        params![id, m.expected.incarnation_id, m.policy.activity.protect_running_leases],
+        |r| r.get::<_, String>(0),
+    )?);
     for collector in COLLECTORS {
         let report:Option<(i64,String)>=c.db.query_row("SELECT valid_until,busy_json FROM lifecycle_reports WHERE instance_id=? AND collector=? AND incarnation_id=?",
             params![id,collector,m.expected.incarnation_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -355,11 +345,11 @@ fn record(
         |r| r.get(0),
     )?;
     let id = format!(
-        "lifecycle-{:x}",
-        Sha256::digest(format!(
-            "{}:{}:{}:{n}",
-            m.bundle, m.expected.instance_id, m.expected.execution_epoch
-        ))
+        "lifecycle-{}",
+        &sha256_digest(
+            format!("{}:{}:{}:{n}", m.bundle, m.expected.instance_id, m.expected.execution_epoch)
+                .as_bytes()
+        )[7..]
     );
     let ready = kind == "authorize_access";
     tx.execute("INSERT INTO lifecycle_decisions(id,instance_id,incarnation_id,epoch,policy_revision,activity_seq,kind,origin,stage,disposition,created_at,finished_at,start_memory)
@@ -376,21 +366,15 @@ fn record(
     Ok(())
 }
 fn request(m: &Machine, d: &Decision) -> Request {
-    Request {
-        protocol: crate::ipc::PROTOCOL.into(),
-        method: "WorkerLifecycleDecision".into(),
-        request_id: d.id.clone(),
-        operation_id: Some(d.id.clone()),
-        request_digest: Some(format!(
-            "sha256:{:x}",
-            Sha256::digest(format!("{}:{}", d.id, d.kind))
-        )),
-        route_id: Some("deep".into()),
-        bundle_digest: Some(m.bundle.clone()),
-        expected: Some(d.expected.clone()),
-        fd_table: Vec::new(),
-        payload: Value::Null,
-    }
+    Request::for_operation(
+        "WorkerLifecycleDecision",
+        Some(d.id.clone()),
+        Some(sha256_digest(format!("{}:{}", d.id, d.kind).as_bytes())),
+        "deep".into(),
+        m.bundle.clone(),
+        Some(d.expected.clone()),
+        Value::Null,
+    )
 }
 fn stop_candidate(c: &mut Catalog, m: &Machine, d: &Decision, op: &Operation) -> Result<()> {
     let mut r = request(m, d);
@@ -710,16 +694,14 @@ impl Controller {
         }
         self.last_scan = now;
         self.last_level = p.level;
-        let ids = {
-            let mut q=c.db.prepare("SELECT p.instance_id FROM lifecycle_policies p
-                WHERE NOT EXISTS (SELECT 1 FROM operations o WHERE o.route_id='deep' AND o.instance_id=p.instance_id
-                    AND o.kind='retire_instance' AND o.phase='COMPLETED')
-                ORDER BY json_extract(policy_json,'$.reclaim_priority'),idle_since,p.instance_id")?;
-            let rows = q
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let ids = c.query_vec(
+            "SELECT p.instance_id FROM lifecycle_policies p
+             WHERE NOT EXISTS (SELECT 1 FROM operations o WHERE o.route_id='deep' AND o.instance_id=p.instance_id
+                 AND o.kind='retire_instance' AND o.phase='COMPLETED')
+             ORDER BY json_extract(policy_json,'$.reclaim_priority'),idle_since,p.instance_id",
+            [],
+            |r| r.get::<_, String>(0),
+        )?;
         let mut candidates = Vec::new();
         for id in ids {
             match self.machine(c, &id, boot, &p, &mut candidates) {
@@ -799,7 +781,10 @@ impl Controller {
         }
         let obs = observe(c, &m, boot, now)?;
         if demand && now >= m.next {
-            let unbound:bool=c.db.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_protections WHERE instance_id=? AND kind='wake' AND state='pending' AND wake_operation IS NULL)",[id],|r|r.get(0))?;
+            let unbound = c.exists(
+                "SELECT EXISTS(SELECT 1 FROM lifecycle_protections WHERE instance_id=? AND kind='wake' AND state='pending' AND wake_operation IS NULL)",
+                [id],
+            )?;
             let kind = match obs.power.as_str() {
                 "RUNNING" if unbound => Some("authorize_access"),
                 "STANDBY" => Some("wake"),

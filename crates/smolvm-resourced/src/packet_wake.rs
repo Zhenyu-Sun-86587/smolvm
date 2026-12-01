@@ -4,7 +4,7 @@ pub(crate) use ingress::open as open_ingress;
 pub(crate) use ingress::Datagram;
 
 use crate::catalog::Catalog;
-use crate::ipc::{valid_id, Expected, Fault, Request, Result, PROTOCOL};
+use crate::ipc::{sha256_digest, valid_id, Expected, Fault, Request, Result};
 use crate::lifecycle_controller::{binding, monotonic, protections, row_policy};
 use crate::network::topology::QuarantinedPort;
 use crate::network_lease_catalog::TapLease;
@@ -285,14 +285,12 @@ impl Observer {
         );
         // Discard queues opened before the destination's route disappeared. A
         // datagram from the fresh socket cannot have traversed that old route.
-        let sources = {
-            let mut query = catalog.db.prepare("SELECT DISTINCT source_attachment FROM private_packet_wake_rules
-                WHERE target_attachment=? AND enabled=1 AND transport='udp' ORDER BY source_attachment LIMIT ?")?;
-            let rows = query.query_map(params![target, MAX_BUFFERED_DATAGRAMS as i64], |r| {
-                r.get::<_, String>(0)
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let sources = catalog.query_vec(
+            "SELECT DISTINCT source_attachment FROM private_packet_wake_rules
+             WHERE target_attachment=? AND enabled=1 AND transport='udp' ORDER BY source_attachment LIMIT ?",
+            params![target, MAX_BUFFERED_DATAGRAMS as i64],
+            |r| r.get::<_, String>(0),
+        )?;
         for source in sources {
             if let Some(lease) = current_tap(catalog, ports, &source)? {
                 self.monitor(&lease, &ports[&source], self.sequence)?;
@@ -377,10 +375,7 @@ impl Observer {
                 .reply(&catalog.db, source_tap.as_ref());
         }
         let (operation, digest) = request.operation()?;
-        let fingerprint = format!(
-            "sha256:{:x}",
-            Sha256::digest(json!([bundle, expected, request.payload, digest]).to_string())
-        );
+        let fingerprint = sha256_digest(json!([bundle, expected, request.payload, digest]).to_string().as_bytes());
         if let Some(prior) = previous.as_ref().filter(|r| r.mutation_id == operation) {
             if prior.mutation_digest != fingerprint {
                 return Err(Fault::new(
@@ -478,13 +473,11 @@ impl Observer {
         let now = monotonic()?;
         self.datagrams.retain(|_, held| held.until > now);
         reconcile(catalog, ports, &mut self.datagrams)?;
-        let rules = {
-            let mut query = catalog.db.prepare(&format!(
-                "SELECT {RULE_COLUMNS} FROM private_packet_wake_rules WHERE enabled=1"
-            ))?;
-            let rows = query.query_map([], Rule::row)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let rules = catalog.query_vec(
+            &format!("SELECT {RULE_COLUMNS} FROM private_packet_wake_rules WHERE enabled=1"),
+            [],
+            Rule::row,
+        )?;
         let mut sources: HashMap<String, Vec<(Rule, Endpoint)>> = HashMap::new();
         for rule in rules {
             if !ports.contains_key(&rule.source) {
@@ -605,18 +598,7 @@ fn fenced_hibernation(
 }
 
 fn request(method: &str, target: &Endpoint, expected: &Expected, payload: Value) -> Request {
-    Request {
-        protocol: PROTOCOL.into(),
-        request_id: method.into(),
-        method: method.into(),
-        route_id: Some("deep".into()),
-        bundle_digest: Some(target.bundle.clone()),
-        expected: Some(expected.clone()),
-        operation_id: None,
-        request_digest: None,
-        fd_table: vec![],
-        payload,
-    }
+    Request::for_operation(method, None, None, "deep".into(), target.bundle.clone(), Some(expected.clone()), payload)
 }
 
 struct Queued {
@@ -733,12 +715,13 @@ fn reconcile(
     ports: &HashMap<String, QuarantinedPort>,
     datagrams: &mut HashMap<String, HeldDatagram>,
 ) -> Result<()> {
-    let demands = {
-        let mut query = catalog.db.prepare("SELECT d.instance_id,d.protection_id,d.rule_id,d.rule_revision,d.policy_revision,d.expires_at,
+    let demands = catalog.query_vec(
+        "SELECT d.instance_id,d.protection_id,d.rule_id,d.rule_revision,d.policy_revision,d.expires_at,
             p.incarnation_id,p.epoch,p.endpoint_revision,p.revision,p.wake_operation,s.stage,s.kind FROM private_packet_wake_demands d
             JOIN lifecycle_protections p ON p.instance_id=d.instance_id AND p.id=d.protection_id
-            LEFT JOIN lifecycle_decisions s ON s.id=p.wake_operation")?;
-        let rows = query.query_map([], |r| {
+            LEFT JOIN lifecycle_decisions s ON s.id=p.wake_operation",
+        [],
+        |r| {
             Ok(Demand {
                 machine: r.get(0)?,
                 id: r.get(1)?,
@@ -754,9 +737,8 @@ fn reconcile(
                 stage: r.get(11)?,
                 kind: r.get(12)?,
             })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
+        },
+    )?;
     for demand in demands {
         let now = monotonic()?;
         let rule = Rule::read(&catalog.db, &demand.rule)?

@@ -2,7 +2,7 @@
 
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::catalog::{Catalog, Execution, Operation, VolumeHead};
-use crate::ipc::{valid_id, Fault, Request, Result};
+use crate::ipc::{valid_id, wire_payload, Fault, Request, Result};
 use crate::managed::{Device, Disk};
 use imago::{file::File as ImageFile, qcow2::Qcow2, raw::Raw, DynStorage, FormatAccess};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -13,11 +13,9 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Lookup {
-    volume_id: String,
-    owner_id: String,
+wire_payload! {
+    pub(crate) struct Lookup { volume_id: String, owner_id: String }
+    struct Mutation { volume_id: String, owner_id: String, expected_revision: i64, command: Action }
 }
 
 #[derive(Deserialize)]
@@ -56,34 +54,10 @@ enum Action {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mutation {
-    volume_id: String,
-    owner_id: String,
-    expected_revision: i64,
-    command: Action,
-}
-
-fn include() -> String {
-    "include".into()
-}
-
-fn missing() -> Fault {
-    Fault::new("E_NOT_FOUND", "product volume does not exist in this scope")
-}
-
-fn busy(message: &str) -> Fault {
-    Fault::new("E_VOLUME_BUSY", message)
-}
-
-fn mismatch(message: &str) -> Fault {
-    Fault::new("E_STALE_REVISION", message)
-}
-
-fn host(error: std::io::Error) -> Fault {
-    Fault::new("E_HOST_IO", error.to_string())
-}
+fn include() -> String { "include".into() }
+fn missing() -> Fault { Fault::new("E_NOT_FOUND", "product volume does not exist in this scope") }
+fn busy(message: &str) -> Fault { Fault::new("E_VOLUME_BUSY", message) }
+fn mismatch(message: &str) -> Fault { Fault::new("E_STALE_REVISION", message) }
 
 fn head(catalog: &Catalog, volume_id: &str) -> Result<Option<BlockObject>> {
     let id: Option<String> = catalog
@@ -103,14 +77,14 @@ fn head(catalog: &Catalog, volume_id: &str) -> Result<Option<BlockObject>> {
 }
 
 fn pending_change(catalog: &Catalog, volume: &str) -> Result<bool> {
-    Ok(catalog.db.query_row(
+    catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM product_volume_operations
             WHERE volume_id=?1 AND result_json IS NULL)
          OR EXISTS(SELECT 1 FROM product_machine_volumes m JOIN product_volumes v USING(volume_id)
             JOIN operations o ON o.instance_id=m.instance_id AND o.route_id=v.route_id AND o.bundle_digest=v.bundle_digest
             WHERE m.volume_id=?1 AND o.kind='retire_instance' AND o.phase='NEW')",
-        [volume], |row| row.get(0),
-    )?)
+        [volume],
+    )
 }
 
 fn metadata(
@@ -149,19 +123,19 @@ fn describe(catalog: &Catalog, route: &str, bundle: &str, input: &Lookup) -> Res
     if pending_change(catalog, &input.volume_id)? && state != "deleted" {
         state = "changing".into();
     }
-    let mut snapshots = catalog.db.prepare(
+    let snapshots = catalog.query_vec(
         "SELECT snapshot_id,generation_id,source_revision,capacity_bytes
         FROM product_volume_snapshots WHERE volume_id=? AND state='available' ORDER BY snapshot_id",
-    )?;
-    let snapshots = snapshots
-        .query_map([&input.volume_id], |row| {
+        [&input.volume_id],
+        |row| {
             Ok(json!({
                 "snapshot_id":row.get::<_,String>(0)?,"generation_id":row.get::<_,String>(1)?,
                 "source_revision":row.get::<_,i64>(2)?,"capacity_bytes":row.get::<_,i64>(3)?,
             }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut attachments = catalog.db.prepare("SELECT a.attachment_id,a.instance_id,a.device_key,a.mode,a.generation_id,
+        },
+    )?;
+    let attachments = catalog.query_vec(
+        "SELECT a.attachment_id,a.instance_id,a.device_key,a.mode,a.generation_id,
         a.fork_policy,a.capture_policy,a.revision,CASE WHEN g.state='attached' OR (a.mode='ro'
           AND e.phase='registered' AND m.disks_attached=1 AND EXISTS (
               SELECT 1 FROM json_each(m.devices_json) d
@@ -178,13 +152,15 @@ fn describe(catalog: &Catalog, route: &str, bundle: &str, input: &Lookup) -> Res
         LEFT JOIN managed_launches m ON m.incarnation_id=b.incarnation_id
         LEFT JOIN writer_reservations wr ON wr.volume_id=a.volume_id AND a.mode='rw' AND wr.incarnation_id=b.incarnation_id
         LEFT JOIN writer_grants g ON g.operation_id=wr.operation_id
-        WHERE a.volume_id=? AND a.state='reserved' ORDER BY a.attachment_id")?;
-    let attachments = attachments.query_map(params![route,input.volume_id], |row| Ok(json!({
-        "attachment_id":row.get::<_,String>(0)?,"instance_id":row.get::<_,String>(1)?,
-        "device_key":row.get::<_,String>(2)?,"mode":row.get::<_,String>(3)?,
-        "generation_id":row.get::<_,Option<String>>(4)?,"fork_policy":row.get::<_,String>(5)?,
-        "capture_policy":row.get::<_,String>(6)?,"revision":row.get::<_,i64>(7)?,"state":row.get::<_,String>(8)?,
-    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        WHERE a.volume_id=? AND a.state='reserved' ORDER BY a.attachment_id",
+        params![route, input.volume_id],
+        |row| Ok(json!({
+            "attachment_id":row.get::<_,String>(0)?,"instance_id":row.get::<_,String>(1)?,
+            "device_key":row.get::<_,String>(2)?,"mode":row.get::<_,String>(3)?,
+            "generation_id":row.get::<_,Option<String>>(4)?,"fork_policy":row.get::<_,String>(5)?,
+            "capture_policy":row.get::<_,String>(6)?,"revision":row.get::<_,i64>(7)?,"state":row.get::<_,String>(8)?,
+        })),
+    )?;
     let mut observation =
         json!({"schema":"Volume/1","volume_id":input.volume_id,"owner_id":input.owner_id,
         "bundle_digest":bundle,"route_id":route,"lifecycle":lifecycle,"revision":revision,"state":state,
@@ -428,16 +404,15 @@ fn snapshot(
 }
 
 fn exclusive(catalog: &Catalog, id: &str, route: &str, deleting: bool) -> Result<()> {
-    let in_use: bool = catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM writer_reservations WHERE volume_id=?1)
+    if catalog.exists(
+        "SELECT EXISTS(SELECT 1 FROM writer_reservations WHERE volume_id=?1)
         OR EXISTS(SELECT 1 FROM product_volume_attachments a
         LEFT JOIN instance_bindings b ON b.instance_id=a.instance_id AND b.route_id=?2
         WHERE a.volume_id=?1 AND a.state='reserved'
           AND (?3 OR (a.mode='rw' AND (b.incarnation_id IS NOT NULL OR b.active_operation_id IS NOT NULL))))",
-        params![id,route,deleting], |row| row.get(0))?;
-    if in_use {
-        return Err(busy(
-            "volume has an attached, hibernated or unconfirmed writer",
-        ));
+        params![id, route, deleting],
+    )? {
+        return Err(busy("volume has an attached, hibernated or unconfirmed writer"));
     }
     let writer: Option<(String, i64)> = catalog.db.query_row(
         "SELECT a.instance_id,b.execution_epoch FROM product_volume_attachments a
@@ -458,9 +433,7 @@ fn stopped(catalog: &Catalog, route: &str, instance: &str, epoch: i64) -> Result
         return Err(Fault::invalid("invalid attachment execution scope"));
     }
     if crate::catalog::binding(&catalog.db, route, instance)? != (epoch, None, None) {
-        return Err(busy(
-            "attachment changes require the exact stopped execution",
-        ));
+        return Err(busy("attachment changes require the exact stopped execution"));
     }
     if crate::statepoint_catalog::retained_statepoint(&catalog.db, route, instance, epoch)?.is_some() {
         return Err(busy("hibernated volume topology is immutable"));
@@ -470,26 +443,9 @@ fn stopped(catalog: &Catalog, route: &str, instance: &str, epoch: i64) -> Result
 
 fn check_capacity(capacity: u64) -> Result<()> {
     if capacity == 0 || capacity > i64::MAX as u64 || capacity % 512 != 0 {
-        return Err(Fault::invalid(
-            "volume capacity must be a positive whole number of sectors",
-        ));
+        return Err(Fault::invalid("volume capacity must be a positive whole number of sectors"));
     }
     Ok(())
-}
-
-fn with_payload(request: &Request, payload: Value) -> Request {
-    Request {
-        protocol: request.protocol.clone(),
-        method: request.method.clone(),
-        request_id: request.request_id.clone(),
-        operation_id: request.operation_id.clone(),
-        request_digest: request.request_digest.clone(),
-        route_id: request.route_id.clone(),
-        bundle_digest: request.bundle_digest.clone(),
-        expected: request.expected.clone(),
-        fd_table: vec![],
-        payload,
-    }
 }
 
 fn replacement(volume: &str, op: &str, capacity: u64, backing: Option<String>) -> BlockSpec {
@@ -546,14 +502,14 @@ fn grow_image(
     let mut prior: Option<(String, String, Arc<FormatAccess<Storage>>)> = None;
     for object in closure.iter().rev() {
         let file = match fenced_writer {
-            Some(writer) if object.spec.resource_id == generation => writer.try_clone().map_err(host)?,
+            Some(writer) if object.spec.resource_id == generation => writer.try_clone().map_err(Fault::host_io)?,
             _ => blocks::open_object(objects, object, false)?,
         };
-        let storage: Storage = Box::new(ImageFile::try_from(file).map_err(host)?);
+        let storage: Storage = Box::new(ImageFile::try_from(file).map_err(Fault::host_io)?);
         let access = if object.format == "raw" && prior.is_none() {
-            FormatAccess::new(Raw::open_image_sync(storage, false).map_err(host)?)
+            FormatAccess::new(Raw::open_image_sync(storage, false).map_err(Fault::host_io)?)
         } else if object.format == "qcow2" {
-            let mut image = Qcow2::open_image_sync(storage, false).map_err(host)?;
+            let mut image = Qcow2::open_image_sync(storage, false).map_err(Fault::host_io)?;
             let (id, format, backing) = prior
                 .take()
                 .ok_or_else(|| Fault::invalid("missing volume backing"))?;
@@ -578,10 +534,10 @@ fn grow_image(
         ));
     }
     let (_, _, read) = prior.unwrap();
-    target.set_len(capacity).map_err(host)?;
+    target.set_len(capacity).map_err(Fault::host_io)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
-        .map_err(host)?;
+        .map_err(Fault::host_io)?;
     let mut buffer = vec![0; 1024 * 1024];
     let mut offset = 0;
     while offset < old {
@@ -589,14 +545,14 @@ fn grow_image(
         let bytes = &mut buffer[..count];
         runtime
             .block_on(read.read(&mut *bytes, offset))
-            .map_err(host)?;
+            .map_err(Fault::host_io)?;
         if bytes.iter().any(|&byte| byte != 0) {
             crate::admission::require_storage_write(target, count as u64)?;
-            target.write_all_at(bytes, offset).map_err(host)?;
+            target.write_all_at(bytes, offset).map_err(Fault::host_io)?;
         }
         offset += count as u64;
     }
-    target.sync_all().map_err(host)
+    target.sync_all().map_err(Fault::host_io)
 }
 
 fn grow(
@@ -610,25 +566,20 @@ fn grow(
     let (op, _) = request.operation()?;
     let spec = replacement(volume, op, capacity, None);
     let intent = catalog.block_intent(&spec.resource_id)?;
-    match &intent {
-        Some((owner, previous, committed)) => {
-            if owner != op || previous != &spec {
-                return Err(Fault::new(
-                    "E_IDEMPOTENCY_CONFLICT",
-                    "volume growth intent changed",
-                ));
-            }
-            if committed.is_some() {
-                return Ok(());
-            }
+    if let Some((owner, previous, committed)) = &intent {
+        if owner != op || previous != &spec {
+            return Err(Fault::conflict("volume growth intent changed"));
         }
-        None => (),
+        if committed.is_some() {
+            return Ok(());
+        }
     }
     let original = catalog.block_closure(old)?.into_iter().next()
         .ok_or_else(|| Fault::new("E_CATALOG", "missing original volume head"))?;
-    let recovering: bool = catalog.db.query_row(
+    let recovering = catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM root_refs WHERE owner_kind='block_seal'
-          AND owner_id=? AND resource_id=? AND state='active')", params![op, old], |row| row.get(0),
+          AND owner_id=? AND resource_id=? AND state='active')",
+        params![op, old],
     )?;
     let fence = if original.spec.mutable() {
         Some(blocks::fence_head_for_seal(objects, &original, recovering)?)
@@ -671,7 +622,7 @@ fn reject_storage<T>(
     error: Fault,
 ) -> Result<T> {
     let (op, _) = request.operation()?;
-    blocks::abort(catalog, objects, &with_payload(request, json!({"resource_id":spec.resource_id})))?;
+    blocks::abort(catalog, objects, &request.derived(&request.method, json!({"resource_id":spec.resource_id})))?;
     blocks::discard_staged(objects, op, spec)?;
     let message = format!("volume backing could not be staged: {}", error.message);
     catalog.db.execute(
@@ -732,11 +683,7 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
         crate::migration_product_volumes::guard_mutation(catalog, &input.volume_id)?;
         let current = if matches!(input.command, Action::Create { .. }) {
             if input.expected_revision != 0
-                || catalog.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM product_volumes WHERE volume_id=?)",
-                    [&input.volume_id],
-                    |row| row.get::<_, bool>(0),
-                )?
+                || catalog.exists("SELECT EXISTS(SELECT 1 FROM product_volumes WHERE volume_id=?)", [&input.volume_id])?
             {
                 return Err(mismatch("duplicate volume or nonzero initial revision"));
             }
@@ -753,10 +700,7 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
             if drop_snapshot || detach || attach_immutable {
                 None
             } else {
-                Some(
-                    head(catalog, &input.volume_id)?
-                        .ok_or_else(|| busy("volume head is changing"))?,
-                )
+                Some(head(catalog, &input.volume_id)?.ok_or_else(|| busy("volume head is changing"))?)
             }
         };
         if pending_change(catalog, &input.volume_id)? {
@@ -766,26 +710,15 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
             ));
         }
         preflight(catalog, route, bundle, &input, current.as_ref())?;
-        let old = current
-            .as_ref()
-            .map(|object| object.spec.resource_id.clone());
+        let old = current.as_ref().map(|object| object.spec.resource_id.clone());
         let capacity = current.as_ref().map(|object| object.spec.capacity_bytes);
         if catalog.operation(op).is_ok() {
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "operation is owned by another handler",
-            ));
+            return Err(Fault::conflict("operation is owned by another handler"));
         }
         catalog.begin_with(request, "catalog", |transaction| {
             transaction.execute(
                 "INSERT INTO product_volume_operations VALUES(?,?,?,?,?,NULL)",
-                params![
-                    op,
-                    input.volume_id,
-                    wanted,
-                    old,
-                    capacity.map(|size| size as i64)
-                ],
+                params![op, input.volume_id, wanted, old, capacity.map(|size| size as i64)],
             )?;
             Ok(())
         })?;
@@ -797,33 +730,19 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
             catalog,
             objects,
             request,
-            vec![VolumeHead {
-                volume_id: input.volume_id.clone(),
-                head_resource_id: old.to_owned(),
-            }],
+            vec![VolumeHead { volume_id: input.volume_id.clone(), head_resource_id: old.to_owned() }],
         )?;
         Ok(())
     };
     match &input.command {
-        Action::Create {
-            capacity_bytes,
-            source_snapshot_id,
-            ..
-        } => {
+        Action::Create { capacity_bytes, source_snapshot_id, .. } => {
             let parent = source_snapshot_id
                 .as_deref()
                 .map(|id| snapshot(catalog, route, bundle, &input.owner_id, id))
                 .transpose()?
                 .map(|(_, generation, _)| generation);
             let spec = replacement(&input.volume_id, op, *capacity_bytes, parent);
-            let result = blocks::create(
-                catalog,
-                objects,
-                &with_payload(request, json!(spec)),
-                None,
-                false,
-            );
-            if let Err(error) = result {
+            if let Err(error) = blocks::create(catalog, objects, &request.derived(&request.method, json!(spec)), None, false) {
                 if error.code == "E_HOST_IO" && catalog.block_intent(&spec.resource_id)?
                     .is_none_or(|(_, _, identity)| identity.is_none())
                 {
@@ -835,24 +754,10 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
         Action::Snapshot { .. } => {
             let old = old.as_deref().unwrap();
             seal(catalog, old)?;
-            let spec = replacement(
-                &input.volume_id,
-                op,
-                prior_capacity.unwrap(),
-                Some(old.into()),
-            );
-            blocks::create(
-                catalog,
-                objects,
-                &with_payload(request, json!(spec)),
-                None,
-                false,
-            )?;
+            let spec = replacement(&input.volume_id, op, prior_capacity.unwrap(), Some(old.into()));
+            blocks::create(catalog, objects, &request.derived(&request.method, json!(spec)), None, false)?;
         }
-        Action::Grow { capacity_bytes } => {
-            let old = old.as_deref().unwrap();
-            grow(catalog, objects, request, &input.volume_id, old, *capacity_bytes)?;
-        }
+        Action::Grow { capacity_bytes } => grow(catalog, objects, request, &input.volume_id, old.as_deref().unwrap(), *capacity_bytes)?,
         Action::Delete => seal(catalog, old.as_deref().unwrap())?,
         _ => (),
     }
@@ -914,11 +819,7 @@ fn preflight(
         }
         Action::Snapshot { snapshot_id } => {
             if !valid_id(snapshot_id)
-                || catalog.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM product_volume_snapshots WHERE snapshot_id=?)",
-                    [snapshot_id],
-                    |r| r.get::<_, bool>(0),
-                )?
+                || catalog.exists("SELECT EXISTS(SELECT 1 FROM product_volume_snapshots WHERE snapshot_id=?)", [snapshot_id])?
             {
                 return Err(Fault::invalid("invalid or duplicate volume snapshot"));
             }
@@ -939,14 +840,7 @@ fn preflight(
         }
         Action::Delete => exclusive(catalog, &input.volume_id, route, true)?,
         Action::Attach {
-            attachment_id,
-            instance_id,
-            execution_epoch,
-            device_key,
-            mode,
-            snapshot_id,
-            fork_policy,
-            capture_policy,
+            attachment_id, instance_id, execution_epoch, device_key, mode, snapshot_id, fork_policy, capture_policy,
         } => {
             stopped(catalog, route, instance_id, *execution_epoch)?;
             if !valid_id(attachment_id)
@@ -954,13 +848,10 @@ fn preflight(
                 || !matches!(capture_policy.as_str(), "include" | "external")
                 || !matches!(
                     (mode.as_str(), snapshot_id, fork_policy.as_str()),
-                    ("rw", None, "clone" | "reject")
-                        | ("ro", Some(_), "share_immutable" | "reject")
+                    ("rw", None, "clone" | "reject") | ("ro", Some(_), "share_immutable" | "reject")
                 )
             {
-                return Err(Fault::invalid(
-                    "unsupported volume attachment configuration",
-                ));
+                return Err(Fault::invalid("unsupported volume attachment configuration"));
             }
             if let Some(id) = snapshot_id {
                 let (volume, _, _) = snapshot(catalog, route, bundle, &input.owner_id, id)?;
@@ -968,46 +859,31 @@ fn preflight(
                     return Err(missing());
                 }
             }
-            let in_use: bool = catalog.db.query_row(
+            if catalog.exists(
                 "SELECT EXISTS(SELECT 1 FROM product_volume_attachments WHERE
                 attachment_id=?1 OR (state='reserved' AND ((instance_id=?2 AND device_key=?3)
                 OR (volume_id=?4 AND mode='rw' AND ?5='rw'))))",
-                params![
-                    attachment_id,
-                    instance_id,
-                    device_key,
-                    input.volume_id,
-                    mode
-                ],
-                |row| row.get(0),
-            )?;
-            if in_use {
+                params![attachment_id, instance_id, device_key, input.volume_id, mode],
+            )? {
                 return Err(busy("device slot or writable volume already reserved"));
             }
-            if mode == "rw" {
-                let foreign: bool = catalog.db.query_row(
+            if mode == "rw"
+                && catalog.exists(
                     "SELECT EXISTS(SELECT 1 FROM product_machine_volumes WHERE volume_id=? AND instance_id<>?)",
-                    params![input.volume_id, instance_id], |row| row.get(0),
-                )?;
-                if foreign {
-                    return Err(busy("machine volume belongs to a different instance"));
-                }
+                    params![input.volume_id, instance_id],
+                )?
+            {
+                return Err(busy("machine volume belongs to a different instance"));
             }
         }
-        Action::Detach {
-            attachment_id,
-            instance_id,
-            execution_epoch,
-        } => {
+        Action::Detach { attachment_id, instance_id, execution_epoch } => {
             stopped(catalog, route, instance_id, *execution_epoch)?;
-            let exists: bool = catalog.db.query_row(
+            if !catalog.exists(
                 "SELECT EXISTS(SELECT 1 FROM product_volume_attachments a JOIN product_volumes v USING(volume_id)
                 WHERE a.attachment_id=? AND a.instance_id=? AND a.volume_id=? AND a.state='reserved'
                     AND (v.state='available' OR a.mode='ro'))",
                 params![attachment_id, instance_id, input.volume_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
+            )? {
                 return Err(missing());
             }
         }
@@ -1128,25 +1004,19 @@ fn apply_metadata(
 }
 
 pub(crate) fn require_writer(catalog: &Catalog, volume: &str, execution: &Execution) -> Result<()> {
-    let product: bool = catalog.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM product_volumes WHERE volume_id=?)",
-        [volume],
-        |row| row.get(0),
-    )?;
-    if !product {
+    if !catalog.exists("SELECT EXISTS(SELECT 1 FROM product_volumes WHERE volume_id=?)", [volume])? {
         return Ok(());
     }
-    let attached: bool = catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM product_volume_attachments a
+    if catalog.exists(
+        "SELECT EXISTS(SELECT 1 FROM product_volume_attachments a
         JOIN product_volumes v USING(volume_id) WHERE a.volume_id=? AND a.instance_id=? AND a.mode='rw'
         AND a.state='reserved' AND v.state='available' AND a.declared_epoch<? AND v.route_id=? AND v.bundle_digest=?
         AND NOT EXISTS(SELECT 1 FROM product_volume_operations p WHERE p.volume_id=a.volume_id AND p.result_json IS NULL))",
-        params![volume,execution.instance_id,execution.execution_epoch,execution.route_id,execution.bundle_digest], |row| row.get(0))?;
-    if attached {
+        params![volume, execution.instance_id, execution.execution_epoch, execution.route_id, execution.bundle_digest],
+    )? {
         Ok(())
     } else {
-        Err(busy(
-            "execution has no authorized product volume attachment",
-        ))
+        Err(busy("execution has no authorized product volume attachment"))
     }
 }
 

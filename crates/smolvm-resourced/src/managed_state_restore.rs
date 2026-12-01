@@ -1,14 +1,13 @@
 //! Launch an isolated VMM from a committed StatePoint and its exact disk closure.
 
 use crate::catalog::{Catalog, Operation, VolumeHead};
-use crate::ipc::{valid_id, Expected, Fault, Request, Result, PROTOCOL};
+use crate::ipc::{sha256_digest, valid_id, wire_payload, Expected, Fault, Request, Result};
 use crate::managed::{self, key, Device, Disk, Restore};
 use crate::statepoint_capture::Purpose;
 use crate::statepoint_catalog::Record;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -36,24 +35,19 @@ pub struct Durable {
     pub lease_id: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Input {
-    pub name: String,
-    pub capture_id: String,
-    #[serde(default)]
-    pub mode: RestoreMode,
-    #[serde(default)]
-    pub network_id: Option<String>,
+wire_payload! {
+    pub(crate) struct Input {
+        pub name: String,
+        pub capture_id: String,
+        #[serde(default)]
+        pub mode: RestoreMode,
+        #[serde(default)]
+        pub network_id: Option<String>,
+    }
 }
 
-fn invalid(error: impl ToString) -> Fault {
-    Fault::invalid(error.to_string())
-}
-
-fn unavailable(message: &str) -> Fault {
-    Fault::new("E_RESOURCE_UNAVAILABLE", message)
-}
+fn invalid(error: impl ToString) -> Fault { Fault::invalid(error.to_string()) }
+fn unavailable(message: &str) -> Fault { Fault::new("E_RESOURCE_UNAVAILABLE", message) }
 
 pub(crate) fn source(
     catalog: &Catalog,
@@ -161,53 +155,38 @@ pub(crate) fn queue_rollback(
     {
         return Err(Fault::new("E_FENCE_UNPROVEN", "rollback source execution is not fenced"));
     }
-    let cut: bool = catalog.db.query_row(
+    if !catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM managed_fork_batches b JOIN statepoints p ON p.capture_id=b.restore_capture_id
          JOIN root_refs r ON r.owner_id=b.operation_id AND r.resource_id=p.representation_id
          WHERE b.operation_id=? AND b.source_incarnation=? AND b.restore_capture_id=? AND b.source_released=1
            AND b.stage IN ('rollback_target','rollback_activating') AND r.owner_kind='rollback_target' AND r.state='active')",
-        params![parent.operation_id,source.incarnation_id,restore_capture_id], |row| row.get(0),
-    )?;
-    if !cut {
+        params![parent.operation_id, source.incarnation_id, restore_capture_id],
+    )? {
         return Err(Fault::new("E_FENCE_UNPROVEN", "rollback has no pinned target and fenced source"));
     }
-    let request = Request {
-        protocol: PROTOCOL.into(),
-        request_id: "queue-rollback".into(),
-        method: "SubmitManagedStateRestore".into(),
-        route_id: Some(parent.route_id.clone()),
-        bundle_digest: Some(parent.bundle_digest.clone()),
-        operation_id: Some(key(&parent.operation_id, "restore", 0)),
-        request_digest: Some(format!(
-            "sha256:{:x}",
-            Sha256::digest(format!(
+    let request = Request::for_operation(
+        "SubmitManagedStateRestore",
+        Some(key(&parent.operation_id, "restore", 0)),
+        Some(sha256_digest(
+            format!(
                 "{}\0{}\0{}\0{}",
                 parent.request_digest,
                 restore_capture_id,
                 source.incarnation_id,
                 mode.as_str(),
-            ))
+            )
+            .as_bytes(),
         )),
-        expected: Some(Expected {
+        parent.route_id.clone(),
+        parent.bundle_digest.clone(),
+        Some(Expected {
             instance_id: parent.instance_id.clone(),
             incarnation_id: None,
             execution_epoch: parent.expected_execution_epoch,
         }),
-        payload: json!({}),
-        fd_table: Vec::new(),
-    };
-    queue(
-        catalog,
-        &request,
-        Input {
-            name: name.into(),
-            capture_id: restore_capture_id.into(),
-            mode,
-            network_id: None,
-        },
-        Some(&parent.operation_id),
-        None,
-    )
+        json!({}),
+    );
+    queue(catalog, &request, Input { name: name.into(), capture_id: restore_capture_id.into(), mode, network_id: None }, Some(&parent.operation_id), None)
 }
 
 fn queue(
@@ -540,12 +519,8 @@ pub(crate) fn activation_input(
         .durable
         .as_ref()
         .ok_or_else(|| invalid("missing durable restore"))?;
-    let digest = format!(
-        "sha256:{:x}",
-        Sha256::digest(format!(
-            "{}:durable:{}",
-            op.bundle_digest, restore.helper_digest
-        ))
+    let digest = sha256_digest(
+        format!("{}:durable:{}", op.bundle_digest, restore.helper_digest).as_bytes(),
     );
     let mut input = json!({"capture_resource_id":durable.representation_id,"capture_anchor":restore.anchor,
         "profile_digest":digest,"helper_digest":restore.helper_digest});

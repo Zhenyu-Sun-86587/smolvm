@@ -4,7 +4,7 @@ use crate::backup_closure::{self, Manifest};
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
-use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
+use crate::ipc::{Fault, Request, Result, sha256_digest, valid_digest, valid_id};
 use crate::statepoint_store::{self, DiskStamp};
 use crate::verified_digests::{self, VerifiedDigest};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Seek, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -49,12 +49,8 @@ fn invalid(message: impl ToString) -> Fault {
     Fault::new("E_BACKUP_CLOSURE_INVALID", message.to_string())
 }
 
-fn conflict(message: &str) -> Fault {
-    Fault::new("E_IDEMPOTENCY_CONFLICT", message)
-}
-
 fn attempt_digest(closure: &str, native: &str) -> String {
-    format!("sha256:{:x}", Sha256::digest(format!("{closure}:{native}")))
+    sha256_digest(format!("{closure}:{native}").as_bytes())
 }
 
 fn bundle<'a>(catalog: &Catalog, request: &'a Request) -> Result<(&'a str, String)> {
@@ -156,7 +152,7 @@ fn ordered_blocks<'a>(
 
 fn verify_bytes(
     mut source: File,
-    mut output: Option<&File>,
+    output: Option<&File>,
     bytes: u64,
     digest: &str,
     cancel: &Cancel,
@@ -164,40 +160,23 @@ fn verify_bytes(
     if source.metadata().map_err(invalid)?.len() != bytes {
         return Err(invalid("disk member length changed"));
     }
-    let (mut remaining, mut written) = (bytes, 0);
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    while remaining > 0 {
-        cancel.check().map_err(invalid)?;
-        let size = remaining.min(buffer.len() as u64) as usize;
-        let chunk = &mut buffer[..size];
-        source.read_exact(chunk).map_err(invalid)?;
-        hasher.update(&*chunk);
-        if let Some(output) = &mut output {
-            if chunk.iter().all(|byte| *byte == 0) {
-                output
-                    .seek(io::SeekFrom::Current(size as i64))
-                    .map_err(invalid)?;
-            } else {
-                crate::admission::require_storage_write(output, size as u64)?;
-                output.write_all(chunk).map_err(invalid)?;
-                written += size as u64;
-            }
-        }
-        remaining -= size as u64;
-    }
+    let written = blocks::copy_sparse(
+        &mut source,
+        output,
+        bytes,
+        |chunk| {
+            cancel.check().map_err(invalid)?;
+            hasher.update(chunk);
+            Ok(())
+        },
+        invalid,
+    )?;
     cancel.check().map_err(invalid)?;
     if source.read(&mut [0]).map_err(invalid)? != 0
         || format!("sha256:{:x}", hasher.finalize()) != digest
     {
         return Err(invalid("disk member digest changed"));
-    }
-    if let Some(output) = output {
-        output.set_len(bytes).map_err(invalid)?;
-        output
-            .set_permissions(Permissions::from_mode(0o400))
-            .map_err(invalid)?;
-        output.sync_all().map_err(invalid)?;
     }
     Ok(written)
 }
@@ -451,14 +430,7 @@ impl Plan {
                 &verified_for_capture,
                 cancel,
             )?;
-            for item in computed {
-                verified_to_record.push(VerifiedDigest {
-                    resource_id: item.resource_id,
-                    bytes: item.bytes,
-                    digest: item.digest,
-                    stamp: item.stamp,
-                });
-            }
+            verified_to_record.extend(computed);
             point_copy = copied;
             point_moved = moved;
             Some((self.manifest, verified))
@@ -510,15 +482,15 @@ fn imported(input: &Import) -> Value {
 
 fn verify_migration(catalog: &Catalog, id: &str, migration: Option<&Migration>) -> Result<()> {
     if let Some(Migration::Template { migration_id, import_json, .. }) = migration {
-        let scoped: bool = catalog.db.query_row(
+        let scoped = catalog.exists(
             "SELECT EXISTS(
                 SELECT 1 FROM machine_migration_prewarms w JOIN machine_migrations m USING(migration_id)
                 WHERE w.migration_id=? AND w.import_json=? AND w.reserved_until>unixepoch()
                     AND m.side='target' AND m.state='reserved' AND m.decision_json IS NULL
             )",
-            params![migration_id, import_json], |row| row.get(0),
+            params![migration_id, import_json],
         )?;
-        return if scoped { Ok(()) } else { Err(conflict("prewarm import lost its migration scope")) };
+        return if scoped { Ok(()) } else { Err(Fault::conflict("prewarm import lost its migration scope")) };
     }
     let local: Option<(String, Option<String>, Option<String>)> = catalog
         .db
@@ -536,7 +508,7 @@ fn verify_migration(catalog: &Catalog, id: &str, migration: Option<&Migration>) 
         {
             Ok(())
         }
-        _ => Err(conflict(
+        _ => Err(Fault::conflict(
             "disk closure import lost its exact target migration scope",
         )),
     }
@@ -559,7 +531,7 @@ fn plan(
         let id = &spec.resource_id;
         if let Some((owner, prior, identity)) = catalog.block_intent(id)? {
             if prior != *spec || (identity.is_none() && owner != operation) {
-                return Err(conflict(
+                return Err(Fault::conflict(
                     "disk generation is already registered with different content",
                 ));
             }
@@ -571,7 +543,7 @@ fn plan(
         } else {
             match catalog.resource(id) {
                 Ok(_) => {
-                    return Err(conflict(
+                    return Err(Fault::conflict(
                         "disk generation conflicts with an existing resource",
                     ));
                 }
@@ -664,7 +636,7 @@ fn publish(
         params![op, KIND, copy.bundle, identity(input)],
     )?;
     if applied != 1 {
-        return Err(conflict("disk closure scope changed before publication"));
+        return Err(Fault::conflict("disk closure scope changed before publication"));
     }
     for object in &prepared.objects {
         let admitted: bool = tx.query_row(
@@ -678,7 +650,7 @@ fn publish(
             |row| row.get(0),
         )?;
         if !admitted {
-            return Err(conflict(
+            return Err(Fault::conflict(
                 "disk generation intent changed before publication",
             ));
         }
@@ -707,24 +679,14 @@ fn publish(
             params![input.import_id, import_json],
         )?;
         if applied != 1 {
-            return Err(conflict(
+            return Err(Fault::conflict(
                 "target migration changed before import publication",
             ));
         }
     }
     bulk_work::drop_pins(&tx, PENDING_PIN, &input.import_id)?;
     tx.commit()?;
-    for proof in &prepared.verified_to_record {
-        verified_digests::record_if_unchanged(
-            catalog,
-            objects,
-            &proof.resource_id,
-            &copy.bundle,
-            &proof.stamp,
-            proof.bytes,
-            &proof.digest,
-        );
-    }
+    verified_digests::record_all(catalog, objects, &copy.bundle, &prepared.verified_to_record);
     Ok(prepared.capture.map(|(_, verified)| ImportedStatePoint {
         migration_id: input.import_id.clone(),
         verified,
@@ -816,7 +778,7 @@ impl Actor {
                 return Err(bulk_work::busy());
             }
             if receiving.bundle != bundle || receiving.digest != identity(input) {
-                return Err(conflict("in-flight receive scope changed"));
+                return Err(Fault::conflict("in-flight receive scope changed"));
             }
             receiving.update();
             if matches!(receiving.state, ReceiveState::Reading(_)) {
@@ -899,7 +861,7 @@ impl Actor {
                     || previous.request_digest != identity(&input)
                     || previous.decision != "NONE" =>
             {
-                return Err(conflict(
+                return Err(Fault::conflict(
                     "disk closure import was released or its scope changed",
                 ));
             }
@@ -918,7 +880,7 @@ impl Actor {
                     return Err(bulk_work::busy());
                 }
                 if copy.bundle != bundle || copy.input != input || copy.migration != migration {
-                    return Err(conflict("in-flight import scope changed"));
+                    return Err(Fault::conflict("in-flight import scope changed"));
                 }
                 return Err(bulk_work::deferred());
             }
@@ -936,15 +898,12 @@ impl Actor {
         let executable = executable
             .strip_prefix("sha256:")
             .ok_or_else(|| invalid("invalid registered Worker hash"))?;
-        let handshake =
-            smolvm_runtime_protocol::handshake(input.bundle_manifest.clone(), executable)
-                .map_err(invalid)?;
-        if handshake.bundle_digest != bundle || handshake.state_reader_id != input.state_reader_id {
-            return Err(Fault::new(
-                "E_BUNDLE_UNAVAILABLE",
-                "import requires the original Bundle and reader",
-            ));
-        }
+        crate::machine_migration::verify_bundle_handshake(
+            &input.bundle_manifest,
+            executable,
+            bundle,
+            &input.state_reader_id,
+        )?;
         let stream = request.fd_table[0].role == STREAM_ROLE;
         let archive = self.archive(descriptors.into_iter().next().unwrap(), stream, &input, bundle)?;
         let (manifest, _) = backup_closure::load(
@@ -989,7 +948,7 @@ impl Actor {
                 .transaction_with_behavior(TransactionBehavior::Deferred)?;
             let expect = input.generation_ids.len() + usize::from(capture.is_some());
             if bulk_work::verify_pins(&tx, KIND, &input.import_id, &op, expect).is_err() {
-                return Err(conflict("disk closure import was released"));
+                return Err(Fault::conflict("disk closure import was released"));
             }
             return Ok(imported(&input));
         }
@@ -1024,7 +983,7 @@ fn publish_capture(
     disks: BTreeMap<String, File>,
     verified_disks: &BTreeMap<String, VerifiedDigest>,
     cancel: &Cancel,
-) -> Result<(VerifiedStatePoint, u64, bool, Vec<statepoint_store::ComputedDiskDigest>)> {
+) -> Result<(VerifiedStatePoint, u64, bool, Vec<VerifiedDigest>)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
     let prefix = format!("statepoints/{representation}/");
@@ -1077,12 +1036,12 @@ fn publish_capture(
         file.try_clone().map(|fd| (id.clone(), fd))
     }).collect::<io::Result<_>>().map_err(invalid)?;
     let start = Instant::now();
-    let (checkpoint, ram, computed) = statepoint_store::materialize_in_verified(
+    let (checkpoint, ram, computed) = statepoint_store::materialize_in(
         root,
         &stored,
         inputs,
         stage.path(),
-        cancel,
+        Some(cancel),
         verified_disks,
         "import",
     )
@@ -1154,7 +1113,7 @@ impl Actor {
                 || receiving.digest != attempt_digest(&input.closure_digest, &input.worker_manifest_digest)
                 || migration_id != Some(input.import_id.as_str())
             {
-                return Err(conflict("release differs from the active migration receive"));
+                return Err(Fault::conflict("release differs from the active migration receive"));
             }
             receiving.update();
             if let ReceiveState::Reading(job) = &receiving.state {
@@ -1167,9 +1126,9 @@ impl Actor {
         }
         let op = crate::managed::key(&input.import_id, KIND, 0);
         let record = catalog.operation(&op)?;
-        let migration: bool = catalog.db.query_row(
+        let migration = catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE migration_id=? AND side='target')",
-            [&input.import_id], |row| row.get(0),
+            [&input.import_id],
         )?;
         if record.kind != KIND
             || record.bundle_digest != bundle
@@ -1177,7 +1136,7 @@ impl Actor {
                 != attempt_digest(&input.closure_digest, &input.worker_manifest_digest)
             || (migration && migration_id != Some(input.import_id.as_str()))
         {
-            return Err(conflict("disk closure differs from the original import"));
+            return Err(Fault::conflict("disk closure differs from the original import"));
         }
         if record.phase == "NEW" {
             if self
@@ -1246,10 +1205,11 @@ impl Cleaning {
     }
 
     fn start(&self, catalog: &Catalog, objects: &File) -> Result<Option<Job<()>>> {
-        let mut query = catalog.db.prepare(
-            "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL")?;
-        let rows = query.query_map([&self.operation], |row| row.get::<_, String>(0))?;
-        let staged = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let staged = catalog.query_vec(
+            "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
+            [&self.operation],
+            |row| row.get::<_, String>(0),
+        )?;
         if staged.is_empty() {
             return Ok(None);
         }
@@ -1276,7 +1236,7 @@ impl Cleaning {
             params![self.operation, KIND],
         )?;
         if cancelled != 1 {
-            return Err(conflict(
+            return Err(Fault::conflict(
                 "disk closure cancellation no longer owns its original intent",
             ));
         }

@@ -1639,4 +1639,19 @@ impl Catalog {
         tx.commit()?;
         Ok(())
     }
+
+    pub(crate) fn exists(&self, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
+        Ok(self.db.query_row(sql, params, |row| row.get(0))?)
+    }
+
+    pub(crate) fn query_vec<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut stmt = self.db.prepare(sql)?;
+        let rows = stmt.query_map(params, map)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }

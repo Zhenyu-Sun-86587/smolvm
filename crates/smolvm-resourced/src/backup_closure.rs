@@ -3,12 +3,11 @@
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
-use crate::ipc::{Fault, Request, Result, valid_digest, valid_id};
+use crate::ipc::{Fault, Request, Result, sha256_digest as digest, sha256_reader, valid_digest, valid_id, wire_payload};
 use crate::statepoint_store::{self, Point};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -40,12 +39,8 @@ struct Selection {
     require_member_digests: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Locate {
-    backup_id: String,
-    #[serde(default)]
-    member: Option<String>,
+wire_payload! {
+    struct Locate { backup_id: String, #[serde(default)] member: Option<String> }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -83,17 +78,8 @@ struct TransferManifest {
     member_digests: BTreeMap<String, String>,
 }
 
-fn invalid(message: &str) -> Fault {
-    Fault::new("E_BACKUP_CLOSURE_INVALID", message)
-}
-
-fn corrupt(error: impl ToString) -> Fault {
-    Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string())
-}
-
-fn digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
+fn invalid(message: &str) -> Fault { Fault::new("E_BACKUP_CLOSURE_INVALID", message) }
+fn corrupt(error: impl ToString) -> Fault { Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string()) }
 
 fn bundle<'a>(catalog: &Catalog, request: &'a Request) -> Result<&'a str> {
     let id = request
@@ -408,28 +394,15 @@ fn plan(
     Ok((plan, pins))
 }
 
-fn changed() -> Fault {
-    Fault::new(
-        "E_IDEMPOTENCY_CONFLICT",
-        "backup scope changed or its roots were released",
-    )
-}
+fn changed() -> Fault { Fault::conflict("backup scope changed or its roots were released") }
+fn attempt(id: &str) -> String { crate::managed::key(id, PREPARE_KIND, 0) }
 
-fn attempt(id: &str) -> String {
-    crate::managed::key(id, PREPARE_KIND, 0)
-}
-
-pub(crate) fn has_pending_pin(
-    catalog: &Catalog,
-    operation: &str,
-    resource_id: &str,
-) -> Result<bool> {
-    Ok(catalog.db.query_row(
+pub(crate) fn has_pending_pin(catalog: &Catalog, operation: &str, resource_id: &str) -> Result<bool> {
+    catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM root_refs WHERE owner_kind=? AND resource_id=?
                        AND created_by_operation=? AND state='active')",
         params![PENDING_PIN, resource_id, operation],
-        |row| row.get(0),
-    )?)
+    )
 }
 
 impl Actor {
@@ -539,16 +512,13 @@ impl Actor {
         let executable = executable
             .strip_prefix("sha256:")
             .ok_or_else(|| invalid("invalid registered executable digest"))?;
-        let handshake =
-            smolvm_runtime_protocol::handshake(selection.bundle_manifest.clone(), executable)
-                .map_err(corrupt)?;
-        if handshake.bundle_digest != bundle
-            || handshake.state_reader_id != selection.state_reader_id
-        {
-            return Err(invalid(
-                "backup requires the reader from the registered RuntimeBundle",
-            ));
-        }
+        crate::machine_migration::verify_bundle_handshake(
+            &selection.bundle_manifest,
+            executable,
+            bundle,
+            &selection.state_reader_id,
+        )
+        .map_err(|e| invalid(&e.message))?;
         let (plan, pins) = plan(catalog, points, objects, bundle, &selection, &op)?;
         let tx = catalog
             .db
@@ -827,13 +797,11 @@ pub(crate) fn disk_set(
 }
 
 fn hash_file(file: &mut File, cancel: Option<&Cancel>) -> io::Result<String> {
-    let mut sha = Sha256::new();
     file.rewind()?;
     match cancel {
-        Some(cancel) => io::copy(&mut cancel.reader(file), &mut sha)?,
-        None => io::copy(file, &mut sha)?,
-    };
-    Ok(format!("sha256:{:x}", sha.finalize()))
+        Some(cancel) => sha256_reader(&mut cancel.reader(file)),
+        None => sha256_reader(file),
+    }
 }
 
 /// Revalidate all captured RAM, checkpoint, and disk digests with the same
@@ -908,7 +876,15 @@ pub(crate) fn restore(
                 "backup no longer has the original StatePoint manifest digest",
             ));
         }
-        let _ = statepoint_store::materialize_in(&points, &point, disks, &std::env::temp_dir())?;
+        let _ = statepoint_store::materialize_in(
+            &points,
+            &point,
+            disks,
+            &std::env::temp_dir(),
+            None,
+            &BTreeMap::new(),
+            "backup",
+        )?;
     }
     if all.len() != manifest.blocks.len() {
         return Err(io::Error::other(

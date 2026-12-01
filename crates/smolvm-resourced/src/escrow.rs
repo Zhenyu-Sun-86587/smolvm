@@ -602,31 +602,6 @@ impl Escrow {
         ))
     }
 
-    pub fn abort(
-        &mut self,
-        catalog: &Catalog,
-        request: &Request,
-        execution: &Execution,
-    ) -> Result<Value> {
-        let input: TransferId = request.payload()?;
-        let record = self.scoped_transfer(catalog, request, execution, &input.transfer_id)?;
-        if record.state == "staging" {
-            catalog.abort_transfer(&input.transfer_id)?;
-            self.staging.remove(&input.transfer_id);
-            return Ok(transfer_state(
-                &TransferRecord {
-                    state: "aborted".into(),
-                    ..record
-                },
-                &input.transfer_id,
-            ));
-        }
-        if matches!(record.state.as_str(), "aborted" | "lost") {
-            return Ok(transfer_state(&record, &input.transfer_id));
-        }
-        Err(unavailable("published generation cannot be aborted"))
-    }
-
     pub fn acquire(
         &self,
         catalog: &mut Catalog,

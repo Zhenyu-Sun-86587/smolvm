@@ -6,15 +6,15 @@ use crate::capture_wake::{Job, Wake};
 use crate::catalog::{Catalog, Execution, Operation};
 use crate::disk_closure_import::{self, ImportedStatePoint};
 use crate::escrow_catalog::LeaseRecord;
-use crate::ipc::{Fault, FdEntry, Request, Result, valid_id};
+use crate::ipc::{self, Fault, FdEntry, Request, Result, valid_id};
 use crate::kernel_mm_anchor;
 use crate::managed_state_restore::{self, RestoreMode as VolumePolicy};
 use crate::native_control::Endpoint;
 use crate::statepoint_capture::{self, Export, Purpose, host_io};
 use crate::statepoint_catalog::Record;
-use crate::statepoint_store::{self, Manifest, Point};
+use crate::statepoint_store::{self, Manifest, MemoryOutput, Point};
+use crate::verified_digests::{self, VerifiedDigest};
 use rusqlite::OptionalExtension;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
@@ -23,41 +23,21 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Lookup {
-    pub capture_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Acquire {
-    capture_id: String,
-    lease_id: String,
-    #[serde(default)]
-    volume_restore_policy: VolumePolicy,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Prepare {
-    capture_id: String,
-    #[serde(default)]
-    volume_restore_policy: VolumePolicy,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Release {
-    capture_id: String,
-    manifest_digest: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Stop {
-    pub capture_id: String,
-    pub expected_revision: i64,
+ipc::wire_payload! {
+    pub(crate) struct Lookup { pub capture_id: String }
+    struct Acquire {
+        capture_id: String,
+        lease_id: String,
+        #[serde(default)]
+        volume_restore_policy: VolumePolicy,
+    }
+    struct Prepare {
+        capture_id: String,
+        #[serde(default)]
+        volume_restore_policy: VolumePolicy,
+    }
+    struct Release { capture_id: String, manifest_digest: String }
+    pub(crate) struct Stop { pub capture_id: String, pub expected_revision: i64 }
 }
 
 pub(crate) struct Prepared {
@@ -68,12 +48,8 @@ pub(crate) struct Prepared {
 }
 
 type Materialized = (String, File, File);
-type ExportOutcome = (Manifest, Vec<statepoint_store::ComputedDiskDigest>);
-type VerifiedRestore = (
-    Materialized,
-    Vec<VerifiedBacking>,
-    Vec<statepoint_store::ComputedDiskDigest>,
-);
+type ExportOutcome = (Manifest, Vec<VerifiedDigest>);
+type VerifiedRestore = (Materialized, Vec<VerifiedBacking>, Vec<VerifiedDigest>);
 
 struct RestoreJob {
     thread: Job<io::Result<VerifiedRestore>>,
@@ -118,11 +94,10 @@ fn local_hibernate(catalog: &Catalog, operation: &Operation, export: &Export) ->
     }
     // A migration hold is exported over the wire and keeps the portable
     // chunk representation so it can consume pre-copied pages.
-    let migrating: bool = catalog.db.query_row(
+    Ok(!catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE native_operation_id=?)",
-        [&operation.operation_id], |row| row.get(0),
-    )?;
-    Ok(!migrating)
+        [&operation.operation_id],
+    )?)
 }
 
 pub(crate) fn terminal_backing_fault(error: &Fault) -> bool {
@@ -228,7 +203,7 @@ impl StatePoints {
         }
         let migration_id = &imported.point.migration_id;
         let import_operation = crate::managed::key(migration_id, disk_closure_import::KIND, 0);
-        let pinned: bool = catalog.db.query_row(
+        let pinned = catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM machine_migrations m
                 JOIN managed_state_restores r ON r.operation_id=m.native_operation_id
                 JOIN operations o ON o.operation_id=r.operation_id
@@ -240,7 +215,6 @@ impl StatePoints {
                 migration_id, disk_closure_import::KIND, import_operation,
                 record.point.representation_id, operation_id, record.point.capture_id,
             ],
-            |row| row.get(0),
         )?;
         Ok(pinned.then_some(imported))
     }
@@ -338,23 +312,15 @@ impl StatePoints {
             &point.regions,
         );
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
-            if local {
-                statepoint_store::write_local(&directory, point, bundle, commit_id,
-                    &capture.checkpoint, &mut statepoint_store::RamReader::new(&capture),
-                    opened, &verified_disks, mounts)
+            let output = if local {
+                MemoryOutput::Local
             } else {
-                statepoint_store::write_native_with_precopy(
-                    &directory,
-                    point,
-                    bundle,
-                    commit_id,
-                    capture,
-                    opened,
-                    &verified_disks,
-                    mounts,
-                    precopy_plan,
-                )
-            }
+                MemoryOutput::Portable(precopy_plan.as_ref().map(|plan| (&capture, plan)))
+            };
+            statepoint_store::write_capture(
+                &directory, point, bundle, commit_id, &capture.checkpoint,
+                &mut statepoint_store::RamReader::new(&capture), opened, &verified_disks, mounts, output,
+            )
         })
             .map_err(host_io)?;
         if retain {
@@ -436,17 +402,10 @@ impl StatePoints {
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
-            let publish = if local { statepoint_store::write_local } else { statepoint_store::write_verified };
-            publish(
-                &directory,
-                point,
-                operation.bundle_digest,
-                operation.operation_id,
-                &checkpoint,
-                &mut ram,
-                opened,
-                &verified_disks,
-                mounts,
+            let output = if local { MemoryOutput::Local } else { MemoryOutput::Portable(None) };
+            statepoint_store::write_capture(
+                &directory, point, operation.bundle_digest, operation.operation_id,
+                &checkpoint, &mut ram, opened, &verified_disks, mounts, output,
             )
         }).map_err(host_io)?;
         self.exports.insert(export.capture_id, job);
@@ -523,17 +482,7 @@ impl StatePoints {
         };
         let digest = manifest.digest().map_err(host_io)?;
         let published = catalog.publish_statepoint(&record, &manifest, &digest)?;
-        for item in &computed {
-            crate::verified_digests::record_if_unchanged(
-                catalog,
-                objects,
-                &item.resource_id,
-                &operation.bundle_digest,
-                &item.stamp,
-                item.bytes,
-                &item.digest,
-            );
-        }
+        verified_digests::record_all(catalog, objects, &operation.bundle_digest, &computed);
         Ok(published)
     }
 
@@ -567,17 +516,13 @@ impl StatePoints {
     }
 
     pub(crate) fn abort_orphaned_kernel_exports(&mut self, catalog: &mut Catalog) -> Result<()> {
-        let captures = {
-            let mut query = catalog.db.prepare(
-                "SELECT p.capture_id FROM statepoints p JOIN operations o USING(operation_id)
-                 JOIN kernel_statepoint_checkpoints k USING(capture_id)
-                 WHERE o.phase='ABORTED' AND p.phase IN ('exporting','durable')",
-            )?;
-            let rows = query.query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        for capture in captures {
+        for capture in catalog.query_vec(
+            "SELECT p.capture_id FROM statepoints p JOIN operations o USING(operation_id)
+             JOIN kernel_statepoint_checkpoints k USING(capture_id)
+             WHERE o.phase='ABORTED' AND p.phase IN ('exporting','durable')",
+            [],
+            |row| row.get::<_, String>(0),
+        )? {
             if !self.export_in_progress(&capture) {
                 let record = catalog.require_statepoint(&capture)?;
                 if record.phase == "exporting" {
@@ -674,17 +619,7 @@ impl StatePoints {
                 .map_err(|_| Fault::new("E_HOST_IO", "StatePoint materialization worker exited"))?
                 .map_err(integrity)?;
             catalog.commit_verified_backings(&proofs).map_err(statepoint_backing_fault)?;
-            for item in &computed {
-                crate::verified_digests::record_if_unchanged(
-                    catalog,
-                    objects,
-                    &item.resource_id,
-                    &source.bundle_digest,
-                    &item.stamp,
-                    item.bytes,
-                    &item.digest,
-                );
-            }
+            verified_digests::record_all(catalog, objects, &source.bundle_digest, &computed);
             self.prepared = Some((input.capture_id, materialized));
             return Ok(ready);
         }
@@ -737,8 +672,8 @@ impl StatePoints {
                     ));
                 }
                 let start = Instant::now();
-                let (checkpoint, ram, computed) = statepoint_store::materialize_in_verified(
-                    &directory, &manifest, disks, &directory, &task_cancel, &verified_disks, "restore",
+                let (checkpoint, ram, computed) = statepoint_store::materialize_in(
+                    &directory, &manifest, disks, &directory, Some(&task_cancel), &verified_disks, "restore",
                 )?;
                 eprintln!(
                     "resourced statepoint materialized capture={} stage=restore duration_us={} disk_bytes={} ram_bytes={}",
@@ -802,22 +737,16 @@ impl StatePoints {
             )?;
         }
         if source.instance_id == target.instance_id && point.export.purpose == Purpose::Checkpoint {
-            let mut query = catalog.db.prepare(
+            let parents = catalog.query_vec(
                 "SELECT b.operation_id FROM managed_fork_batches b JOIN operations parent USING(operation_id)
                  JOIN executions e ON e.incarnation_id=b.source_incarnation
                  WHERE b.restore_capture_id=? AND b.source_released=1 AND e.phase='exited'
                    AND parent.kind='vm_rollback' AND parent.phase='NEW' AND b.stage IN ('rollback_target','rollback_activating')
                    AND e.instance_id=? AND e.route_id=? AND e.execution_epoch=? AND e.bundle_digest=?",
-            )?;
-            let parents = query.query_map(
                 rusqlite::params![input.capture_id, target.instance_id, target.route_id, target.execution_epoch - 1, target.bundle_digest],
                 |row| row.get::<_, String>(0),
             )?;
-            let mut authorized = false;
-            for parent in parents {
-                authorized |= crate::managed::key(&parent?, "restore", 0) == operation.operation_id;
-            }
-            if !authorized {
+            if !parents.iter().any(|parent| crate::managed::key(parent, "restore", 0) == operation.operation_id) {
                 return Err(Fault::new("E_FENCE_UNPROVEN", "same-instance checkpoint restore requires a fenced rollback source"));
             }
         }
@@ -891,15 +820,7 @@ impl StatePoints {
         }
         let descriptors = vec![checkpoint.into(), ram.into()];
         Ok(Prepared {
-            table: ["statepoint_checkpoint", "statepoint_ram"]
-                .into_iter()
-                .enumerate()
-                .map(|(index, role)| FdEntry {
-                    index,
-                    role: role.into(),
-                    resource_id: resource.clone(),
-                })
-                .collect(),
+            table: ipc::fd_entries(resource, &["statepoint_checkpoint", "statepoint_ram"]),
             descriptors,
             result: json!({"lease":lease,"capture_id":point.export.capture_id,"source_operation_id":source.operation_id,
                 "checkpoint_digest":point.point.checkpoint_digest,"checkpoint_bytes":point.point.checkpoint_bytes,

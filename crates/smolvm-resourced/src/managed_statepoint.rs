@@ -1,6 +1,6 @@
 //! Drives the durable export and stop phases of the shared managed capture actor.
 use crate::catalog::{Catalog, Operation};
-use crate::ipc::{Expected, Fault, Request, Result, PROTOCOL};
+use crate::ipc::{Expected, Fault, Request, Result};
 use crate::managed::key;
 use crate::managed_fork::Job;
 use crate::statepoint_capture::{Export, Purpose};
@@ -48,14 +48,19 @@ pub(crate) fn receipt(c: &Catalog, op: &Operation) -> Result<Option<Value>> {
 }
 
 pub(crate) fn request(op: &Operation, payload: Value) -> Request {
-    Request {
-        protocol:PROTOCOL.into(), method:"ManagedStatePoint".into(),request_id:"statepoint-reconcile".into(),
-        operation_id:Some(op.operation_id.clone()),request_digest:Some(op.request_digest.clone()),
-        route_id:Some(op.route_id.clone()),bundle_digest:Some(op.bundle_digest.clone()),
-        expected:Some(Expected {instance_id:op.instance_id.clone(),incarnation_id:op.expected_incarnation_id.clone(),
-                                execution_epoch:op.expected_execution_epoch}),
-        fd_table:Vec::new(),payload,
-    }
+    Request::for_operation(
+        "ManagedStatePoint",
+        Some(op.operation_id.clone()),
+        Some(op.request_digest.clone()),
+        op.route_id.clone(),
+        op.bundle_digest.clone(),
+        Some(Expected {
+            instance_id: op.instance_id.clone(),
+            incarnation_id: op.expected_incarnation_id.clone(),
+            execution_epoch: op.expected_execution_epoch,
+        }),
+        payload,
+    )
 }
 
 impl Job {
@@ -83,14 +88,7 @@ impl Job {
                 Err(error) if matches!(error.code,
                     "E_RESOURCE_LIMIT" | "E_RESOURCE_PRESSURE" | "E_VOLUME_GENERATION_MISMATCH"
                     | "E_STATEPOINT_CORRUPT" | "E_RESOURCE_UNAVAILABLE" | "E_NO_SPACE") => {
-                    let tx = c.db.transaction()?;
-                    tx.execute("UPDATE managed_fork_batches SET stage='complete',error=? WHERE operation_id=?",
-                        params![error.message,self.id])?;
-                    tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1
-                        WHERE operation_id=? AND phase='NEW'", [&self.id])?;
-                    tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?", [&self.id])?;
-                    crate::managed_fork::drop_capture_pins(&tx, &self.id)?;
-                    tx.commit()?;
+                    crate::managed_fork::abort_batch(c, &self.id, "complete", false, Some(&error.message), false)?;
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
@@ -155,16 +153,10 @@ impl Job {
                            purpose,session:self.session,hold_token:self.token.clone()};
         let req=request(&op,json!(export));
         if record.as_ref().is_none_or(|p|p.phase=="exporting") {
-            if self.kernel_cow && self.stage == "exporting" && !points.export_in_progress(capture) {
-                let expired: bool = c.db.query_row(
-                    "UPDATE managed_fork_batches
-                     SET kernel_export_deadline=coalesce(kernel_export_deadline,unixepoch()+45)
-                     WHERE operation_id=? RETURNING kernel_export_deadline<=unixepoch()",
-                    [&self.id], |row| row.get(0),
-                )?;
-                if expired {
-                    return Err(Fault::new("E_CAPTURE_TIMEOUT", "kernel CoW StatePoint anchor did not settle while the source was held"));
-                }
+            if self.kernel_cow && self.stage == "exporting" && !points.export_in_progress(capture)
+                && crate::managed_fork::kernel_export_expired(c, &self.id)?
+            {
+                return Err(Fault::new("E_CAPTURE_TIMEOUT", "kernel CoW StatePoint anchor did not settle while the source was held"));
             }
             if record.is_some() {
                 record=Some(points.query(c,objects,&req,capture)?);
@@ -221,12 +213,7 @@ impl Job {
         }
         if self.stage=="restore_preflight" && (crate::statepoints::terminal_backing_fault(&error)
             || matches!(error.code,"E_STATEPOINT_CORRUPT"|"E_VOLUME_GENERATION_MISMATCH"|"E_BUNDLE_UNAVAILABLE")) {
-            let tx=c.db.transaction()?;
-            tx.execute("UPDATE operations SET phase='ABORTED',decision='ABORT',revision=revision+1 WHERE operation_id=? AND phase='NEW'",[&self.id])?;
-            tx.execute("UPDATE managed_fork_batches SET stage='aborted',source_released=1 WHERE operation_id=?",[&self.id])?;
-            tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?",[&self.id])?;
-            crate::managed_fork::drop_capture_pins(&tx, &self.id)?;
-            tx.commit()?;
+            crate::managed_fork::abort_batch(c, &self.id, "aborted", true, None, false)?;
         }
         Ok(())
     }

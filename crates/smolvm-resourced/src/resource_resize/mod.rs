@@ -44,17 +44,8 @@ struct Intent {
     memory_current_before: Option<u64>,
 }
 
-fn unsupported(detail: &str) -> Fault {
-    Fault::new("E_CAPABILITY_UNSUPPORTED", detail)
-}
-
-fn pending(detail: &str) -> Fault {
-    Fault::new("E_NATIVE_RESIZE_PENDING", detail)
-}
-
-fn invalid(detail: impl ToString) -> Fault {
-    Fault::invalid(detail.to_string())
-}
+fn pending(detail: &str) -> Fault { Fault::new("E_NATIVE_RESIZE_PENDING", detail) }
+fn invalid(detail: impl ToString) -> Fault { Fault::invalid(detail.to_string()) }
 
 fn resources(
     catalog: &Catalog,
@@ -65,37 +56,21 @@ fn resources(
     let incarnation = expected
         .incarnation_id
         .as_deref()
-        .ok_or_else(|| unsupported("live resources require a current managed execution"))?;
-    let bound = catalog.query_binding(
-        &request.derived("QueryBinding", json!({"instance_id":expected.instance_id})),
-    )?;
-    if route != "deep"
-        || bound["incarnation_id"].as_str() != Some(incarnation)
-        || bound["execution_epoch"].as_i64() != Some(expected.execution_epoch)
-    {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "live resource binding changed",
-        ));
+        .ok_or_else(|| Fault::unsupported("live resources require a current managed execution"))?;
+    let (epoch, bound_inc, active) = crate::catalog::binding(&catalog.db, route, &expected.instance_id)?;
+    if route != "deep" || bound_inc.as_deref() != Some(incarnation) || epoch != expected.execution_epoch {
+        return Err(Fault::new("E_STALE_EXECUTION", "live resource binding changed"));
     }
     let execution = catalog.execution(incarnation)?;
     if !execution.matches(route, bundle, expected) || execution.phase != "registered" {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "live resource execution changed",
-        ));
+        return Err(Fault::new("E_STALE_EXECUTION", "live resource execution changed"));
     }
     let launch = catalog.operation(&execution.last_operation_id)?;
     let plan = crate::managed::plan(catalog, &launch)?
         .filter(|_| launch.phase == "COMPLETED")
-        .ok_or_else(|| unsupported("live resources require a completed managed launch"))?;
+        .ok_or_else(|| Fault::unsupported("live resources require a completed managed launch"))?;
     let endpoint = Endpoint::load(&catalog.db, incarnation, boot)?;
-    Ok((
-        execution,
-        endpoint,
-        plan.machine,
-        bound["active_operation_id"].as_str().map(str::to_owned),
-    ))
+    Ok((execution, endpoint, plan.machine, active))
 }
 
 pub(crate) fn query(catalog: &Catalog, boot: &str, request: &Request) -> Result<Value> {
@@ -196,13 +171,8 @@ pub(crate) fn query(catalog: &Catalog, boot: &str, request: &Request) -> Result<
 }
 
 fn require_guest(endpoint: &Endpoint, name: &str) -> Result<()> {
-    if !observations::capabilities(endpoint)?
-        .iter()
-        .any(|entry| entry == name)
-    {
-        return Err(unsupported(
-            "the running Guest Agent does not support the requested live resource change",
-        ));
+    if !observations::capabilities(endpoint)?.iter().any(|entry| entry == name) {
+        return Err(Fault::unsupported("the running Guest Agent does not support the requested live resource change"));
     }
     Ok(())
 }
@@ -225,28 +195,19 @@ pub(crate) fn submit(catalog: &mut Catalog, boot: &str, request: &Request) -> Re
     let change: Change = request.payload()?;
     if let Some(old) = intent(&catalog.db, id)? {
         if old.change != change {
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "native resize parameters changed",
-            ));
+            return Err(Fault::conflict("native resize parameters changed"));
         }
         return catalog.begin(request, KIND);
     }
     let (execution, endpoint, machine, active) = resources(catalog, boot, request)?;
     let scope = observations::scoped_cgroup(&execution, &machine.name)?;
     if active.is_some() || endpoint.inventory()?.source_disposition != "RUNNING" {
-        return Err(Fault::new(
-            "E_STATE_CONFLICT",
-            "native resize requires an unheld running execution",
-        ));
+        return Err(Fault::new("E_STATE_CONFLICT", "native resize requires an unheld running execution"));
     }
     let cpus = if machine.live_compute_growth {
         observations::cpus(&endpoint)?
     } else {
-        Cpus {
-            created: machine.cpus,
-            capacity: machine.cpus,
-        }
+        Cpus { created: machine.cpus, capacity: machine.cpus }
     };
     let (mut cpu_budget, mut memory_budget) = (0, 0);
     let mut intent = Intent {
@@ -264,36 +225,28 @@ pub(crate) fn submit(catalog: &mut Catalog, boot: &str, request: &Request) -> Re
                 return Err(invalid("a CPU resize must retain CPU0"));
             }
             if target > cpus.capacity {
-                return Err(unsupported(
-                    "the target exceeds this execution's created or hot-add CPU slots",
-                ));
+                return Err(Fault::unsupported("the target exceeds this execution's created or hot-add CPU slots"));
             }
             require_guest(&endpoint, ONLINE_CPU_GROWTH_CAPABILITY)?;
             cpu_budget = u64::from(target.max(cpus.created));
         }
         Change::CpuOffline { cpus: target } => {
             if target == 0 || target >= cpus.created {
-                return Err(invalid(
-                    "offline shrink must keep CPU0 and use fewer than the created CPU slots",
-                ));
+                return Err(invalid("offline shrink must keep CPU0 and use fewer than the created CPU slots"));
             }
             if endpoint.command("CPU_SHRINK_CAPABILITIES")? != "preserved-offline-cpu-slots-v1" {
-                return Err(unsupported("the VMM cannot preserve offlined CPU slots"));
+                return Err(Fault::unsupported("the VMM cannot preserve offlined CPU slots"));
             }
             require_guest(&endpoint, OFFLINE_CPU_SHRINK_CAPABILITY)?;
         }
         Change::MemoryGrow { memory_mib } => {
             if !machine.live_compute_growth {
-                return Err(unsupported(
-                    "the parked capture profile has no RAM hot-add device",
-                ));
+                return Err(Fault::unsupported("the parked capture profile has no RAM hot-add device"));
             }
             require_guest(&endpoint, ONLINE_MEMORY_GROWTH_CAPABILITY)?;
             let ram = observations::ram(&endpoint)?;
             if !ram.driver {
-                return Err(unsupported(
-                    "the Guest has not taken the RAM hot-add device",
-                ));
+                return Err(Fault::unsupported("the Guest has not taken the RAM hot-add device"));
             }
             let target = ram_target(ram, memory_mib)?;
             observations::check_memory_budget(&scope, memory_mib, target - ram.mapped)?;

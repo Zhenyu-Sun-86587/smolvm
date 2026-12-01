@@ -75,99 +75,21 @@ enum Command {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Bundle {
-    executable_sha256: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Begin {
-    kind: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Finish {
-    abort: bool,
-    expected_revision: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    pid: i32,
-    uid: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Token {
-    launch_permit: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Session {
-    broker_session_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Resource {
-    resource_id: String,
-    durability: String,
-    descriptor: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResourceId {
-    resource_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Edge {
-    owner_resource_id: String,
-    child_resource_id: String,
-    role: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Owner {
-    owner_kind: String,
-    owner_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootRef {
-    owner_kind: String,
-    owner_id: String,
-    resource_id: String,
-    expected_revision: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Gc {
-    resource_id: String,
-    expected_revision: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Heads {
-    heads: Vec<VolumeHead>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Revision {
-    expected_revision: i64,
+ipc::wire_payload! {
+    struct Bundle { executable_sha256: String }
+    struct Begin { kind: String }
+    struct Finish { abort: bool, expected_revision: i64 }
+    struct Target { pid: i32, uid: u32 }
+    struct Token { launch_permit: String }
+    struct Session { broker_session_id: String }
+    struct Resource { resource_id: String, durability: String, descriptor: Value }
+    struct ResourceId { resource_id: String }
+    struct Edge { owner_resource_id: String, child_resource_id: String, role: String }
+    struct Owner { owner_kind: String, owner_id: String }
+    struct RootRef { owner_kind: String, owner_id: String, resource_id: String, expected_revision: i64 }
+    struct Gc { resource_id: String, expected_revision: i64 }
+    struct Heads { heads: Vec<VolumeHead> }
+    struct Revision { expected_revision: i64 }
 }
 
 struct Permit {
@@ -213,14 +135,45 @@ struct Reply {
     delivered: Option<(String, usize)>,
 }
 
+impl Reply {
+    fn with_fds(result: Value, table: Vec<ipc::FdEntry>, descriptors: Vec<OwnedFd>) -> Self {
+        Self { result, table, descriptors, delivered: None }
+    }
+
+    fn single_fd(result: Value, resource_id: impl Into<String>, role: &str, fd: impl Into<OwnedFd>) -> Self {
+        Self::with_fds(
+            result,
+            vec![ipc::FdEntry { index: 0, resource_id: resource_id.into(), role: role.into() }],
+            vec![fd.into()],
+        )
+    }
+
+    fn delivered(result: Value, table: Vec<ipc::FdEntry>, descriptors: Vec<OwnedFd>, delivered: (String, usize)) -> Self {
+        Self { result, table, descriptors, delivered: Some(delivered) }
+    }
+}
+
+fn attach_bucket_ranges(
+    table: &mut Vec<ipc::FdEntry>,
+    descriptors: &mut Vec<OwnedFd>,
+    ranges: impl IntoIterator<Item = (String, (u64, OwnedFd))>,
+    limit_message: &str,
+) -> Result<std::collections::BTreeMap<String, u64>> {
+    let mut index = std::collections::BTreeMap::new();
+    for (resource_id, (bytes, descriptor)) in ranges {
+        if descriptors.len() >= ipc::MAX_FDS {
+            return Err(Fault::new("E_RESOURCE_LIMIT", limit_message));
+        }
+        index.insert(resource_id.clone(), bytes);
+        table.push(ipc::FdEntry { index: descriptors.len(), resource_id, role: "bucket_range".into() });
+        descriptors.push(descriptor);
+    }
+    Ok(index)
+}
+
 impl From<Value> for Reply {
     fn from(result: Value) -> Self {
-        Self {
-            result,
-            table: Vec::new(),
-            descriptors: Vec::new(),
-            delivered: None,
-        }
+        Self::with_fds(result, Vec::new(), Vec::new())
     }
 }
 
@@ -409,6 +362,30 @@ pub(crate) fn ofd_lock(file: &File) -> Result<()> {
 }
 
 impl Worker {
+    fn is_admin(&self, peer: libc::ucred) -> bool {
+        peer.uid == self.admin_uid || peer.uid == unsafe { libc::geteuid() }
+    }
+
+    fn require_admin(&self, peer: libc::ucred, detail: &str) -> Result<()> {
+        if self.is_admin(peer) {
+            Ok(())
+        } else {
+            Err(Fault::new("E_PERMISSION_DENIED", detail))
+        }
+    }
+
+    fn observe_native_execution(&self, execution: &Execution) -> Result<Value> {
+        let ep = crate::native_control::Endpoint::load(
+            &self.catalog.db,
+            &execution.incarnation_id,
+            &self.boot,
+        )?;
+        let inventory = ep.inventory()?;
+        let memory_fork =
+            crate::managed_fork::memory_fork_inventory(&self.catalog, execution, &inventory)?;
+        Ok(json!({"execution":execution,"inventory":inventory,"memory_fork":memory_fork}))
+    }
+
     fn collect_resource(&mut self, resource: &str, revision: i64) -> Result<Value> {
         let objects = &self.objects;
         let escrow = &mut self.escrow;
@@ -416,11 +393,10 @@ impl Worker {
         self.catalog.collect_gc(resource, revision, |catalog| {
             crate::kernel_mm_anchor::collect(catalog, resource)?;
             crate::blocks::collect(catalog, objects, resource)?;
-            let statepoint: bool = catalog.db.query_row(
+            if catalog.exists(
                 "SELECT EXISTS(SELECT 1 FROM statepoints WHERE representation_id=? AND manifest_digest IS NOT NULL)",
-                [resource], |row| row.get(0),
-            )?;
-            if statepoint {
+                [resource],
+            )? {
                 crate::statepoint_store::collect(points, resource).map_err(broker_error)?;
             }
             escrow.collect(resource);
@@ -540,12 +516,7 @@ impl Worker {
         ranges.append(&mut self.bucket.launch(&self.catalog, &execution.instance_id, &op.bundle_digest,
             &op.operation_id, &layouts, self.admin_uid)?);
         let mut packet = if heads.is_empty() {
-            Reply {
-                result: Value::Null,
-                descriptors: Vec::new(),
-                table: Vec::new(),
-                delivered: None,
-            }
+            Value::Null.into()
         } else {
             self.reserve(&r.derived("ReserveWriterSet", json!({"heads":heads})))?;
             self.acquire_writer_set(
@@ -575,33 +546,23 @@ impl Worker {
                 }
             }
         }
-        if packet.descriptors.len() + ranges.len() > ipc::MAX_FDS {
-            return Err(Fault::new("E_RESOURCE_LIMIT", "managed block capability descriptors exceed Worker limits"));
-        }
-        let mut bucket_ranges = std::collections::BTreeMap::new();
-        for (resource, (bytes, descriptor)) in ranges {
-            bucket_ranges.insert(resource.clone(), bytes);
-            packet.table.push(ipc::FdEntry {
-                index: packet.descriptors.len(), resource_id: resource, role: "bucket_range".into(),
-            });
-            packet.descriptors.push(descriptor);
-        }
+        let bucket_ranges = attach_bucket_ranges(
+            &mut packet.table,
+            &mut packet.descriptors,
+            ranges,
+            "managed block capability descriptors exceed Worker limits",
+        )?;
         packet.result = json!({"bucket_ranges":bucket_ranges,"devices":layouts,"grant":packet.result.get("grant"),"incarnation_id":execution.incarnation_id,"execution_epoch":execution.execution_epoch,"storage_floor":storage_floor});
         Ok(packet)
     }
     fn reconnect_native_endpoints(&mut self) -> Result<()> {
-        let ids = {
-            let mut q = self.catalog.db.prepare(
-                "SELECT e.incarnation_id FROM executions e
-                JOIN native_endpoints n USING(incarnation_id)
-                WHERE e.phase='unknown' AND e.host_boot_id=?",
-            )?;
-            let ids = q
-                .query_map([&self.boot], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ids
-        };
-        for id in ids {
+        for id in self.catalog.query_vec(
+            "SELECT e.incarnation_id FROM executions e
+             JOIN native_endpoints n USING(incarnation_id)
+             WHERE e.phase='unknown' AND e.host_boot_id=?",
+            [&self.boot],
+            |r| r.get::<_, String>(0),
+        )? {
             let attempt =
                 crate::native_control::Endpoint::recovery_peer(&self.catalog.db, &id, &self.boot)
                     .and_then(|peer| {
@@ -635,9 +596,9 @@ impl Worker {
             return Ok(None);
         }
         let (current_epoch, current, active) = crate::catalog::binding(&self.catalog.db, route, instance)?;
-        let standby: bool = self.catalog.db.query_row(
+        let standby = self.catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM native_standby WHERE incarnation_id=?)",
-            [incarnation], |row| row.get(0),
+            [incarnation],
         )?;
         Ok((current_epoch == epoch && current.as_deref() == Some(incarnation)
             && active.is_none() && !standby).then_some(proof))
@@ -718,10 +679,7 @@ impl Worker {
             proof.clone()
         } else {
             self.verify_live_execution(&execution)?;
-            let endpoint = crate::native_control::Endpoint::load(&self.catalog.db, incarnation, &self.boot)?;
-            let inventory = endpoint.inventory()?;
-            let memory_fork = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory)?;
-            json!({"execution":execution,"inventory":inventory,"memory_fork":memory_fork})
+            self.observe_native_execution(&execution)?
         };
         if proof["inventory"]["source_disposition"] != "RUNNING" {
             return Ok(None);
@@ -768,71 +726,48 @@ impl Worker {
         }
         let result = match request.method.as_str() {
             "OpenMigrationTemplateRoot" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
-                }
+                self.require_admin(peer, "migration requires the Worker administrator")?;
                 let (id, bytes, file) = self.open_migration_root(request)?;
-                return Ok(Reply {
-                    result: json!({"generation_id":id,"bytes":bytes}),
-                    table: vec![ipc::FdEntry { index: 0, resource_id: id, role: "migration_template_root".into() }],
-                    descriptors: vec![file.into()],
-                    delivered: None,
-                });
+                return Ok(Reply::single_fd(
+                    json!({"generation_id":id,"bytes":bytes}),
+                    id,
+                    "migration_template_root",
+                    file,
+                ));
             }
             "MachineMigrationStep" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
-                }
+                self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.machine_migration(request, descriptors).map_err(|fault| {
                     crate::machine_migration::with_operation_change(&self.catalog, request, fault)
                 })
             }
             "MigrationPrecopyRound" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
-                }
+                self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.migration_precopy_round(request, descriptors)
             }
             "ReceiveMigrationPrecopy" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
-                }
+                self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.receive_migration_precopy(request, descriptors)
             }
             "MigrationPrecopyAbort" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
-                }
+                self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.migration_precopy_abort(request)
             }
             "QueryMigrationPrecopy" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "migration requires the Worker administrator"));
-                }
+                self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.query_migration_precopy(request)
             }
             "ImportImmutableClosure" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "disk closure import requires the Worker administrator"));
-                }
-                self.closure_imports.import(
-                    &mut self.catalog,
-                    &self.objects,
-                    request,
-                    descriptors,
-                    None,
-                )
+                self.require_admin(peer, "disk closure import requires the Worker administrator")?;
+                self.closure_imports
+                    .import(&mut self.catalog, &self.objects, request, descriptors, None)
             }
             "RegisterBucketBase" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "Bucket bases require the Worker administrator"));
-                }
+                self.require_admin(peer, "Bucket bases require the Worker administrator")?;
                 crate::bucket_bases::register(&self.catalog, &self.objects, request, self.admin_uid)
             }
             "BucketStatus" | "BucketConfigure" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "Bucket storage requires the Worker administrator"));
-                }
+                self.require_admin(peer, "Bucket storage requires the Worker administrator")?;
                 if request.method == "BucketStatus" {
                     self.bucket.status(&self.catalog, request, self.admin_uid)
                 } else {
@@ -840,66 +775,56 @@ impl Worker {
                 }
             }
             "DiskBackup" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "disk backup requires the Worker administrator"));
-                }
+                self.require_admin(peer, "disk backup requires the Worker administrator")?;
                 crate::disk_backup::apply(&mut self.catalog, &self.objects, request)
             }
             "PrepareSavedFiles" | "ReadSavedFiles" | "CancelSavedFiles" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "saved files require the Worker administrator"));
-                }
+                self.require_admin(peer, "saved files require the Worker administrator")?;
                 if request.method == "PrepareSavedFiles" {
                     crate::saved_files::prepare(&self.catalog, &self.objects, self.statepoints.directory(), request)
                 } else if request.method == "CancelSavedFiles" {
                     crate::saved_files::cancel(&self.catalog, request)
                 } else {
                     let (result, file) = crate::saved_files::read(&self.catalog, request)?;
-                    let id = result["capture_id"].as_str().ok_or_else(|| Fault::invalid("missing saved capture ID"))?;
-                    return Ok(Reply { result: result.clone(), table: vec![ipc::FdEntry {
-                        index: 0, resource_id: id.into(), role: "saved_files".into(),
-                    }], descriptors: vec![file.into()], delivered: None });
+                    let id = result["capture_id"].as_str().ok_or_else(|| Fault::invalid("missing saved capture ID"))?.to_owned();
+                    return Ok(Reply::single_fd(result, id, "saved_files", file));
                 }
             }
             "PrepareBackupClosure" | "ReadBackupMember" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "native backups require the Worker administrator"));
-                }
+                self.require_admin(peer, "native backups require the Worker administrator")?;
                 let prepare = request.method == "PrepareBackupClosure";
                 let (result, file) = if prepare {
-                    self.backup_closures.prepare(
-                        &mut self.catalog,
-                        self.statepoints.directory(),
-                        &self.objects,
-                        request,
-                    )?
+                    self.backup_closures.prepare(&mut self.catalog, self.statepoints.directory(), &self.objects, request)?
                 } else {
                     crate::backup_closure::read(&self.catalog, self.statepoints.directory(), &self.objects, request)?
                 };
-                let id = result["backup_id"].as_str().ok_or_else(|| Fault::invalid("missing backup transfer ID"))?;
-                return Ok(Reply { result: result.clone(), table: vec![ipc::FdEntry {index:0, resource_id:id.into(),
-                    role: if prepare {"backup_manifest".into()} else {"backup_member".into()} }], descriptors:vec![file.into()], delivered:None });
+                let id = result["backup_id"].as_str().ok_or_else(|| Fault::invalid("missing backup transfer ID"))?.to_owned();
+                return Ok(Reply::single_fd(
+                    result,
+                    id,
+                    if prepare { "backup_manifest" } else { "backup_member" },
+                    file,
+                ));
             }
             "AcquireStatePointRestore" => {
                 let execution = self.authenticated_execution(request, peer)?;
                 let restore =
                     self.statepoints
                         .acquire_restore(&mut self.catalog, &self.objects, request, &execution)?;
-                return Ok(Reply {
-                    result: restore.result,
-                    table: restore.table,
-                    descriptors: restore.descriptors,
-                    delivered: Some(restore.delivered),
-                });
+                return Ok(Reply::delivered(
+                    restore.result,
+                    restore.table,
+                    restore.descriptors,
+                    restore.delivered,
+                ));
             }
             "AckStatePointAttached" => {
                 let execution = self.authenticated_execution(request, peer)?;
                 let (input, lease) = Escrow::scoped_lease(&self.catalog, request, &execution)?;
-                let point: bool = self.catalog.db.query_row(
+                let point = self.catalog.exists(
                     "SELECT EXISTS(SELECT 1 FROM statepoints
                     WHERE representation_id=? AND phase IN ('durable','hibernated'))",
                     [&lease.resource_id],
-                    |row| row.get(0),
                 )?;
                 if !point || lease.delivered != 2 {
                     return Err(Fault::new(
@@ -918,12 +843,7 @@ impl Worker {
                 let op = self.catalog.active_operation(request)?;
                 let (result, table, descriptors) =
                     crate::managed_fork::metadata(&self.catalog, &op)?;
-                return Ok(Reply {
-                    result,
-                    table,
-                    descriptors,
-                    delivered: None,
-                });
+                return Ok(Reply::with_fds(result, table, descriptors));
             }
             "AcquireManagedKernelCow" => return self.acquire_managed_kernel_cow(request, peer),
             "AcquireManagedForkAuthority" => {
@@ -936,13 +856,11 @@ impl Worker {
                 let (record, descriptors) = self.activation.acquire(
                     &self.catalog, &execution, request, input,
                 )?;
-                return Ok(Reply {
-                    table: ["target_authority", "target_event"].into_iter().enumerate()
-                        .map(|(index, role)| ipc::FdEntry {
-                            index, resource_id: execution.incarnation_id.clone(), role: role.into(),
-                        }).collect(),
-                    result: json!(record), descriptors: descriptors.into(), delivered: None,
-                });
+                return Ok(Reply::with_fds(
+                    json!(record),
+                    ipc::fd_entries(&execution.incarnation_id, &["target_authority", "target_event"]),
+                    descriptors.into(),
+                ));
             }
             "AckBootEnvironment" => {
                 let execution = self.authenticated_execution(request, peer)?;
@@ -989,9 +907,7 @@ impl Worker {
                     descriptors,
                 )
             }
-            "QueryWriterPivot"
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } =>
-            {
+            "QueryWriterPivot" if !self.is_admin(peer) => {
                 let execution = self.authenticated_execution(request, peer)?;
                 crate::pivots::query_execution(&self.catalog, request, &execution)
             }
@@ -1004,29 +920,24 @@ impl Worker {
                     request,
                     &execution,
                 )?;
-                let ranges = self.bucket.ranges(&self.catalog, &execution.instance_id, &execution.bundle_digest,
-                    request.operation()?.0, offer.table.iter().filter(|entry| entry.role == "block_ancestor")
-                    .map(|entry| entry.resource_id.as_str()), self.admin_uid)?;
-                if offer.descriptors.len() + ranges.len() > ipc::MAX_FDS {
-                    return Err(Fault::new("E_RESOURCE_LIMIT", "writer pivot exceeds Worker descriptor limits"));
-                }
-                let mut index = std::collections::BTreeMap::new();
-                for (resource_id, (bytes, descriptor)) in ranges {
-                    index.insert(resource_id.clone(), bytes);
-                    offer.table.push(ipc::FdEntry {
-                        index: offer.descriptors.len(), resource_id, role: "bucket_range".into(),
-                    });
-                    offer.descriptors.push(descriptor);
-                }
+                let ranges = self.bucket.ranges(
+                    &self.catalog,
+                    &execution.instance_id,
+                    &execution.bundle_digest,
+                    request.operation()?.0,
+                    offer.table.iter().filter(|e| e.role == "block_ancestor").map(|e| e.resource_id.as_str()),
+                    self.admin_uid,
+                )?;
+                let index = attach_bucket_ranges(
+                    &mut offer.table,
+                    &mut offer.descriptors,
+                    ranges,
+                    "writer pivot exceeds Worker descriptor limits",
+                )?;
                 if !index.is_empty() {
                     offer.result["bucket_ranges"] = json!(index);
                 }
-                return Ok(Reply {
-                    result: offer.result,
-                    table: offer.table,
-                    descriptors: offer.descriptors,
-                    delivered: None,
-                });
+                return Ok(Reply::with_fds(offer.result, offer.table, offer.descriptors));
             }
             "CommitWriterPivot" | "FinalizeWriterPivot" | "AbortWriterPivot" => {
                 let execution = self.authenticated_execution(request, peer)?;
@@ -1044,16 +955,8 @@ impl Worker {
                 let (lease, fd) = self
                     .network
                     .acquire(&mut self.catalog, request, &execution)?;
-                return Ok(Reply {
-                    table: vec![ipc::FdEntry {
-                        index: 0,
-                        resource_id: lease.attachment.attachment_id.clone(),
-                        role: "network_tap".to_owned(),
-                    }],
-                    result: json!(lease),
-                    descriptors: vec![fd],
-                    delivered: None,
-                });
+                let id = lease.attachment.attachment_id.clone();
+                return Ok(Reply::single_fd(json!(lease), id, "network_tap", fd));
             }
             "AckNetworkAttachment" => {
                 let execution = self.authenticated_execution(request, peer)?;
@@ -1062,12 +965,7 @@ impl Worker {
                     .map(|lease| json!(lease))
             }
             "VerifyGuestTransport" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new(
-                        "E_PERMISSION_DENIED",
-                        "trusted Guest relay control peer required",
-                    ));
-                }
+                self.require_admin(peer, "trusted Guest relay control peer required")?;
                 let execution = self.scoped_execution(request)?;
                 if descriptors.len() != 1
                     || request.fd_table.len() != 1
@@ -1088,12 +986,7 @@ impl Worker {
                 Ok(json!(execution))
             }
             "OpenGuestAgent" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new(
-                        "E_PERMISSION_DENIED",
-                        "Worker control peer required for Guest Agent access",
-                    ));
-                }
+                self.require_admin(peer, "Worker control peer required for Guest Agent access")?;
                 if request.payload != json!({}) {
                     return Err(Fault::invalid(
                         "Guest Agent endpoint is chosen by the Worker",
@@ -1117,48 +1010,26 @@ impl Worker {
                     &self.boot,
                 )?;
                 let fd = endpoint.connect_guest_agent()?;
-                return Ok(Reply {
-                    table: vec![ipc::FdEntry {
-                        index: 0,
-                        resource_id: execution.incarnation_id.clone(),
-                        role: "guest_agent".to_owned(),
-                    }],
-                    result: json!(execution),
-                    descriptors: vec![fd],
-                    delivered: None,
-                });
+                let id = execution.incarnation_id.clone();
+                return Ok(Reply::single_fd(json!(execution), id, "guest_agent", fd));
             }
             "DialNetworkAttachment" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new(
-                        "E_PERMISSION_DENIED",
-                        "Worker control peer required for a service dial",
-                    ));
-                }
+                self.require_admin(peer, "Worker control peer required for a service dial")?;
                 let execution = self.scoped_execution(request)?;
                 self.verify_live_execution(&execution)?;
                 let (lease, role, fd) = self.network.dial(&self.catalog, request, &execution)?;
                 self.verify_live_execution(&execution)?;
-                return Ok(Reply {
-                    table: vec![ipc::FdEntry {
-                        index: 0,
-                        resource_id: lease.attachment.attachment_id.clone(),
-                        role: role.to_owned(),
-                    }],
-                    result: json!(lease),
-                    descriptors: vec![fd],
-                    delivered: None,
-                });
+                let id = lease.attachment.attachment_id.clone();
+                return Ok(Reply::single_fd(json!(lease), id, role, fd));
             }
             "PublishInitialNetworkAttachment" => {
-                let execution =
-                    if peer.uid == self.admin_uid || peer.uid == unsafe { libc::geteuid() } {
-                        let execution = self.scoped_execution(request)?;
-                        self.verify_live_execution(&execution)?;
-                        execution
-                    } else {
-                        self.authenticated_execution(request, peer)?
-                    };
+                let execution = if self.is_admin(peer) {
+                    let execution = self.scoped_execution(request)?;
+                    self.verify_live_execution(&execution)?;
+                    execution
+                } else {
+                    self.authenticated_execution(request, peer)?
+                };
                 Ok(json!(self.network.publish_initial(
                     &self.catalog,
                     request,
@@ -1175,12 +1046,7 @@ impl Worker {
                 self.attach_writer_set(request, &execution, descriptors)
             }
             "ImportImmutableBlock" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new(
-                        "E_PERMISSION_DENIED",
-                        "block import requires the Worker administrator",
-                    ));
-                }
+                self.require_admin(peer, "block import requires the Worker administrator")?;
                 if descriptors.len() != 1
                     || request.fd_table.len() != 1
                     || request.fd_table[0].role != "block_import"
@@ -1202,7 +1068,6 @@ impl Worker {
             "RegisterGenerationBegin"
             | "RegisterGenerationBatch"
             | "RegisterGenerationCommit"
-            | "AbortGenerationTransfer"
             | "AcquireResourceLease"
             | "AckAttached"
             | "ReconcileExecutionExports"
@@ -1237,9 +1102,6 @@ impl Worker {
                             )
                         }
                     }
-                    "AbortGenerationTransfer" => {
-                        self.escrow.abort(&self.catalog, request, &execution)
-                    }
                     "AcquireResourceLease" => {
                         let input: crate::escrow::Acquire = request.payload()?;
                         let lease = if self.catalog.has_managed_block(&input.resource_id)? {
@@ -1253,12 +1115,12 @@ impl Worker {
                             self.escrow
                                 .acquire(&mut self.catalog, request, &execution)?
                         };
-                        return Ok(Reply {
-                            result: lease.result,
-                            table: lease.fd_table,
-                            descriptors: lease.fds,
-                            delivered: Some(lease.delivered),
-                        });
+                        return Ok(Reply::delivered(
+                            lease.result,
+                            lease.fd_table,
+                            lease.fds,
+                            lease.delivered,
+                        ));
                     }
                     "AckAttached" if self.lease_is_block(request)? => {
                         crate::blocks::ack_read(&mut self.catalog, request, &execution)
@@ -1291,12 +1153,7 @@ impl Worker {
             "ReconcileExecution" => return self.reconcile_execution(request, peer),
             _ => {}
         }
-        if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-            return Err(Fault::new(
-                "E_PERMISSION_DENIED",
-                "registered worker control UID required",
-            ));
-        }
+        self.require_admin(peer, "registered worker control UID required")?;
         match request.method.as_str() {
             "Health" => self.catalog.health(),
             "QueryKernelCowBoot" => {
@@ -1353,22 +1210,8 @@ impl Worker {
                 self.network.activity(&self.catalog,&source)
             }
             "QueryWorkerBudget" => crate::admission::status(&self.catalog.db),
-            "ReleaseBackupClosure" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new(
-                        "E_PERMISSION_DENIED",
-                        "native backup release requires the Worker administrator",
-                    ));
-                }
-                self.backup_closures.release(&mut self.catalog, request)
-            }
-            "ReleaseImmutableClosure" => {
-                if peer.uid != self.admin_uid && peer.uid != unsafe { libc::geteuid() } {
-                    return Err(Fault::new("E_PERMISSION_DENIED", "disk closure release requires the Worker administrator"));
-                }
-                self.closure_imports
-                    .release(&mut self.catalog, request, None)
-            }
+            "ReleaseBackupClosure" => self.backup_closures.release(&mut self.catalog, request),
+            "ReleaseImmutableClosure" => self.closure_imports.release(&mut self.catalog, request, None),
             "ReleaseStatePoint" => self.statepoints.release_root(&mut self.catalog, request),
             "QueryProductVolume" => crate::product_volumes::query(&self.catalog, request),
             "ApplyProductVolume" => {
@@ -1424,10 +1267,10 @@ impl Worker {
                     result => result,
                 }
             }
-            "StopCommit" | "AbortStatePoint" => {
+            "StopCommit" => {
                 crate::machine_migration::reject_source_command(&self.catalog, request.operation()?.0)?;
-                if request.method=="StopCommit" {self.stop_statepoint(request)} else {self.abort_statepoint(request)}
-            },
+                self.stop_statepoint(request)
+            }
             "ProgressManagedForkTarget" => {
                 let phase = self.progress_managed_target(request)?;
                 Ok(json!({"phase":phase,"execution":request.scope()?.2}))
@@ -1516,17 +1359,7 @@ impl Worker {
                 self.launch_observations.insert(execution.incarnation_id, observation.clone());
                 Ok(observation)
             }
-            "QueryNativeInventory" => {
-                let execution = self.scoped_execution(request)?;
-                let ep = crate::native_control::Endpoint::load(
-                    &self.catalog.db,
-                    &execution.incarnation_id,
-                    &self.boot,
-                )?;
-                let inventory = ep.inventory()?;
-                let memory_fork = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory)?;
-                Ok(json!({"execution":execution,"inventory":inventory,"memory_fork":memory_fork}))
-            }
+            "QueryNativeInventory" => self.observe_native_execution(&self.scoped_execution(request)?),
             "SubmitNativeOperation" => {
                 let op = crate::native_operations::submit(
                     &mut self.catalog,
@@ -1619,14 +1452,12 @@ impl Worker {
             }
             "ApplyMachineNetworkMembership" => {
                 let (route, _, expected) = request.scope()?;
-                let binding = self.catalog.query_binding(&request.derived(
-                    "QueryInstanceBinding",
-                    json!({"instance_id":expected.instance_id}),
-                ))?;
+                let (epoch, incarnation, active) =
+                    crate::catalog::binding(&self.catalog.db, route, &expected.instance_id)?;
                 if route != "deep"
-                    || binding["execution_epoch"] != expected.execution_epoch
-                    || binding["incarnation_id"] != json!(expected.incarnation_id)
-                    || binding["active_operation_id"] != Value::Null
+                    || epoch != expected.execution_epoch
+                    || incarnation != expected.incarnation_id
+                    || active.is_some()
                 {
                     return Err(stale_execution());
                 }
@@ -1934,17 +1765,14 @@ impl Worker {
         // Charge this exact process before handing out the donor. An
         // ambiguous delivery may only be recovered by a new process claim.
         permit.kernel_import = Some(kernel_import);
-        Ok(Reply { result, table, descriptors, delivered: None })
+        Ok(Reply::with_fds(result, table, descriptors))
     }
 
     fn register_execution(&mut self, r: &Request, peer: libc::ucred) -> Result<Value> {
         let (route, bundle, expected) = r.scope()?;
         let op = self.catalog.matching_operation(r)?;
         let supplied: Token = r.payload()?;
-        let permit_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(supplied.launch_permit.as_bytes())
-        );
+        let permit_digest = ipc::sha256_digest(supplied.launch_permit.as_bytes());
         let id = expected
             .incarnation_id
             .as_deref()
@@ -2109,9 +1937,9 @@ impl Worker {
                 .finish(request, abort, revision)?;
         self.catalog.capture_wakeup |= operation.kind == "restore_target";
         if operation.launches_execution() {
-            self.lifecycle_requested |= self.catalog.db.query_row(
+            self.lifecycle_requested |= self.catalog.exists(
                 "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND origin='wake' AND stage IN ('running','dispatching'))",
-                [&operation.operation_id], |row| row.get::<_,bool>(0),
+                [&operation.operation_id],
             )?;
         }
         if operation.launches_execution() && operation.phase == "COMPLETED" {
@@ -2146,18 +1974,20 @@ impl Worker {
         if op.kind != "restore_target" || op.phase != "NEW" {
             return Ok(());
         }
-        let activation = self.catalog.activation(&id)?;
-        let execution = activation.binding.execution;
-        let request = Request {
-            protocol: PROTOCOL.into(), method: "ProgressManagedForkTarget".into(),
-            request_id: "worker-target-event".into(), operation_id: Some(id),
-            request_digest: Some(op.request_digest), route_id: Some(execution.route_id),
-            bundle_digest: Some(execution.bundle_digest), fd_table: Vec::new(), payload: json!({}),
-            expected: Some(crate::ipc::Expected {
-                instance_id: execution.instance_id, incarnation_id: Some(execution.incarnation_id),
+        let execution = self.catalog.activation(&id)?.binding.execution;
+        let request = Request::for_operation(
+            "ProgressManagedForkTarget",
+            Some(id),
+            Some(op.request_digest),
+            execution.route_id,
+            execution.bundle_digest,
+            Some(Expected {
+                instance_id: execution.instance_id,
+                incarnation_id: Some(execution.incarnation_id),
                 execution_epoch: execution.epoch,
             }),
-        };
+            json!({}),
+        );
         self.progress_managed_target(&request)?;
         Ok(())
     }
@@ -2344,17 +2174,14 @@ impl Worker {
     }
 
     fn reconcile_capture_source_exits(&mut self) -> Result<()> {
-        let sources = {
-            let mut query = self.catalog.db.prepare(
-                "SELECT DISTINCT b.source_incarnation FROM managed_fork_batches b
-                 JOIN operations o USING(operation_id)
-                 JOIN executions e ON e.incarnation_id=b.source_incarnation
-                 WHERE o.phase='NEW' AND e.phase!='exited'",
-            )?;
-            let rows = query.query_map([], |r| r.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for incarnation in sources {
+        for incarnation in self.catalog.query_vec(
+            "SELECT DISTINCT b.source_incarnation FROM managed_fork_batches b
+             JOIN operations o USING(operation_id)
+             JOIN executions e ON e.incarnation_id=b.source_incarnation
+             WHERE o.phase='NEW' AND e.phase!='exited'",
+            [],
+            |r| r.get::<_, String>(0),
+        )? {
             let execution = self.catalog.execution(&incarnation)?;
             if self.exit_observed(&execution)? {
                 if let Err(error) = self.finalize_scoped_execution(execution) {
@@ -2389,9 +2216,11 @@ impl Worker {
             {
                 return Err(stale_execution());
             }
-            let demand:bool=self.catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_protections WHERE instance_id=? AND
+            let demand = self.catalog.exists(
+                "SELECT EXISTS(SELECT 1 FROM lifecycle_protections WHERE instance_id=? AND
                 (kind='wake' AND state='pending' OR incarnation_id=? AND kind='hold' AND state IN ('active','suspect')))",
-                rusqlite::params![source.instance_id,source.incarnation_id],|r|r.get(0))?;
+                rusqlite::params![source.instance_id, source.incarnation_id],
+            )?;
             if demand {
                 let mut cancel=crate::managed_statepoint::request(&operation,json!({"expected_revision":operation.revision}));
                 cancel.method="CancelNativeOperation".into();
@@ -2492,13 +2321,12 @@ impl Worker {
         let op = self.catalog.operation(id)?;
         let request = crate::managed_statepoint::request(&op, json!({}));
         let source = self.scoped_execution(&request)?;
-        let binding = self.catalog.query_binding(
-            &request.derived("QueryBinding", json!({"instance_id": op.instance_id})),
-        )?;
-        if binding["active_operation_id"] != id
-            || binding["execution_epoch"] != source.execution_epoch
-            || (binding["incarnation_id"] != source.incarnation_id
-                && !(binding["incarnation_id"].is_null() && source.phase == "exited"))
+        let (epoch, incarnation, active) =
+            crate::catalog::binding(&self.catalog.db, &op.route_id, &op.instance_id)?;
+        if active.as_deref() != Some(id)
+            || epoch != source.execution_epoch
+            || (incarnation.as_deref() != Some(&source.incarnation_id)
+                && !(incarnation.is_none() && source.phase == "exited"))
         {
             return Err(stale_execution());
         }
@@ -2601,74 +2429,68 @@ impl Worker {
     }
 
     fn reconcile_fork_cancellations(&mut self) -> Result<()> {
-        let ids = {
-            let mut q=self.catalog.db.prepare("SELECT o.operation_id FROM managed_fork_children ch
-                JOIN operations o ON o.operation_id=ch.operation_id WHERE ch.cancelled=1 AND o.phase='NEW'
-                AND NOT EXISTS (SELECT 1 FROM target_activations a WHERE a.operation_id=o.operation_id AND a.decision='commit')")?;
-            let rows=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        for id in ids {
-            let op=self.catalog.operation(&id)?;
-            let plan=crate::managed::plan(&self.catalog,&op)?.ok_or_else(||Fault::invalid("cancelled target has no launch plan"))?;
-            let inc=plan.launch.execution.incarnation_id.as_deref().ok_or_else(stale_execution)?;
-            let mut epoch=op.expected_execution_epoch;
+        for id in self.catalog.query_vec(
+            "SELECT o.operation_id FROM managed_fork_children ch
+             JOIN operations o ON o.operation_id=ch.operation_id WHERE ch.cancelled=1 AND o.phase='NEW'
+             AND NOT EXISTS (SELECT 1 FROM target_activations a WHERE a.operation_id=o.operation_id AND a.decision='commit')",
+            [],
+            |r| r.get::<_, String>(0),
+        )? {
+            let op = self.catalog.operation(&id)?;
+            let plan = crate::managed::plan(&self.catalog, &op)?
+                .ok_or_else(|| Fault::invalid("cancelled target has no launch plan"))?;
+            let inc = plan.launch.execution.incarnation_id.as_deref().ok_or_else(stale_execution)?;
+            let mut epoch = op.expected_execution_epoch;
             match self.catalog.execution(inc) {
                 Ok(execution) => {
-                    epoch=execution.execution_epoch;
-                    if execution.phase!="exited" {
-                        if execution.host_boot_id==self.boot && pid_start(execution.pid).ok()==Some(execution.pid_start_time) {
-                            let pidfd=process_fd(execution.pid).map_err(broker_error)?;
-                            if !pid_exited(&pidfd).map_err(broker_error)? && pid_start(execution.pid).ok()==Some(execution.pid_start_time) {
-                                verify_executable(execution.pid,execution.pid_start_time,&pidfd,&self.catalog.bundle(&op.bundle_digest)?)?;
-                            let rc=unsafe{libc::syscall(libc::SYS_pidfd_send_signal,pidfd.as_raw_fd(),libc::SIGTERM,std::ptr::null::<libc::siginfo_t>(),0u32)};
-                            if rc<0 && io::Error::last_os_error().raw_os_error()!=Some(libc::ESRCH) {return Err(broker_error(io::Error::last_os_error()))}
-                                continue;
-                            }
+                    epoch = execution.execution_epoch;
+                    if execution.phase != "exited" {
+                        if !self.stop_vmm(&execution)? {
+                            continue;
                         }
                         self.finalize_scoped_execution(execution)?;
                     }
                 }
-                Err(e) if e.code=="E_NOT_FOUND" => (),
+                Err(e) if e.code == "E_NOT_FOUND" => (),
                 Err(e) => return Err(e),
             }
-            let expected=crate::ipc::Expected { instance_id:op.instance_id.clone(), incarnation_id:None, execution_epoch:epoch };
-            let request=crate::ipc::Request {
-                protocol:crate::ipc::PROTOCOL.into(),method:"FinishOperation".into(),request_id:"cancel-parked-target".into(),
-                route_id:Some(op.route_id.clone()),bundle_digest:Some(op.bundle_digest.clone()),
-                operation_id:Some(id),request_digest:Some(op.request_digest.clone()),expected:Some(expected),
-                fd_table:Vec::new(),payload:Value::Null
-            };
-            if let Some(attachment)=plan.network_attachment_id() {
-                let mut prior=request.derived("FenceNetworkAttachment",json!({"attachment_id":attachment}));
-                prior.expected=Some(crate::ipc::Expected{instance_id:op.instance_id.clone(),incarnation_id:None,execution_epoch:op.expected_execution_epoch});
-                if let Err(e)=self.network.fence(&self.catalog,&prior) {
-                    if e.code!="E_NOT_FOUND" {return Err(e)}
+            let expected = Expected { instance_id: op.instance_id.clone(), incarnation_id: None, execution_epoch: epoch };
+            let request = Request::for_operation(
+                "FinishOperation",
+                Some(id),
+                Some(op.request_digest.clone()),
+                op.route_id.clone(),
+                op.bundle_digest.clone(),
+                Some(expected),
+                Value::Null,
+            );
+            if let Some(attachment) = plan.network_attachment_id() {
+                let mut prior = request.derived("FenceNetworkAttachment", json!({"attachment_id":attachment}));
+                prior.expected = Some(Expected { instance_id: op.instance_id.clone(), incarnation_id: None, execution_epoch: op.expected_execution_epoch });
+                if let Err(e) = self.network.fence(&self.catalog, &prior) {
+                    if e.code != "E_NOT_FOUND" { return Err(e); }
                 }
             }
-            self.catalog.finish(&request,true,op.revision)?;
+            self.catalog.finish(&request, true, op.revision)?;
         }
         Ok(())
     }
 
     fn reconcile_failed_managed_targets(&mut self) -> Result<()> {
-        let targets = {
-            let mut query = self.catalog.db.prepare(
-                "SELECT o.operation_id,e.incarnation_id FROM target_activations a
-                 JOIN operations o USING(operation_id)
-                 JOIN managed_launches m ON m.operation_id=o.operation_id AND m.incarnation_id=a.incarnation_id
-                 JOIN executions e ON e.incarnation_id=m.incarnation_id AND e.last_operation_id=o.operation_id
-                 JOIN instance_bindings b ON b.route_id=e.route_id AND b.instance_id=e.instance_id
-                   AND b.execution_epoch=e.execution_epoch AND b.active_operation_id=o.operation_id
-                 WHERE a.phase='failed_held' AND o.kind='restore_target' AND o.phase='NEW'
-                   AND a.execution_epoch=e.execution_epoch AND a.instance_id=e.instance_id
-                   AND a.bundle_digest=e.bundle_digest AND a.host_boot_id=e.host_boot_id
-                   AND ((e.phase='exited' AND b.incarnation_id IS NULL) OR b.incarnation_id=e.incarnation_id)",
-            )?;
-            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (operation, incarnation) in targets {
+        for (operation, incarnation) in self.catalog.query_vec(
+            "SELECT o.operation_id,e.incarnation_id FROM target_activations a
+             JOIN operations o USING(operation_id)
+             JOIN managed_launches m ON m.operation_id=o.operation_id AND m.incarnation_id=a.incarnation_id
+             JOIN executions e ON e.incarnation_id=m.incarnation_id AND e.last_operation_id=o.operation_id
+             JOIN instance_bindings b ON b.route_id=e.route_id AND b.instance_id=e.instance_id
+               AND b.execution_epoch=e.execution_epoch AND b.active_operation_id=o.operation_id
+             WHERE a.phase='failed_held' AND o.kind='restore_target' AND o.phase='NEW'
+               AND a.execution_epoch=e.execution_epoch AND a.instance_id=e.instance_id
+               AND a.bundle_digest=e.bundle_digest AND a.host_boot_id=e.host_boot_id
+               AND ((e.phase='exited' AND b.incarnation_id IS NULL) OR b.incarnation_id=e.incarnation_id)",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
             if let Err(error) = self.finish_failed_managed_target(&operation, &incarnation) {
                 eprintln!("resourced failed managed target {operation}: {error}");
             }
@@ -2682,7 +2504,7 @@ impl Worker {
         if !self.stop_vmm(&execution)? {
             return Ok(());
         }
-        let expected = crate::ipc::Expected {
+        let expected = Expected {
             instance_id: execution.instance_id.clone(),
             incarnation_id: None,
             execution_epoch: execution.execution_epoch,
@@ -2695,18 +2517,15 @@ impl Worker {
             operation,
             &Fault::new("E_IDENTITY_REJECTED", "target Guest identity failed while held"),
         )?;
-        let request = Request {
-            protocol: crate::ipc::PROTOCOL.into(),
-            method: "FinishOperation".into(),
-            request_id: "failed-managed-target".into(),
-            route_id: Some(op.route_id),
-            bundle_digest: Some(op.bundle_digest),
-            operation_id: Some(op.operation_id),
-            request_digest: Some(op.request_digest),
-            expected: Some(expected),
-            fd_table: Vec::new(),
-            payload: Value::Null,
-        };
+        let request = Request::for_operation(
+            "FinishOperation",
+            Some(op.operation_id),
+            Some(op.request_digest),
+            op.route_id,
+            op.bundle_digest,
+            Some(expected),
+            Value::Null,
+        );
         self.catalog.finish(&request, true, op.revision)?;
         Ok(())
     }
@@ -2719,17 +2538,15 @@ impl Worker {
             self.release_checkpoint_export(&record);
         }
         self.statepoints.abort_orphaned_kernel_exports(&mut self.catalog)?;
-        let rollback_cuts = {
-            let mut query = self.catalog.db.prepare(
-                "SELECT b.source_incarnation FROM managed_fork_batches b JOIN operations o USING(operation_id)
-                 JOIN instance_bindings i ON i.route_id=o.route_id AND i.instance_id=o.instance_id
-                 WHERE o.kind='vm_rollback' AND o.phase='NEW' AND b.stage='rollback_cut'
-                   AND i.active_operation_id=o.operation_id AND i.incarnation_id=b.source_incarnation
-                   AND i.execution_epoch=o.expected_execution_epoch",
-            )?;
-            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let rollback_cuts = self.catalog.query_vec(
+            "SELECT b.source_incarnation FROM managed_fork_batches b JOIN operations o USING(operation_id)
+             JOIN instance_bindings i ON i.route_id=o.route_id AND i.instance_id=o.instance_id
+             WHERE o.kind='vm_rollback' AND o.phase='NEW' AND b.stage='rollback_cut'
+               AND i.active_operation_id=o.operation_id AND i.incarnation_id=b.source_incarnation
+               AND i.execution_epoch=o.expected_execution_epoch",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
         let cutting = !rollback_cuts.is_empty();
         for incarnation in rollback_cuts {
             let source = self.catalog.execution(&incarnation)?;
@@ -2744,13 +2561,13 @@ impl Worker {
                 eprintln!("resourced rollback source fence: {} {}", error.code, error.message);
             }
         }
-        let cancellations = {
-            let mut q=self.catalog.db.prepare("SELECT operation_id,capture_id,original,error,selected_memory_fork_backend='kernel_cow'
-                FROM managed_fork_batches WHERE stage='abort_export'")?;
-            let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let cancellations = self.catalog.query_vec(
+            "SELECT operation_id,capture_id,original,error,selected_memory_fork_backend='kernel_cow'
+             FROM managed_fork_batches WHERE stage='abort_export'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)),
+        )?;
         let cancelling = !cancellations.is_empty();
         for (id,capture,original,reason,kernel) in cancellations {
             let op=self.catalog.operation(&id)?;
@@ -2955,12 +2772,7 @@ impl Worker {
         let grant = self
             .catalog
             .offer_writer_grant(&operation.operation_id, &input, execution)?;
-        Ok(Reply {
-            result: json!({"grant":grant,"block_sets":layouts}),
-            table,
-            descriptors,
-            delivered: None,
-        })
+        Ok(Reply::with_fds(json!({"grant":grant,"block_sets":layouts}), table, descriptors))
     }
 
     fn attach_writer_set(
@@ -3154,13 +2966,12 @@ fn serve(
     private_dir(state)?;
     let _catalog_lock = process_lock(&state.join("catalog.lock"))?;
     let objects = state.join("objects");
-    private_dir(&objects)?;
     let statepoints = state.join("statepoints");
-    private_dir(&statepoints)?;
     let migration_intake = state.join("migration-receive");
-    private_dir(&migration_intake)?;
     let network_namespaces = state.join("network-namespaces");
-    private_dir(&network_namespaces)?;
+    for dir in [&objects, &statepoints, &migration_intake, &network_namespaces] {
+        private_dir(dir)?;
+    }
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
         .to_owned();
@@ -3310,58 +3121,28 @@ fn serve(
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
         if std::mem::take(&mut worker.lifecycle_requested) || Instant::now() >= next_guard_check {
-            if let Err(e) = worker.lifecycle.tick(&mut worker.catalog, &worker.boot) {
-                eprintln!("resourced lifecycle controller: {} {}", e.code, e.message);
-            }
+            run_step("lifecycle controller", worker.lifecycle.tick(&mut worker.catalog, &worker.boot));
             if tiered_pressure {
                 let _ = worker.native_signal.try_send(());
-                if let Err(error) = crate::native_operations::commit_expired_pressure_stops(&mut worker.catalog) {
-                    eprintln!("resourced pressure stop commit: {error}");
-                }
+                run_step("pressure stop commit", crate::native_operations::commit_expired_pressure_stops(&mut worker.catalog));
             }
-            if let Err(error) = worker.reconcile_native_stops() {
-                eprintln!("resourced native stop: {error}");
-            }
+            run_step("native stop", worker.reconcile_native_stops());
             next_guard_check = Instant::now() + guard_interval;
         }
         if Instant::now() >= next_stop_check {
             worker.statepoints.expire_unissued_import();
-            if let Err(error) = worker.reconcile_capture_source_exits() {
-                eprintln!("resourced capture source recovery: {error}");
-            }
-            if let Err(error) = crate::kernel_mm_anchor::reconcile(&worker.catalog) {
-                eprintln!("resourced Kernel CoW anchor recovery: {error}");
-            }
-            if let Err(error) = worker.recover_live_descriptors() {
-                eprintln!("resourced native recovery: {error}");
-            }
-            if let Err(error) = worker.reconcile_managed_cpu_limits() {
-                eprintln!("resourced managed CPU limit recovery: {error}");
-            }
-            if let Err(error) = worker.network.poll(&mut worker.catalog) {
-                eprintln!("resourced private packet wake: {error}");
-            }
-            if let Err(error) = worker.resize.tick(&mut worker.catalog, &worker.boot) {
-                eprintln!("resourced live resize: {error}");
-            }
-            if let Err(error) = worker.bucket.tick(&mut worker.catalog, &worker.objects, &worker.boot, worker.admin_uid) {
-                eprintln!("resourced Bucket storage: {}", error.message);
-            }
-            if let Err(error) = worker.reconcile_failed_managed_targets() {
-                eprintln!("resourced managed target failure recovery: {error}");
-            }
-            if let Err(error)=worker.reconcile_fork_cancellations() {
-                eprintln!("resourced fork cancellation: {error}");
-            }
-            if let Err(error) = crate::managed_retirement::reconcile(&mut worker.catalog, &worker.objects) {
-                eprintln!("resourced instance retirement: {error}");
-            }
-            if let Err(error) = worker.collect_unused_fork_ram() {
-                eprintln!("resourced fork RAM collection: {error}");
-            }
-            if let Err(error) = worker.resume_gc() {
-                eprintln!("resourced resource collection: {error}");
-            }
+            run_step("capture source recovery", worker.reconcile_capture_source_exits());
+            run_step("Kernel CoW anchor recovery", crate::kernel_mm_anchor::reconcile(&worker.catalog));
+            run_step("native recovery", worker.recover_live_descriptors());
+            run_step("managed CPU limit recovery", worker.reconcile_managed_cpu_limits());
+            run_step("private packet wake", worker.network.poll(&mut worker.catalog));
+            run_step("live resize", worker.resize.tick(&mut worker.catalog, &worker.boot));
+            run_step("Bucket storage", worker.bucket.tick(&mut worker.catalog, &worker.objects, &worker.boot, worker.admin_uid));
+            run_step("managed target failure recovery", worker.reconcile_failed_managed_targets());
+            run_step("fork cancellation", worker.reconcile_fork_cancellations());
+            run_step("instance retirement", crate::managed_retirement::reconcile(&mut worker.catalog, &worker.objects));
+            run_step("fork RAM collection", worker.collect_unused_fork_ram());
+            run_step("resource collection", worker.resume_gc());
             next_stop_check = Instant::now() + maintenance_interval;
         }
         let native_operation_changed = operation_wake.take()?;
@@ -3424,6 +3205,12 @@ fn serve(
     }
 }
 
+fn run_step(label: &str, result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("resourced {label}: {error}");
+    }
+}
+
 const MAX_DEFERRED_BULK: usize = 8;
 const RESERVED_BULK_RELEASES: usize = 2;
 
@@ -3472,7 +3259,7 @@ fn serve_packet(
         Ok(parsed) => parsed,
         Err(error) => return send_fault(&socket, error.response(None)),
     };
-    let admin = peer.uid == worker.admin_uid || peer.uid == unsafe { libc::geteuid() };
+    let admin = worker.is_admin(peer);
     if request.method == crate::operation_wait::METHOD {
         return operation_waiters.add(&worker.catalog, socket, request, descriptors.is_empty(), admin);
     }

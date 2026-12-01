@@ -80,52 +80,31 @@ fn live_protected_block(
     resource_id: &str,
     allow_new_op: bool,
 ) -> Result<Option<LiveCatalogRow>> {
-    let query = if allow_new_op {
-        "SELECT r.descriptor_digest, o.bundle_digest, m.spec_json, m.backing_identity
-         FROM resources r
-         JOIN operations o ON o.operation_id = r.created_by_operation
-         JOIN managed_blocks m USING (resource_id)
-         WHERE r.resource_id = ?1
-           AND r.kind = 'descriptor'
-           AND r.state = 'available'
-           AND r.immutable = 1
-           AND r.durability = 'durable'
-           AND o.route_id = 'deep'
-           AND o.phase IN ('NEW', 'COMPLETED')
-           AND o.decision = 'NONE'
-           AND m.backing_identity IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM volume_heads WHERE head_resource_id = ?1)
-           AND NOT EXISTS (SELECT 1 FROM writer_reservations WHERE head_resource_id = ?1)
-           AND NOT EXISTS (
-               SELECT 1 FROM root_refs
-               WHERE owner_kind = 'block_seal' AND resource_id = ?1 AND state = 'active'
-           )"
-    } else {
-        "SELECT r.descriptor_digest, o.bundle_digest, m.spec_json, m.backing_identity
-         FROM resources r
-         JOIN operations o ON o.operation_id = r.created_by_operation
-         JOIN managed_blocks m USING (resource_id)
-         WHERE r.resource_id = ?1
-           AND r.kind = 'descriptor'
-           AND r.state = 'available'
-           AND r.immutable = 1
-           AND r.durability = 'durable'
-           AND o.route_id = 'deep'
-           AND o.phase = 'COMPLETED'
-           AND o.decision = 'NONE'
-           AND m.backing_identity IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM volume_heads WHERE head_resource_id = ?1)
-           AND NOT EXISTS (SELECT 1 FROM writer_reservations WHERE head_resource_id = ?1)
-           AND NOT EXISTS (
-               SELECT 1 FROM root_refs
-               WHERE owner_kind = 'block_seal' AND resource_id = ?1 AND state = 'active'
-           )"
-    };
     let row: Option<(String, String, String, String)> = catalog
         .db
-        .query_row(query, [resource_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
+        .query_row(
+            "SELECT r.descriptor_digest, o.bundle_digest, m.spec_json, m.backing_identity
+             FROM resources r
+             JOIN operations o ON o.operation_id = r.created_by_operation
+             JOIN managed_blocks m USING (resource_id)
+             WHERE r.resource_id = ?1
+               AND r.kind = 'descriptor'
+               AND r.state = 'available'
+               AND r.immutable = 1
+               AND r.durability = 'durable'
+               AND o.route_id = 'deep'
+               AND (o.phase = 'COMPLETED' OR (?2 = 1 AND o.phase = 'NEW'))
+               AND o.decision = 'NONE'
+               AND m.backing_identity IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM volume_heads WHERE head_resource_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM writer_reservations WHERE head_resource_id = ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM root_refs
+                   WHERE owner_kind = 'block_seal' AND resource_id = ?1 AND state = 'active'
+               )",
+            params![resource_id, i64::from(allow_new_op)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
         .optional()?;
     let Some((descriptor_digest, creator_bundle, spec_json, backing_identity)) = row else {
         return Ok(None);
@@ -448,6 +427,25 @@ pub(crate) fn record_if_unchanged(
         content_sha256,
         false,
     );
+}
+
+pub(crate) fn record_all(
+    catalog: &Catalog,
+    objects: &File,
+    bundle_digest: &str,
+    proofs: &[VerifiedDigest],
+) {
+    for proof in proofs {
+        record_if_unchanged(
+            catalog,
+            objects,
+            &proof.resource_id,
+            bundle_digest,
+            &proof.stamp,
+            proof.bytes,
+            &proof.digest,
+        );
+    }
 }
 
 #[cfg(test)]

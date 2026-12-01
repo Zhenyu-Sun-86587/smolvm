@@ -180,14 +180,6 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn abort_transfer(&self, id: &str) -> Result<()> {
-        self.db.execute(
-            "UPDATE fd_transfers SET state='aborted' WHERE transfer_id=? AND state='staging'",
-            [id],
-        )?;
-        Ok(())
-    }
-
     pub fn lease(&self, id: &str) -> Result<LeaseRecord> {
         self.db.query_row(
             "SELECT lease_id,resource_id,incarnation_id,operation_id,state,delivered,revision FROM fd_leases WHERE lease_id=?",

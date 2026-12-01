@@ -2,16 +2,14 @@
 
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::catalog::{self, Catalog, VolumeHead};
-use crate::ipc::{valid_id, Fault, Request, Result};
+use crate::ipc::{sha256_digest, sha256_reader, valid_id, Fault, Request, Result};
 use crate::{managed, product_volumes};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs::{File, Permissions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::File;
+use std::io::Seek;
 
 const KIND: &str = "disk_backup";
 
@@ -93,21 +91,9 @@ struct Attempt<'a> {
     native: Request,
 }
 
-fn bad_catalog(message: &str) -> Fault {
-    Fault::new("E_CATALOG", message)
-}
-
-fn fenced(message: &str) -> Fault {
-    Fault::new("DISK_BACKUP_WRITER_CHANGED", message)
-}
-
-fn unsupported(message: &str) -> Fault {
-    Fault::new("DISK_BACKUP_RUNTIME_UNAVAILABLE", message)
-}
-
-fn sha(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
+fn bad_catalog(message: &str) -> Fault { Fault::new("E_CATALOG", message) }
+fn fenced(message: &str) -> Fault { Fault::new("DISK_BACKUP_WRITER_CHANGED", message) }
+fn unsupported(message: &str) -> Fault { Fault::new("DISK_BACKUP_RUNTIME_UNAVAILABLE", message) }
 
 fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| bad_catalog("invalid stored disk backup record"))
@@ -132,9 +118,7 @@ impl<'a> Attempt<'a> {
         {
             return Err(Fault::invalid("invalid stopped disk backup scope"));
         }
-        let digest = sha(json!([route, bundle, expected, input])
-            .to_string()
-            .as_bytes());
+        let digest = sha256_digest(json!([route, bundle, expected, input]).to_string().as_bytes());
         // The public operation ID remains available for the ordinary System launch.
         let mut native = scope.derived("DiskBackup", Value::Null);
         native.operation_id = Some(managed::key(&input.attempt_id, "disk-backup", 0));
@@ -228,17 +212,10 @@ pub(crate) fn apply(catalog: &mut Catalog, objects: &File, request: &Request) ->
         Ok(selection) => selection,
         Err(error) => return reject_unstarted(catalog, &attempt, error),
     };
-    let existing: bool = catalog.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM disk_backups WHERE backup_id=?)",
-        [&attempt.input.backup_id],
-        |r| r.get(0),
-    )?;
-    if attempt.input.action == "capture" && existing {
-        return reject_unstarted(
-            catalog,
-            &attempt,
-            Fault::new("E_IDEMPOTENCY_CONFLICT", "disk backup ID already exists"),
-        );
+    if attempt.input.action == "capture"
+        && catalog.exists("SELECT EXISTS(SELECT 1 FROM disk_backups WHERE backup_id=?)", [&attempt.input.backup_id])?
+    {
+        return reject_unstarted(catalog, &attempt, Fault::conflict("disk backup ID already exists"));
     }
     let native_id = attempt.native.operation()?.0;
     let begun = catalog.begin_with(&attempt.native, KIND, |tx| {
@@ -396,15 +373,9 @@ fn stopped_selection(catalog: &Catalog, attempt: &Attempt<'_>) -> Result<Vec<Sel
             };
             if current.spec.volume_id.as_deref() != Some(&device.volume_id)
                 || catalog.volume_identity(&head)? != current.backing_identity
-                || catalog.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM writer_reservations WHERE volume_id=?)",
-                    [&device.volume_id],
-                    |r| r.get::<_, bool>(0),
-                )?
+                || catalog.exists("SELECT EXISTS(SELECT 1 FROM writer_reservations WHERE volume_id=?)", [&device.volume_id])?
             {
-                return Err(fenced(
-                    "the disk still has a writer or its current generation changed",
-                ));
+                return Err(fenced("the disk still has a writer or its current generation changed"));
             }
         }
         selection.push(Selection {
@@ -593,40 +564,18 @@ fn prepare_capture(
 
 fn layer_digest(objects: &File, object: &BlockObject) -> Result<Layer> {
     let mut source = blocks::open_object(objects, object, false)?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut source, &mut hasher).map_err(crate::statepoint_capture::host_io)?;
     Ok(Layer {
         resource_id: object.spec.resource_id.clone(),
-        digest: format!("sha256:{:x}", hasher.finalize()),
+        digest: sha256_reader(&mut source).map_err(Fault::host_io)?,
     })
 }
 
-fn copy_cut(source: &File, mut target: &File) -> Result<()> {
-    let host_io = crate::statepoint_capture::host_io;
-    let mut source = source.try_clone().map_err(host_io)?;
-    let size = source.metadata().map_err(host_io)?.len();
-    source.rewind().map_err(host_io)?;
-    let mut buffer = vec![0; 1 << 20];
-    let mut remaining = size;
-    while remaining > 0 {
-        let count = remaining.min(buffer.len() as u64) as usize;
-        let bytes = &mut buffer[..count];
-        source.read_exact(bytes).map_err(host_io)?;
-        if bytes.iter().any(|byte| *byte != 0) {
-            crate::admission::require_storage_write(target, count as u64)?;
-            target.write_all(bytes).map_err(host_io)?;
-        } else {
-            target
-                .seek(SeekFrom::Current(count as i64))
-                .map_err(host_io)?;
-        }
-        remaining -= count as u64;
-    }
-    target.set_len(size).map_err(host_io)?;
-    target
-        .set_permissions(Permissions::from_mode(0o400))
-        .map_err(host_io)?;
-    target.sync_all().map_err(host_io)
+fn copy_cut(source: &File, target: &File) -> Result<()> {
+    let mut source = source.try_clone().map_err(Fault::host_io)?;
+    let size = source.metadata().map_err(Fault::host_io)?.len();
+    source.rewind().map_err(Fault::host_io)?;
+    blocks::copy_sparse(&mut source, Some(target), size, |_| Ok(()), Fault::host_io)?;
+    Ok(())
 }
 
 fn prepare_restore(
@@ -884,12 +833,11 @@ fn finish_pending(
         Err(error) => error,
     };
     let op = attempt.native.operation()?.0;
-    let staged: Vec<String> = {
-        let mut query = catalog.db.prepare("SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL")?;
-        let rows = query.query_map([op], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for raw in staged {
+    for raw in catalog.query_vec(
+        "SELECT spec_json FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL",
+        [op],
+        |r| r.get::<_, String>(0),
+    )? {
         blocks::discard_staged(objects, op, &decode(&raw)?)?;
     }
     let receipt = attempt.failure(error);

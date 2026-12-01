@@ -3,11 +3,10 @@
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::catalog::{Catalog, Execution, VolumeHead};
 use crate::grants::{fence_unproven, prove_live_ofd};
-use crate::ipc::{valid_id, Fault, FdEntry, Request, Result, MAX_FDS};
+use crate::ipc::{sha256_digest, valid_id, wire_payload, Fault, FdEntry, Request, Result, MAX_FDS};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -31,11 +30,8 @@ struct Plan {
     heads: Vec<Heads>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Update {
-    expected_revision: i64,
-    hold_token: String,
+wire_payload! {
+    struct Update { expected_revision: i64, hold_token: String }
 }
 
 struct Pivot {
@@ -95,13 +91,7 @@ pub struct PivotPacket {
     pub descriptors: Vec<OwnedFd>,
 }
 
-fn io_fault(error: std::io::Error) -> Fault {
-    Fault::new("E_HOST_IO", error.to_string())
-}
-
-fn missing() -> Fault {
-    Fault::new("E_NOT_FOUND", "held writer pivot is absent")
-}
+fn missing() -> Fault { Fault::new("E_NOT_FOUND", "held writer pivot is absent") }
 
 fn verify_plan(plan: &mut Plan) -> Result<()> {
     if !valid_id(&plan.previous_grant_id)
@@ -252,15 +242,14 @@ pub fn prepare(
     verify_plan(&mut plan)?;
     let sources = old_closures(catalog, plan.source_heads())?;
     let started = Instant::now();
-    if operation.kind != "writer_pivot" {
-        let held: bool = catalog.db.query_row(
+    if operation.kind != "writer_pivot"
+        && !catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM managed_fork_batches
                 WHERE operation_id=? AND source_incarnation=? AND token=? AND stage='pivoting')",
-            params![id, execution.incarnation_id, plan.hold_token], |row| row.get(0),
-        )?;
-        if !held {
-            return Err(fence_unproven("managed writer pivot is outside its held capture"));
-        }
+            params![id, execution.incarnation_id, plan.hold_token],
+        )?
+    {
+        return Err(fence_unproven("managed writer pivot is outside its held capture"));
     }
     let pivot = prepare_plan(catalog, root, id, execution, &plan, &sources)?;
     if pivot.state == "preparing" {
@@ -302,7 +291,7 @@ pub fn prepare(
                 ));
             }
             let file = match index {
-                0 => fd.try_clone().map_err(io_fault)?,
+                0 => fd.try_clone().map_err(Fault::host_io)?,
                 // Only the authenticated old writer receives this prepared
                 // alias. It may install it only with the entire device set held.
                 1 => blocks::open_final(root, object, false)?,
@@ -389,7 +378,7 @@ fn stage_candidates(
         objects.push(object);
         files.push(file);
     }
-    root.sync_all().map_err(io_fault)?;
+    root.sync_all().map_err(Fault::host_io)?;
     catalog.remember_pivot_candidates(id, &objects)?;
     parked.insert(id.to_owned(), files);
     Ok(())
@@ -433,14 +422,12 @@ pub(crate) fn prestage_capture(
 pub(crate) fn discard_unoffered(
     catalog: &mut Catalog, root: &File, parked: &mut HashMap<String, Vec<File>>,
 ) -> Result<()> {
-    let ids = {
-        let mut stmt = catalog.db.prepare(
-            "SELECT p.operation_id FROM writer_pivots p JOIN operations o USING(operation_id)
-             WHERE p.state='preparing' AND o.phase='ABORTED'",
-        )?;
-        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        ids
-    };
+    let ids = catalog.query_vec(
+        "SELECT p.operation_id FROM writer_pivots p JOIN operations o USING(operation_id)
+         WHERE p.state='preparing' AND o.phase='ABORTED'",
+        [],
+        |row| row.get::<_, String>(0),
+    )?;
     for id in ids {
         let pivot = catalog.writer_pivot(&id)?.ok_or_else(missing)?;
         abort(catalog, root, parked, &pivot)?;
@@ -587,7 +574,7 @@ fn finish(
             let file = blocks::open_object(root, new, true)?;
             crate::worker::ofd_lock(&file)
                 .map_err(|_| fence_unproven("a replacement writer FD survives the execution"))?;
-            file.sync_all().map_err(io_fault)?;
+            file.sync_all().map_err(Fault::host_io)?;
             closed_candidates.push(file);
         }
     }
@@ -605,53 +592,53 @@ pub fn reconcile_dead(
     parked: &mut HashMap<String, Vec<File>>,
     execution: &Execution,
 ) -> Result<()> {
-    let ids={
-        let mut query=catalog.db.prepare("SELECT p.operation_id FROM writer_pivots p JOIN operations o USING(operation_id)
-            WHERE p.incarnation_id=? AND o.phase='NEW' ORDER BY p.rowid")?;
-        let found=query.query_map([&execution.incarnation_id],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        found
-    };
+    let ids = catalog.query_vec(
+        "SELECT p.operation_id FROM writer_pivots p JOIN operations o USING(operation_id)
+         WHERE p.incarnation_id=? AND o.phase='NEW' ORDER BY p.rowid",
+        [&execution.incarnation_id],
+        |row| row.get::<_, String>(0),
+    )?;
     for id in ids {
-    let pivot = catalog.writer_pivot(&id)?.ok_or_else(missing)?;
-    pivot.check_scope(execution)?;
-    match pivot.state.as_str() {
-        "commit" => {
-            let mut objects = Vec::new();
-            for head in &pivot.plan.heads {
-                objects.push(candidate(catalog, root, &id, &head.next_resource_id)?);
+        let pivot = catalog.writer_pivot(&id)?.ok_or_else(missing)?;
+        pivot.check_scope(execution)?;
+        match pivot.state.as_str() {
+            "commit" => {
+                let objects = pivot
+                    .plan
+                    .heads
+                    .iter()
+                    .map(|head| candidate(catalog, root, &id, &head.next_resource_id))
+                    .collect::<Result<Vec<_>>>()?;
+                finish(catalog, root, &pivot, &objects, false)?;
             }
-            finish(catalog, root, &pivot, &objects, false)?;
+            "complete" | "aborted" => {}
+            _ => abort(catalog, root, parked, &pivot)?,
         }
-        "complete" | "aborted" => {}
-        _ => abort(catalog, root, parked, &pivot)?,
-    }
-    let higher_level:bool=catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM managed_fork_batches WHERE operation_id=?)",[&id],|r|r.get(0))?;
-    if !higher_level {
-        catalog.finish_dead_pivot(&id, matches!(pivot.state.as_str(), "commit" | "complete"))?;
-    }
+        if !catalog.exists(
+            "SELECT EXISTS(SELECT 1 FROM managed_fork_batches WHERE operation_id=?)",
+            [&id],
+        )? {
+            catalog.finish_dead_pivot(&id, matches!(pivot.state.as_str(), "commit" | "complete"))?;
+        }
     }
     Ok(())
 }
 
-pub fn query(catalog: &Catalog, request: &Request) -> Result<Value> {
+fn query_pivot(catalog: &Catalog, request: &Request, execution: Option<&Execution>) -> Result<Value> {
     let operation = catalog.matching_operation(request)?;
-    Ok(catalog
-        .writer_pivot(&operation.operation_id)?
-        .ok_or_else(missing)?
-        .receipt())
+    let pivot = catalog.writer_pivot(&operation.operation_id)?.ok_or_else(missing)?;
+    if let Some(execution) = execution {
+        pivot.check_scope(execution)?;
+    }
+    Ok(pivot.receipt())
 }
 
-pub fn query_execution(
-    catalog: &Catalog,
-    request: &Request,
-    execution: &Execution,
-) -> Result<Value> {
-    let operation = catalog.matching_operation(request)?;
-    let pivot = catalog
-        .writer_pivot(&operation.operation_id)?
-        .ok_or_else(missing)?;
-    pivot.check_scope(execution)?;
-    Ok(pivot.receipt())
+pub fn query(catalog: &Catalog, request: &Request) -> Result<Value> {
+    query_pivot(catalog, request, None)
+}
+
+pub fn query_execution(catalog: &Catalog, request: &Request, execution: &Execution) -> Result<Value> {
+    query_pivot(catalog, request, Some(execution))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -685,16 +672,14 @@ pub(crate) fn validate_archived_origin(
         || target.execution_epoch != 1
         || record.point.incarnation_id == target.incarnation_id
         || record.point.execution_epoch != origin.execution_epoch
-        || token != format!("sha256:{:x}", Sha256::digest(origin.hold_token.as_bytes()))
+        || token != sha256_digest(origin.hold_token.as_bytes())
     {
-        return Err(fence_unproven(
-            "restore differs from its authorized archived source",
-        ));
+        return Err(fence_unproven("restore differs from its authorized archived source"));
     }
     // A migration imports the exact cut for this prepared target operation.
     // Its heads must be fresh local objects with the original logical IDs.
     // Other archive restores retain their independent-volume contract.
-    let migrating: bool = catalog.db.query_row(
+    let migrating = catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations m
           JOIN managed_state_restores t ON t.operation_id=m.native_operation_id
           JOIN root_refs r ON r.owner_id=m.migration_id AND r.owner_kind=?11
@@ -714,7 +699,6 @@ pub(crate) fn validate_archived_origin(
             target.bundle_digest, target.incarnation_id, target.execution_epoch, source.instance_id,
             record.point.incarnation_id, record.point.execution_epoch, crate::disk_closure_import::KIND
         ],
-        |row| row.get(0),
     )?;
     let mut seen = HashSet::new();
     for disk in record
@@ -834,7 +818,7 @@ pub(crate) fn exact_successors(
         // A restore can obtain its writers before the target Guest runs. BEGIN is
         // recorded before the identity helper can write to the restored disk.
         // Ignore a previous grant only after fencing that exact pre-BEGIN attempt.
-        let advanced: bool = catalog.db.query_row(
+        if catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM writer_sets s
             JOIN writer_grants g USING(operation_id) JOIN json_each(s.heads_json) h
             WHERE s.operation_id<>?1 AND (?2 IS NULL OR s.operation_id<>?2)
@@ -861,9 +845,7 @@ pub(crate) fn exact_successors(
                     )
                 ))",
             params![id, new_operation, next.head_resource_id, source.instance_id, source.route_id, source.bundle_digest],
-            |row| row.get(0),
-        )?;
-        if advanced {
+        )? {
             return Err(generation_mismatch());
         }
         heads.push(next);

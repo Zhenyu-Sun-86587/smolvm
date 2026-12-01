@@ -1,6 +1,6 @@
 //! Durable Worker-owned transitions on a single registered VMM.
 use crate::catalog::{Catalog, Operation};
-use crate::ipc::{Fault, Request, Result};
+use crate::ipc::{wire_payload, Fault, Request, Result};
 use crate::native_control::{actor_db, Endpoint};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -18,12 +18,9 @@ pub struct Progress {
     pub last_error: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Input {
-    kind: String,
-    #[serde(default)]
-    parameters: Parameters,
+wire_payload! {
+    pub struct Input { kind: String, #[serde(default)] parameters: Parameters }
+    pub struct Cancel { expected_revision: i64 }
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,9 +45,6 @@ pub(crate) fn progress(db: &Connection, id: &str) -> Result<Option<Progress>> {
             },
         )
         .optional()?)
-}
-fn unsupported(message: &str) -> Fault {
-    Fault::new("E_CAPABILITY_UNSUPPORTED", message)
 }
 fn nonce() -> Result<String> {
     let mut bytes = [0; 16];
@@ -100,9 +94,7 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
     let (route, _, expected) = r.scope()?;
     let pressure_stop = input.kind == "stop" && crate::lifecycle_controller::is_pressure_stop(&catalog.db, id)?;
     if route != "deep" {
-        return Err(unsupported(
-            "native operations require the deep runtime route",
-        ));
+        return Err(Fault::unsupported("native operations require the deep runtime route"));
     }
     let incarnation = expected
         .incarnation_id
@@ -113,75 +105,48 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
         ("standby", Some("raw")) => "raw",
         ("wake", None) => "",
         ("stop", None) => "managed",
-        ("standby" | "wake" | "stop", _) => {
-            return Err(Fault::invalid("unsupported native transition parameters"))
-        }
-        _ => {
-            return Err(unsupported(
-                "no verified native handler for this operation kind",
-            ))
-        }
+        ("standby" | "wake" | "stop", _) => return Err(Fault::invalid("unsupported native transition parameters")),
+        _ => return Err(Fault::unsupported("no verified native handler for this operation kind")),
     };
     if let Some(previous) = progress(&catalog.db, id)? {
         if input.kind == "standby" && previous.mode != mode {
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "native operation mode changed",
-            ));
+            return Err(Fault::conflict("native operation mode changed"));
         }
         catalog.begin(r, &input.kind)?;
         return catalog.operation(id);
     }
-    if catalog.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE operation_id=?)",
-        [id],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err(Fault::new(
-            "E_IDEMPOTENCY_CONFLICT",
-            "operation ID belongs to a different handler",
-        ));
+    if catalog.exists("SELECT EXISTS(SELECT 1 FROM operations WHERE operation_id=?)", [id])? {
+        return Err(Fault::conflict("operation ID belongs to a different handler"));
     }
     let registered = catalog.execution(incarnation)?;
-    if !registered.matches(
-        route,
-        r.bundle_digest.as_deref().unwrap_or_default(),
-        expected,
-    ) {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "native operation scope changed",
-        ));
+    if !registered.matches(route, r.bundle_digest.as_deref().unwrap_or_default(), expected) {
+        return Err(Fault::new("E_STALE_EXECUTION", "native operation scope changed"));
     }
     if input.kind == "stop" {
         let (current, _) = crate::lifecycle_controller::binding(catalog, r)?;
         if &current != expected {
             return Err(Fault::new("E_STALE_EXECUTION", "stop source binding changed"));
         }
-        let system: bool = catalog.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM managed_launches WHERE incarnation_id=?
-                AND json_extract(spec_json,'$.boot_profile')='system-debian-v1')",
-            [incarnation], |row| row.get(0),
-        )?;
-        if !system && !pressure_stop {
-            return Err(unsupported("cold stop requires a managed System execution"));
+        if !pressure_stop
+            && !catalog.exists(
+                "SELECT EXISTS(SELECT 1 FROM managed_launches WHERE incarnation_id=?
+                    AND json_extract(spec_json,'$.boot_profile')='system-debian-v1')",
+                [incarnation],
+            )?
+        {
+            return Err(Fault::unsupported("cold stop requires a managed System execution"));
         }
     }
     let endpoint = Endpoint::load(&catalog.db, incarnation, boot)?;
     let observed = endpoint.inventory()?;
     if input.kind == "stop" && !observed.stop_barrier && !pressure_stop {
-        return Err(unsupported("Guest kernel did not negotiate the managed stop barrier"));
+        return Err(Fault::unsupported("Guest kernel did not negotiate the managed stop barrier"));
     }
     if let Err(fault) = catalog.ready() {
         if fault.code != "E_RECOVERING" {
             return Err(fault);
         }
-        let broker: String =
-            catalog
-                .db
-                .query_row("SELECT broker_session_id FROM worker_state", [], |r| {
-                    r.get(0)
-                })?;
+        let broker: String = catalog.db.query_row("SELECT broker_session_id FROM worker_state", [], |r| r.get(0))?;
         catalog.complete_recovery(&broker)?;
     }
     let signal_without_barrier = pressure_stop && (!observed.stop_barrier || observed.source_disposition == "STANDBY");
@@ -189,15 +154,12 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
         let s=catalog.db.query_row("SELECT n.session,n.token,n.anchor,n.network_gate,n.mode FROM native_standby p JOIN native_transitions n USING(operation_id) WHERE p.incarnation_id=?",[incarnation],|r|session(r,0)).optional()?
             .ok_or_else(||Fault::new("E_STATE_CONFLICT","execution has no Worker-owned standby"))?;
         if observed.source_disposition != "STANDBY" {
-            return Err(Fault::new(
-                "E_STATE_CONFLICT",
-                "native VMM is outside the recorded standby",
-            ));
+            return Err(Fault::new("E_STATE_CONFLICT", "native VMM is outside the recorded standby"));
         }
         s
     } else {
         if let Some(reason) = observed.standby_blocker.as_deref() {
-            return Err(unsupported(reason));
+            return Err(Fault::unsupported(reason));
         }
         if observed.source_disposition != "RUNNING"
             && !(pressure_stop && observed.source_disposition == "STANDBY")
@@ -205,18 +167,13 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
             return Err(Fault::new("E_STATE_CONFLICT", "source is not running"));
         }
         if mode == "managed" && !observed.measured_helper {
-            return Err(unsupported(
-                "managed standby requires an installed measured helper",
-            ));
+            return Err(Fault::unsupported("managed standby requires an installed measured helper"));
         }
         let network = observed.devices.iter().any(|d| d["virtio_type"] == 1);
         if mode == "managed"
-            && observed
-                .devices
-                .iter()
-                .any(|d| d["virtio_type"] == 1 && d["tap"].is_null())
+            && observed.devices.iter().any(|d| d["virtio_type"] == 1 && d["tap"].is_null())
         {
-            return Err(unsupported("managed network standby requires a Worker TAP"));
+            return Err(Fault::unsupported("managed network standby requires a Worker TAP"));
         }
         Session {
             number: next_session(catalog, incarnation, observed.last_session)?,
@@ -246,29 +203,18 @@ pub fn submit(catalog: &mut Catalog, boot: &str, r: &Request, input: Input) -> R
     catalog.operation(id)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Cancel {
-    expected_revision: i64,
-}
-
 pub fn cancel(catalog: &mut Catalog, r: &Request, cancel: Cancel) -> Result<Operation> {
     let op = catalog.matching_operation(r)?;
     let (_, _, expected) = r.scope()?;
     if op.expected_incarnation_id != expected.incarnation_id
         || op.expected_execution_epoch != expected.execution_epoch
     {
-        return Err(Fault::new(
-            "E_STALE_EXECUTION",
-            "cancellation targets a different incarnation",
-        ));
+        return Err(Fault::new("E_STALE_EXECUTION", "cancellation targets a different incarnation"));
     }
     let id = &op.operation_id;
-    let tx = catalog
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = catalog.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = progress(&tx, id)?
-        .ok_or_else(|| unsupported("operation has no native cancellation handler"))?;
+        .ok_or_else(|| Fault::unsupported("operation has no native cancellation handler"))?;
     if current.stage == "aborted" || current.stage == "aborting" {
         drop(tx);
         return catalog.operation(id);
@@ -389,13 +335,13 @@ pub(crate) fn pressure_grace_expired(db: &Connection, id: &str) -> Result<bool> 
 
 pub(crate) fn commit_expired_pressure_stops(catalog: &mut Catalog) -> Result<()> {
     let cutoff = crate::lifecycle_controller::wall()?.saturating_sub(crate::lifecycle_controller::stop_grace_ms()?);
-    let operations = {
-        let mut query = catalog.db.prepare("SELECT d.id FROM lifecycle_decisions d JOIN operations o ON o.operation_id=d.id
+    let operations = catalog.query_vec(
+        "SELECT d.id FROM lifecycle_decisions d JOIN operations o ON o.operation_id=d.id
             JOIN native_transitions n USING(operation_id) WHERE d.kind='stop' AND d.origin='pressure' AND d.stage='running'
-            AND o.phase='NEW' AND d.created_at<=? AND NOT EXISTS(SELECT 1 FROM native_stop_commits s WHERE s.operation_id=d.id)")?;
-        let rows = query.query_map([cutoff], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
+            AND o.phase='NEW' AND d.created_at<=? AND NOT EXISTS(SELECT 1 FROM native_stop_commits s WHERE s.operation_id=d.id)",
+        [cutoff],
+        |row| row.get::<_, String>(0),
+    )?;
     for id in operations {
         let tx = catalog.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if progress(&tx, &id)?.is_some_and(|current| !matches!(current.stage.as_str(), "stop_committed" | "complete" | "aborted")) {
@@ -470,7 +416,7 @@ impl Transition {
                 ("wake", _) => Next::Advance("waking", "STANDBY"),
                 ("standby" | "stop", "managed") => Next::Advance("preparing", "RUNNING"),
                 ("standby", "raw") => Next::Advance("entering", "UNKNOWN"),
-                _ => return Err(unsupported("unknown native operation")),
+                _ => return Err(Fault::unsupported("unknown native operation")),
             });
         }
         if matches!(self.stage.as_str(), "preparing" | "parking" | "aborting") {
@@ -539,7 +485,7 @@ impl Transition {
         let command = match self.stage.as_str() {
             "entering" => format!("STANDBY_ENTER {} {}", s.scope(), s.mode),
             "waking" => format!("STANDBY_WAKE {}", s.scope()),
-            _ => return Err(unsupported("unknown native operation stage")),
+            _ => return Err(Fault::unsupported("unknown native operation stage")),
         };
         let reply = match ep.command(&command) {
             Err(fault)

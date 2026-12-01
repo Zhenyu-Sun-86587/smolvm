@@ -1,7 +1,7 @@
 //! Authenticated IPv4 overlay for one explicitly enabled Worker route domain.
 
 use crate::catalog::{Catalog, Execution};
-use crate::ipc::{valid_id, Fault, Result};
+use crate::ipc::{valid_id, wire_payload, Fault, Result};
 use crate::network::topology::{command, ip, namespace_path, nft, PrivateRouter, QuarantinedPort};
 use crate::network::NamespaceIdentity;
 use crate::network_catalog::parse_prefix;
@@ -27,27 +27,28 @@ const MAX_LEASE: Duration = Duration::from_secs(15);
 const MAX_PEERS: usize = 32;
 const MAX_ROUTES: usize = 512;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    version: u32,
-    worker_id: String,
-    worker_namespace: PathBuf,
-    network_id: String,
-    route_domain_id: String,
-    cidr: String,
-    allocation_cidr: String,
-    listen_port: u16,
-    private_key_file: PathBuf,
-    peers: Vec<Peer>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Peer {
-    worker_id: String,
-    public_key: String,
-    endpoint: SocketAddr,
+wire_payload! {
+    struct Settings {
+        version: u32,
+        worker_id: String,
+        worker_namespace: PathBuf,
+        network_id: String,
+        route_domain_id: String,
+        cidr: String,
+        allocation_cidr: String,
+        listen_port: u16,
+        private_key_file: PathBuf,
+        peers: Vec<Peer>,
+    }
+    struct Peer { worker_id: String, public_key: String, endpoint: SocketAddr }
+    pub(crate) struct Apply {
+        route_domain_id: String,
+        revision: i64,
+        lease_seconds: u64,
+        expires_at_unix_ms: u64,
+        routes: Vec<Route>,
+    }
+    pub(crate) struct Query { route_domain_id: String }
 }
 
 struct Config {
@@ -97,22 +98,6 @@ impl Route {
             networks: self.networks.clone(),
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Apply {
-    route_domain_id: String,
-    revision: i64,
-    lease_seconds: u64,
-    expires_at_unix_ms: u64,
-    routes: Vec<Route>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Query {
-    route_domain_id: String,
 }
 
 struct Snapshot {
@@ -189,14 +174,12 @@ impl Overlay {
             route_domain_id: pool.route_domain_id.clone(),
             cidr: pool.cidr.clone(),
         })?;
-        let conflict: bool = catalog.db.query_row(
+        if catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM network_attachments a WHERE a.network_id=?1
              AND a.state<>'released' AND a.private_ipv4 NOT BETWEEN ?2 AND ?3
              AND NOT EXISTS(SELECT 1 FROM network_transfer_guards g WHERE g.attachment_id=a.attachment_id))",
             rusqlite::params![pool.network_id, pool.first, pool.last],
-            |row| row.get(0),
-        )?;
-        if conflict {
+        )? {
             return Err(Fault::new("E_NETWORK_ATTACHMENT_CONFLICT",
                 "existing private reservation conflicts with the configured Worker overlay allocation"));
         }
