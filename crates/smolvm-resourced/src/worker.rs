@@ -798,10 +798,6 @@ impl Worker {
                 self.require_admin(peer, "migration requires the Worker administrator")?;
                 self.migration_precopy_abort(request)
             }
-            "QueryMigrationPrecopy" => {
-                self.require_admin(peer, "migration requires the Worker administrator")?;
-                self.query_migration_precopy(request)
-            }
             "ImportImmutableClosure" => {
                 self.require_admin(peer, "disk closure import requires the Worker administrator")?;
                 self.closure_imports

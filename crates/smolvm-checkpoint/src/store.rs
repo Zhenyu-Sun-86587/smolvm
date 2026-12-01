@@ -3827,32 +3827,6 @@ impl ChunkedFile {
         &self.file.chunks
     }
 
-    /// Whether this index position has its encoded object in the local store.
-    pub fn has_object(&self, index: usize) -> bool {
-        self.file.chunks.get(index).and_then(Option::as_ref)
-            .is_some_and(|hash| self.objects.join(hash).is_file())
-    }
-
-    /// Decode only differing chunks with the store's existing worker budget.
-    pub fn apply_changes(
-        &self,
-        have: &[Option<String>],
-        check: impl Fn() -> io::Result<()> + Sync,
-        apply: impl Fn(u64, usize, Option<&[u8]>) -> io::Result<()> + Sync,
-    ) -> io::Result<()> {
-        if have.len() != self.chunks() {
-            return Err(invalid("incoming chunk layout differs"));
-        }
-        let changes = self.hashes().iter().zip(have).enumerate()
-            .filter_map(|(i, (expected, current))| (expected != current).then_some(i));
-        for_each_parallel(worker_threads(), changes, |i| {
-            check()?;
-            let offset = i as u64 * Self::chunk_size();
-            let length = (self.size() - offset).min(Self::chunk_size()) as usize;
-            apply(offset, length, self.read(i)?.as_deref())
-        })
-    }
-
     /// Whether chunk `index` is all zeros, held by no object.
     pub fn is_zero(&self, index: usize) -> bool {
         self.file.chunks.get(index).is_some_and(Option::is_none)

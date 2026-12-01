@@ -246,26 +246,20 @@ impl TargetPrecopyStore {
         {
             return Err(precopy_invalid("incoming RAM index differs from the target geometry"));
         }
-        let mut bytes = 0;
+        if index.hashes().iter().zip(&ram.hashes).any(|(wanted, present)| wanted.is_some() && wanted != present) {
+            return Err(precopy_unavailable("final RAM chunk missing from its verified offset"));
+        }
         for (slot, (wanted, present)) in index.hashes().iter().zip(&ram.hashes).enumerate() {
-            if wanted.is_some() && wanted != present {
-                if !index.has_object(slot) {
-                    return Err(precopy_unavailable("final RAM chunk is no longer at its precopied offset"));
+            cancel.check().map_err(precopy_invalid)?;
+            if wanted.is_none() && present.is_some() {
+                let offset = slot as u64 * CHUNK_SIZE as u64;
+                let length = (ram.bytes - offset).min(CHUNK_SIZE as u64);
+                if unsafe { libc::fallocate(ram.file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset as i64, length as i64) } != 0 {
+                    return Err(precopy_invalid(io::Error::last_os_error()));
                 }
-                bytes += CHUNK_SIZE as u64;
             }
         }
-        if bytes != 0 {
-            crate::admission::require_storage_write(&ram.file, bytes)?;
-        }
-        index.apply_changes(&ram.hashes, || cancel.check(), |offset, length, data| {
-            match data {
-                Some(bytes) => ram.file.write_all_at(bytes, offset),
-                None if unsafe { libc::fallocate(ram.file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    offset as i64, length as i64) } != 0 => Err(io::Error::last_os_error()),
-                None => Ok(()),
-            }
-        }).map_err(precopy_invalid)?;
         fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o400)).map_err(precopy_invalid)?;
         ram.file.sync_all().map_err(precopy_invalid)?;
         fs::rename(&source, destination).map_err(precopy_invalid)?;
@@ -318,30 +312,6 @@ impl TargetPrecopyStore {
         Ok(ram.chunks.insert(hash.to_owned(), compressed_digest.to_owned()).is_none())
     }
 
-    /// Offer bytes still resident in the prepared RAM. The final index checks their offsets.
-    pub(crate) fn query_valid_page(
-        &self, migration_id: &str, after: Option<&str>, limit: usize,
-    ) -> (BTreeMap<String, String>, Option<String>) {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let guard = self.inner.lock().unwrap();
-        let Some(ram) = guard.get(migration_id) else {
-            return (BTreeMap::new(), None);
-        };
-        let present: BTreeSet<_> = ram.hashes.iter().flatten().collect();
-        let mut page = ram.chunks.range((after.map_or(Unbounded, |key| Excluded(key.to_owned())), Unbounded))
-            .filter(|(hash, _)| present.contains(hash));
-        let out: BTreeMap<_, _> = page.by_ref().take(limit.clamp(1, 256))
-            .map(|(hash, digest)| (hash.clone(), digest.clone()))
-            .collect();
-        let cursor = page.next().and_then(|_| out.last_key_value().map(|(hash, _)| hash.clone()));
-        (out, cursor)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn query_valid(&self, migration_id: &str) -> BTreeMap<String, String> {
-        self.query_valid_page(migration_id, None, 256).0
-    }
-
     pub(crate) fn prove(&self, migration: &str, hash: &str, digest: &str) -> Result<()> {
         let targets = self.inner.lock().unwrap();
         let ram = targets.get(migration).ok_or_else(|| precopy_unavailable("target has no prepared RAM"))?;
@@ -364,16 +334,6 @@ pub(crate) struct SourceRoundInput {
     round: u32,
     #[serde(default)]
     max_bytes: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct QueryInput {
-    migration_id: String,
-    #[serde(default)]
-    after: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -687,36 +647,36 @@ impl crate::worker::Worker {
             }
         };
 
+        let mut header = PrecopyStreamHeader {
+            protocol: "MigrationPrecopyStream/1".into(),
+            migration_id: ticket.id.clone(),
+            ticket_digest: input.migration.ticket_digest.clone(),
+            round: input.round,
+            session: session_id,
+            hold_token,
+            manual_protect: vmm_hdr.manual_protect,
+            tainted: vmm_hdr.tainted,
+            taint_reason: vmm_hdr.taint_reason,
+            total_ram_bytes,
+            total_chunks,
+            kvm_dirty_pages: vmm_hdr.kvm_dirty_pages,
+            userspace_dirty_pages: vmm_hdr.userspace_dirty_pages,
+            combined_dirty_pages: vmm_hdr.combined_dirty_pages,
+            repeated_dirty_pages: vmm_hdr.repeated_dirty_pages,
+            dirty_chunks_this_round: vmm_hdr.dirty_chunks_this_round,
+            remaining_pending_chunks: vmm_hdr.remaining_pending_chunks,
+            zero_chunks_count: vmm_hdr.zero_chunks.len(),
+            harvest_us: vmm_hdr.harvest_us,
+            read_us: vmm_hdr.read_us,
+            arm_ioctl_us: vmm_hdr.arm_ioctl_us,
+            extent_scan_us: vmm_hdr.extent_scan_us,
+            ram_copy_us: vmm_hdr.ram_copy_us,
+            arming_slots: vmm_hdr.arming_slots,
+            compress_us: 0,
+            chunks: Vec::new(),
+        };
         if vmm_hdr.tainted {
             self.abort_source_precopy_if_any(Some(&ticket.id));
-            let header = PrecopyStreamHeader {
-                protocol: "MigrationPrecopyStream/1".into(),
-                migration_id: ticket.id.clone(),
-                ticket_digest: input.migration.ticket_digest.clone(),
-                round: input.round,
-                session: session_id,
-                hold_token,
-                manual_protect: vmm_hdr.manual_protect,
-                tainted: true,
-                taint_reason: vmm_hdr.taint_reason,
-                total_ram_bytes,
-                total_chunks,
-                kvm_dirty_pages: vmm_hdr.kvm_dirty_pages,
-                userspace_dirty_pages: vmm_hdr.userspace_dirty_pages,
-                combined_dirty_pages: vmm_hdr.combined_dirty_pages,
-                repeated_dirty_pages: vmm_hdr.repeated_dirty_pages,
-                dirty_chunks_this_round: vmm_hdr.dirty_chunks_this_round,
-                remaining_pending_chunks: vmm_hdr.remaining_pending_chunks,
-                zero_chunks_count: vmm_hdr.zero_chunks.len(),
-                harvest_us: vmm_hdr.harvest_us,
-                read_us: vmm_hdr.read_us,
-                arm_ioctl_us: vmm_hdr.arm_ioctl_us,
-                extent_scan_us: vmm_hdr.extent_scan_us,
-                ram_copy_us: vmm_hdr.ram_copy_us,
-                arming_slots: vmm_hdr.arming_slots,
-                compress_us: 0,
-                chunks: Vec::new(),
-            };
             spawn_stream_writer(stream, header, Vec::new())?;
             return Ok(json!({"streaming": true, "round": input.round, "tainted": true}));
         }
@@ -780,34 +740,8 @@ impl crate::worker::Worker {
             compress_us,
         );
 
-        let header = PrecopyStreamHeader {
-            protocol: "MigrationPrecopyStream/1".into(),
-            migration_id: ticket.id.clone(),
-            ticket_digest: input.migration.ticket_digest.clone(),
-            round: input.round,
-            session: session_id,
-            hold_token,
-            manual_protect: vmm_hdr.manual_protect,
-            tainted: false,
-            taint_reason: None,
-            total_ram_bytes,
-            total_chunks,
-            kvm_dirty_pages: vmm_hdr.kvm_dirty_pages,
-            userspace_dirty_pages: vmm_hdr.userspace_dirty_pages,
-            combined_dirty_pages: vmm_hdr.combined_dirty_pages,
-            repeated_dirty_pages: vmm_hdr.repeated_dirty_pages,
-            dirty_chunks_this_round: vmm_hdr.dirty_chunks_this_round,
-            remaining_pending_chunks: vmm_hdr.remaining_pending_chunks,
-            zero_chunks_count: vmm_hdr.zero_chunks.len(),
-            harvest_us: vmm_hdr.harvest_us,
-            read_us: vmm_hdr.read_us,
-            arm_ioctl_us: vmm_hdr.arm_ioctl_us,
-            extent_scan_us: vmm_hdr.extent_scan_us,
-            ram_copy_us: vmm_hdr.ram_copy_us,
-            arming_slots: vmm_hdr.arming_slots,
-            compress_us,
-            chunks: wire_chunks,
-        };
+        header.compress_us = compress_us;
+        header.chunks = wire_chunks;
         spawn_stream_writer(stream, header, wire_payloads)?;
         Ok(json!({"streaming": true, "round": input.round, "tainted": false}))
     }
@@ -948,24 +882,7 @@ impl crate::worker::Worker {
         Ok(json!({"aborted": true}))
     }
 
-    pub(crate) fn query_migration_precopy(&self, request: &Request) -> Result<Value> {
-        let input: QueryInput = request.payload()?;
-        if !valid_id(&input.migration_id)
-            || input.after.as_deref().is_some_and(|h| !valid_chunk_hash(h))
-        {
-            return Err(Fault::invalid("invalid migration ID or cursor"));
-        }
-        let (chunks, next_after) = self.precopy_target.query_valid_page(
-            &input.migration_id,
-            input.after.as_deref(),
-            input.limit.unwrap_or(256),
-        );
-        Ok(json!({
-            "migration_id": input.migration_id,
-            "chunks": chunks,
-            "next_after": next_after,
-        }))
-    }
+
 }
 
 #[cfg(test)]
@@ -988,7 +905,7 @@ mod tests {
         assert!(store.store_verified("mig-1", &"0".repeat(64), &compressed, &comp_digest, CHUNK_SIZE, &[1]).is_err());
         assert!(store.store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[2]).is_err());
         assert!(store.store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[1]).unwrap());
-        assert_eq!(store.query_valid("mig-1").get(&hash), Some(&comp_digest));
+        store.prove("mig-1", &hash, &comp_digest).unwrap();
         store.prove("mig-1", &hash, &comp_digest).unwrap();
         let mut received = vec![0; CHUNK_SIZE];
         File::open(&ram).unwrap().read_exact_at(&mut received, CHUNK_SIZE as u64).unwrap();
