@@ -2233,7 +2233,7 @@ impl Worker {
         self.finalize_scoped_execution(execution)
     }
 
-    fn exit_observed(&self, execution: &Execution) -> Result<bool> {
+    pub(crate) fn exit_observed(&self, execution: &Execution) -> Result<bool> {
         if execution.host_boot_id != self.boot {
             return Ok(true);
         }
@@ -2313,19 +2313,12 @@ impl Worker {
         let mut record =
             self.statepoints
                 .query(&mut self.catalog, &self.objects, request, &input.capture_id)?;
-        if record.export.purpose == Purpose::Checkpoint {
+        if record.export.purpose != Purpose::Hibernate {
             return Err(Fault::invalid(
                 "a checkpoint does not authorize stopping its source",
             ));
         }
-        if matches!(record.phase.as_str(), "stop_committed" | "hibernated") {
-            if record.restore_capture_id != input.restore_capture_id {
-                return Err(Fault::new(
-                    "E_IDEMPOTENCY_CONFLICT",
-                    "rollback target changed after STOP_COMMIT",
-                ));
-            }
-        } else {
+        if !matches!(record.phase.as_str(), "stop_committed" | "hibernated") {
             if record.phase != "durable" || record.revision != input.expected_revision {
                 return Err(Fault::new(
                     "E_STALE_REVISION",
@@ -2339,32 +2332,14 @@ impl Worker {
             {
                 return Err(stale_execution());
             }
-            if record.export.purpose==Purpose::Hibernate {
-                let demand:bool=self.catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_protections WHERE instance_id=? AND
-                    (kind='wake' AND state='pending' OR incarnation_id=? AND kind='hold' AND state IN ('active','suspect')))",
-                    rusqlite::params![source.instance_id,source.incarnation_id],|r|r.get(0))?;
-                if demand {
-                    let mut cancel=crate::managed_statepoint::request(&operation,json!({"expected_revision":operation.revision}));
-                    cancel.method="CancelNativeOperation".into();
-                    crate::managed_fork::cancel(&mut self.catalog,&cancel,cancel.payload()?)?;
-                    return Err(Fault::new("E_OPERATION_IN_PROGRESS","an authorized access arrived before STOP_COMMIT"));
-                }
-            }
-            match (record.export.purpose, &input.restore_capture_id) {
-                (Purpose::Hibernate, None) => (),
-                (Purpose::RollbackRescue, Some(target)) if target != &input.capture_id => {
-                    self.statepoints.require_rollback_target(
-                        &self.catalog,
-                        request,
-                        &operation,
-                        target,
-                    )?;
-                }
-                _ => {
-                    return Err(Fault::invalid(
-                        "STOP_COMMIT has an incompatible rollback target",
-                    ))
-                }
+            let demand:bool=self.catalog.db.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_protections WHERE instance_id=? AND
+                (kind='wake' AND state='pending' OR incarnation_id=? AND kind='hold' AND state IN ('active','suspect')))",
+                rusqlite::params![source.instance_id,source.incarnation_id],|r|r.get(0))?;
+            if demand {
+                let mut cancel=crate::managed_statepoint::request(&operation,json!({"expected_revision":operation.revision}));
+                cancel.method="CancelNativeOperation".into();
+                crate::managed_fork::cancel(&mut self.catalog,&cancel,cancel.payload()?)?;
+                return Err(Fault::new("E_OPERATION_IN_PROGRESS","an authorized access arrived before STOP_COMMIT"));
             }
             let endpoint = crate::native_control::Endpoint::load(
                 &self.catalog.db,
@@ -2377,7 +2352,7 @@ impl Worker {
             ))?;
             record = self
                 .catalog
-                .statepoint_stop(&record, input.restore_capture_id.as_deref())?;
+                .statepoint_stop(&record)?;
         }
         Ok(json!(if record.phase == "stop_committed" {
             self.drive_statepoint_stop(record)?
@@ -3227,7 +3202,7 @@ fn serve(
         let capture_pass_started = Instant::now();
         if capture_wakeup || capture_pass_started >= next_capture_check {
             let forks = worker.forks
-                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &worker.boot)
+                .tick(&mut worker.catalog, &worker.objects, &mut worker.escrow, &mut worker.reserved, &worker.boot)
                 .map_err(|fault| io::Error::other(fault.message))?;
             let points_active = worker.reconcile_statepoints()
                 .map_err(|fault| io::Error::other(fault.message))?;

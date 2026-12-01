@@ -9,7 +9,6 @@ use crate::network_memberships::{self, Membership};
 use crate::network_runtime::NetworkRuntime;
 use rusqlite::{named_params, params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::net::Ipv4Addr;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

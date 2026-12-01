@@ -332,7 +332,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=42 => {
+            1..=43 => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -474,7 +474,29 @@ impl Catalog {
         if version < 37 {
             tx.execute_batch(include_str!("schema_boot_environment.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 42)?;
+        if version < 43 {
+            tx.execute("ALTER TABLE statepoint_restore_leases ADD COLUMN reader_identity TEXT", [])?;
+            let previous_cut_in_flight: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM statepoints p JOIN operations o USING(operation_id)
+                    WHERE json_extract(p.export_json,'$.purpose')='rollback_rescue' AND o.phase='NEW')
+                 OR EXISTS(SELECT 1 FROM managed_state_restores r JOIN operations o USING(operation_id)
+                    WHERE r.rescue_capture_id IS NOT NULL AND o.phase='NEW')
+                 OR EXISTS(SELECT 1 FROM machine_migrations m JOIN statepoints p ON p.operation_id=m.native_operation_id
+                    WHERE m.side='source' AND m.state NOT IN ('resumed','complete','aborted')
+                      AND json_extract(m.ticket_json,'$.mode')='cold')",
+                [], |row| row.get(0),
+            )?;
+            if previous_cut_in_flight {
+                return Err(conflict("E_SCHEMA_UNSUPPORTED", "finish the historical capture with its original Worker before upgrading"));
+            }
+            tx.execute_batch(
+                "UPDATE root_refs SET owner_kind='statepoint_hibernate',revision=revision+1
+                    WHERE owner_kind='statepoint_rescue';
+                 UPDATE statepoints SET export_json=json_set(export_json,'$.purpose','hibernate')
+                    WHERE json_extract(export_json,'$.purpose')='rollback_rescue';",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 43)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -1285,7 +1307,6 @@ impl Catalog {
                 | "block_seal"
                 | "statepoint_checkpoint"
                 | "statepoint_hibernate"
-                | "statepoint_rescue"
                 | "backup"
                 | "backup_import"
                 | crate::disk_closure_import::KIND

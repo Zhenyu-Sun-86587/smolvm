@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::time::Instant;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -250,51 +251,21 @@ pub fn prepare(
     let mut plan: Plan = request.payload()?;
     verify_plan(&mut plan)?;
     let sources = old_closures(catalog, plan.source_heads())?;
-    let pivot = if let Some(existing) = catalog.writer_pivot(id)? {
-        existing.check_scope(execution)?;
-        if existing.plan != plan {
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "writer pivot plan changed",
-            ));
+    let started = Instant::now();
+    if operation.kind != "writer_pivot" {
+        let held: bool = catalog.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_fork_batches
+                WHERE operation_id=? AND source_incarnation=? AND token=? AND stage='pivoting')",
+            params![id, execution.incarnation_id, plan.hold_token], |row| row.get(0),
+        )?;
+        if !held {
+            return Err(fence_unproven("managed writer pivot is outside its held capture"));
         }
-        existing
-    } else {
-        catalog.ready()?;
-        for head in &plan.heads {
-            match crate::worker::openat(
-                root,
-                &head.next_resource_id,
-                libc::O_RDONLY | libc::O_DIRECTORY,
-            ) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => {
-                    return Err(Fault::new(
-                        "E_IDEMPOTENCY_CONFLICT",
-                        "replacement block object path already exists",
-                    ))
-                }
-            }
-        }
-        catalog.start_writer_pivot(id, execution, &plan, &sources)?
-    };
-
+    }
+    let pivot = prepare_plan(catalog, root, id, execution, &plan, &sources)?;
     if pivot.state == "preparing" {
-        let mut files = Vec::new();
-        let mut objects = Vec::new();
-        for (head, source) in plan.heads.iter().zip(&sources) {
-            let (_, spec, _) = catalog
-                .block_intent(&head.next_resource_id)?
-                .ok_or_else(missing)?;
-            let object = blocks::materialize_pivot_candidate(root, id, spec, &source[0])?;
-            let file = blocks::open_object(root, &object, true)?;
-            crate::worker::ofd_lock(&file)?;
-            objects.push(object);
-            files.push(file);
-        }
-        root.sync_all().map_err(io_fault)?;
-        catalog.offer_writer_pivot(id, &objects)?;
-        parked.insert(id.clone(), files);
+        catalog.verify_pivot_writer(id, execution, &plan)?;
+        stage_candidates(catalog, root, parked, id, &plan, &sources)?;
     } else if pivot.state != "offered" {
         return Err(Fault::new(
             "E_STALE_REVISION",
@@ -355,12 +326,136 @@ pub fn prepare(
         };
         layouts.push(json!({"head":target,"layers":layers}));
     }
+    if pivot.state == "preparing" {
+        catalog.set_pivot_state(id, "offered")?;
+    }
+    pivot_timing(catalog, id, "pivot_prepare", started);
     let pivot = catalog.writer_pivot(id)?.ok_or_else(missing)?;
     Ok(PivotPacket {
         result: json!({"pivot":pivot.receipt(),"block_sets":layouts}),
         table,
         descriptors,
     })
+}
+
+fn prepare_plan(
+    catalog: &mut Catalog, root: &File, id: &str, execution: &Execution,
+    plan: &Plan, sources: &[Vec<BlockObject>],
+) -> Result<Pivot> {
+    if let Some(existing) = catalog.writer_pivot(id)? {
+        existing.check_scope(execution)?;
+        if existing.plan != *plan {
+            return Err(Fault::new(
+                "E_IDEMPOTENCY_CONFLICT",
+                "writer pivot plan changed",
+            ));
+        }
+        Ok(existing)
+    } else {
+        catalog.ready()?;
+        for head in &plan.heads {
+            match crate::worker::openat(
+                root,
+                &head.next_resource_id,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            ) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(Fault::new(
+                        "E_IDEMPOTENCY_CONFLICT",
+                        "replacement block object path already exists",
+                    ))
+                }
+            }
+        }
+        catalog.start_writer_pivot(id, execution, plan, sources)
+    }
+}
+
+fn stage_candidates(
+    catalog: &mut Catalog, root: &File, parked: &mut HashMap<String, Vec<File>>,
+    id: &str, plan: &Plan, sources: &[Vec<BlockObject>],
+) -> Result<()> {
+    if parked.contains_key(id) {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    let mut objects = Vec::new();
+    for (head, source) in plan.heads.iter().zip(sources) {
+        let (_, spec, _) = catalog.block_intent(&head.next_resource_id)?.ok_or_else(missing)?;
+        let object = blocks::materialize_pivot_candidate(root, id, spec, &source[0])?;
+        let file = blocks::open_object(root, &object, true)?;
+        crate::worker::ofd_lock(&file)?;
+        objects.push(object);
+        files.push(file);
+    }
+    root.sync_all().map_err(io_fault)?;
+    catalog.remember_pivot_candidates(id, &objects)?;
+    parked.insert(id.to_owned(), files);
+    Ok(())
+}
+
+pub(crate) fn prestage_capture(
+    catalog: &mut Catalog, root: &File, parked: &mut HashMap<String, Vec<File>>,
+    id: &str, execution: &Execution, hold_token: &str,
+) -> Result<()> {
+    if parked.contains_key(id) || catalog.writer_pivot(id)?.is_some() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let intent: Option<String> = catalog.db.query_row(
+        "SELECT pivot_json FROM managed_fork_batches
+         WHERE operation_id=? AND source_incarnation=? AND token=? AND stage IN ('arming','holding')",
+        params![id,execution.incarnation_id,hold_token], |row| row.get(0),
+    )?;
+    let Some(intent) = intent else { return Ok(()) };
+    let intent: Value = serde_json::from_str(&intent).map_err(|error| Fault::invalid(error.to_string()))?;
+    let previous = intent["admitted_grant_id"].as_str().ok_or_else(missing)?;
+    let grant = catalog.writer_grant(previous)?.ok_or_else(missing)?;
+    let writers = catalog.writer_set(&grant.operation_id)?.ok_or_else(missing)?;
+    let heads = writers.heads.into_iter().map(|head| {
+        let next = intent["destinations"][&head.volume_id].as_str().ok_or_else(missing)?;
+        Ok(Heads { volume_id: head.volume_id, head_resource_id: head.head_resource_id, next_resource_id: next.into() })
+    }).collect::<Result<Vec<_>>>()?;
+    let mut plan = Plan {
+        previous_grant_id: previous.into(), heads, hold_token: hold_token.into(),
+        previous_grant_revision: intent["previous_grant_revision"].as_i64().ok_or_else(missing)?,
+        next_grant_id: intent["next_grant_id"].as_str().ok_or_else(missing)?.into(),
+    };
+    verify_plan(&mut plan)?;
+    let sources = old_closures(catalog, plan.source_heads())?;
+    prepare_plan(catalog, root, id, execution, &plan, &sources)?;
+    stage_candidates(catalog, root, parked, id, &plan, &sources)?;
+    pivot_timing(catalog, id, "pivot_prestage", started);
+    Ok(())
+}
+
+pub(crate) fn discard_unoffered(
+    catalog: &mut Catalog, root: &File, parked: &mut HashMap<String, Vec<File>>,
+) -> Result<()> {
+    let ids = {
+        let mut stmt = catalog.db.prepare(
+            "SELECT p.operation_id FROM writer_pivots p JOIN operations o USING(operation_id)
+             WHERE p.state='preparing' AND o.phase='ABORTED'",
+        )?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ids
+    };
+    for id in ids {
+        let pivot = catalog.writer_pivot(&id)?.ok_or_else(missing)?;
+        abort(catalog, root, parked, &pivot)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn pivot_timing(catalog: &Catalog, id: &str, phase: &str, started: Instant) {
+    let capture = catalog.db.query_row(
+        "SELECT capture_id FROM managed_fork_batches WHERE operation_id=?", [id],
+        |row| row.get::<_, String>(0),
+    );
+    if let Ok(capture) = capture {
+        crate::managed_fork::capture_span(id, &capture, phase, started);
+    }
 }
 
 fn verify_candidate_descriptions(
@@ -477,6 +572,7 @@ fn finish(
     candidates: &[BlockObject],
     live: bool,
 ) -> Result<()> {
+    let started = Instant::now();
     let mut old_heads = Vec::new();
     let mut fences = Vec::new();
     let mut closed_candidates = Vec::new();
@@ -498,7 +594,9 @@ fn finish(
     for ((directory, file), object) in fences.iter().zip(&mut old_heads) {
         blocks::seal_fenced_head(directory, file, object)?;
     }
-    catalog.publish_writer_pivot(pivot, &old_heads, candidates, live)
+    catalog.publish_writer_pivot(pivot, &old_heads, candidates, live)?;
+    pivot_timing(catalog, &pivot.operation_id, "pivot_finish", started);
+    Ok(())
 }
 
 pub fn reconcile_dead(
@@ -968,13 +1066,7 @@ impl Catalog {
         .transpose()
     }
 
-    fn start_writer_pivot(
-        &mut self,
-        id: &str,
-        execution: &Execution,
-        plan: &Plan,
-        sources: &[Vec<BlockObject>],
-    ) -> Result<Pivot> {
+    fn verify_pivot_writer(&self, id: &str, execution: &Execution, plan: &Plan) -> Result<()> {
         let grant = self
             .writer_grant(&plan.previous_grant_id)?
             .ok_or_else(missing)?;
@@ -1024,6 +1116,17 @@ impl Catalog {
                 "writer pivot must contain the complete current writer set",
             ));
         }
+        Ok(())
+    }
+
+    fn start_writer_pivot(
+        &mut self,
+        id: &str,
+        execution: &Execution,
+        plan: &Plan,
+        sources: &[Vec<BlockObject>],
+    ) -> Result<Pivot> {
+        self.verify_pivot_writer(id, execution, plan)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1086,18 +1189,17 @@ impl Catalog {
         self.writer_pivot(id)?.ok_or_else(missing)
     }
 
-    fn offer_writer_pivot(&mut self, id: &str, objects: &[BlockObject]) -> Result<()> {
+    fn remember_pivot_candidates(&mut self, id: &str, objects: &[BlockObject]) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for object in objects {
-            tx.execute("UPDATE managed_blocks SET backing_identity=? WHERE resource_id=? AND operation_id=?",
-                params![object.backing_identity,object.spec.resource_id,id])?;
+            if tx.execute("UPDATE managed_blocks SET backing_identity=?1 WHERE resource_id=?2 AND operation_id=?3
+                AND (backing_identity IS NULL OR backing_identity=?1)",
+                params![object.backing_identity,object.spec.resource_id,id])? != 1 {
+                return Err(fence_unproven("preparing writer candidate identity changed"));
+            }
         }
-        tx.execute(
-            "UPDATE writer_pivots SET state='offered',revision=revision+1 WHERE operation_id=?",
-            [id],
-        )?;
         tx.commit()?;
         Ok(())
     }

@@ -1,70 +1,25 @@
 //! Recover the original RAM reader of a committed durable restore.
 
-use super::{Identity, Worker};
+use super::Worker;
 use crate::catalog::Execution;
 use crate::escrow_catalog::LeaseRecord;
 use crate::grants::fence_unproven;
 use crate::ipc::{Fault, Result};
 use crate::native_control::Endpoint;
 use crate::statepoint_capture::host_io;
-use crate::statepoint_store;
+use crate::statepoint_store::{self, DiskStamp};
 use rusqlite::params;
-use std::collections::HashSet;
-use std::fs::{self, File, Metadata};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
-fn materialized_ram_link(link: &Path, store: &Path) -> bool {
-    let Ok(relative) = link.strip_prefix(store) else {
-        return false;
-    };
-    let mut elements = relative.iter();
-    elements
-        .next()
-        .and_then(|entry| entry.to_str())
-        .is_some_and(|entry| entry.starts_with(".restore-"))
-        && elements.next().is_some_and(|entry| entry == "materialized")
-        && elements
-            .next()
-            .is_some_and(|entry| entry == "memory.bin (deleted)")
-        && elements.next().is_none()
-}
-
-fn immutable_ram_identity(meta: &Metadata, size: u64, links: u64) -> Option<Identity> {
-    (meta.is_file() && meta.nlink() == links && meta.mode() & 0o222 == 0 && meta.len() == size)
-        .then(|| (meta.dev(), meta.ino(), meta.len()))
-}
-
-fn retained_identity(pid: i32, directory: &Path, size: u64) -> Result<Identity> {
-    let directory = fs::canonicalize(directory).map_err(host_io)?;
-    let mut identities = HashSet::new();
-    for entry in fs::read_dir(format!("/proc/{pid}/fd")).map_err(host_io)? {
-        let path = entry.map_err(host_io)?.path();
-        let link = match fs::read_link(&path) {
-            Ok(link) => link,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(host_io(error)),
-        };
-        if !materialized_ram_link(&link, &directory) {
-            continue;
-        }
-        let meta = match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(host_io(error)),
-        };
-        if let Some(identity) = immutable_ram_identity(&meta, size, 0) {
-            identities.insert(identity);
-        }
-    }
-    if identities.len() != 1 {
-        return Err(fence_unproven(
-            "the original StatePoint RAM reader is absent or ambiguous",
-        ));
-    }
-    Ok(identities.into_iter().next().expect("one RAM reader"))
+fn exact_reader(file: &File, stamp: &DiskStamp, links: u64) -> io::Result<bool> {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    let meta = file.metadata()?;
+    Ok(flags >= 0 && flags & (libc::O_PATH | libc::O_ACCMODE) == libc::O_RDONLY
+        && meta.is_file() && meta.nlink() == links && meta.mode() & 0o222 == 0
+        && statepoint_store::file_stamp(file)? == *stamp)
 }
 
 fn corrupt(error: io::Error) -> Fault {
@@ -77,6 +32,7 @@ impl Worker {
         execution: &Execution,
         lease: &LeaseRecord,
         capture: &str,
+        reader_identity: Option<&str>,
     ) -> Result<()> {
         let fail =
             || fence_unproven("durable reader does not belong to a committed StatePoint restore");
@@ -122,16 +78,13 @@ impl Worker {
             ));
         }
 
-        // Older readers retain the immutable anonymous materialization without
-        // recording its inode in the catalog. Discover it in this exact peer,
-        // then obtain the actual open description and verify the packed bytes.
-        // The checkpoint descriptor has already been consumed by the loader.
-        let size = point.point.memory_bytes().map_err(corrupt)?;
-        let (identity, links) = match statepoint_store::local_ram(directory, &manifest).map_err(corrupt)? {
-            Some(file) => (immutable_ram_identity(&file.metadata().map_err(host_io)?, size, 1)
-                .ok_or_else(fail)?, 1),
-            None => (retained_identity(execution.pid, directory, size)?, 0),
-        };
+        let stamp: DiskStamp = serde_json::from_str(reader_identity.ok_or_else(fail)?)
+            .map_err(|error| Fault::new("E_CATALOG", error.to_string()))?;
+        if stamp.bytes != point.point.memory_bytes().map_err(corrupt)? {
+            return Err(fail());
+        }
+        let identity = (stamp.device, stamp.inode, stamp.bytes);
+        let links = u64::from(manifest.is_local());
         let endpoint = Endpoint::load(&self.catalog.db, &execution.incarnation_id, &self.boot)?;
         let files = endpoint
             .recover_descriptors("reader", &[identity])?
@@ -140,20 +93,11 @@ impl Worker {
             })?;
         let [file] = <[_; 1]>::try_from(files).map_err(|_| fail())?;
         let file = File::from(file);
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        let before = file.metadata().map_err(host_io)?;
-        if flags < 0
-            || flags & libc::O_PATH != 0
-            || flags & libc::O_ACCMODE != libc::O_RDONLY
-            || immutable_ram_identity(&before, size, links) != Some(identity)
-        {
+        if !exact_reader(&file, &stamp, links).map_err(host_io)? {
             return Err(fail());
         }
         statepoint_store::verify_retained_ram(directory, &manifest, &file).map_err(corrupt)?;
-        let after = file.metadata().map_err(host_io)?;
-        if immutable_ram_identity(&after, size, links) != Some(identity)
-            || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
-        {
+        if !exact_reader(&file, &stamp, links).map_err(host_io)? {
             return Err(fail());
         }
         self.verify_live_execution(execution)?;
@@ -185,20 +129,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discover_only_deleted_ram_in_the_exact_worker_store() {
-        let base = Path::new("/state/a/statepoints");
-        assert!(materialized_ram_link(
-            &base.join(".restore-test/materialized/memory.bin (deleted)"),
-            base,
-        ));
-        for other in [
-            ".restore-test/materialized/checkpoint.bin (deleted)",
-            ".restore-test/materialized/memory.bin",
-            "restore-test/materialized/memory.bin (deleted)",
-            ".restore-test/extra/materialized/memory.bin (deleted)",
-            "../b/statepoints/.restore-test/materialized/memory.bin (deleted)",
-        ] {
-            assert!(!materialized_ram_link(&base.join(other), base));
-        }
+    fn retained_reader_requires_the_issued_immutable_inode() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let open = |name| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, "same data").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let file = File::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            file
+        };
+        let issued = open("issued");
+        let other = open("other");
+        let stamp = statepoint_store::file_stamp(&issued).unwrap();
+        assert!(exact_reader(&issued, &stamp, 0).unwrap());
+        assert!(!exact_reader(&issued, &stamp, 1).unwrap());
+        assert!(!exact_reader(&other, &stamp, 0).unwrap());
     }
 }

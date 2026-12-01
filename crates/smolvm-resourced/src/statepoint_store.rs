@@ -460,9 +460,8 @@ pub(crate) fn write(
     Ok(manifest)
 }
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn write_verified(
+pub(crate) fn write_verified(
     directory: &Path,
     point: Point,
     required_bundle: String,
@@ -893,7 +892,9 @@ fn materialize_in_with_cancel(
             "materialized checkpoint or RAM layout differs from StatePoint",
         ));
     }
-    Ok((File::open(output.join(CHECKPOINT))?, memory, computed))
+    let checkpoint = File::open(output.join(CHECKPOINT))?;
+    scratch.close()?;
+    Ok((checkpoint, memory, computed))
 }
 
 /// An interrupted publication can replay only once every dependency is read

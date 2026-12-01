@@ -16,7 +16,6 @@ pub(crate) struct Record {
     pub point: Point,
     pub phase: String,
     pub manifest_digest: Option<String>,
-    pub restore_capture_id: Option<String>,
     pub error: Option<String>,
     pub revision: i64,
     #[serde(skip)]
@@ -34,7 +33,7 @@ pub(crate) fn retained_statepoint(
     Ok(db.query_row(
         "SELECT p.capture_id FROM statepoints p JOIN executions e ON e.incarnation_id=p.source_incarnation_id
          WHERE e.route_id=?1 AND e.instance_id=?2 AND e.execution_epoch<=?3 AND p.phase='hibernated'
-         AND json_extract(p.export_json,'$.purpose') IN ('hibernate','rollback_rescue')
+         AND json_extract(p.export_json,'$.purpose') = 'hibernate'
          AND NOT EXISTS(SELECT 1 FROM executions successor JOIN operations o ON o.operation_id=successor.last_operation_id
             WHERE successor.route_id=e.route_id AND successor.instance_id=e.instance_id
             AND successor.execution_epoch>e.execution_epoch AND successor.execution_epoch<=?3 AND o.phase='COMPLETED')
@@ -61,9 +60,8 @@ fn row(row: &Row<'_>) -> rusqlite::Result<Record> {
         point: decode(row, 3)?,
         phase: row.get(4)?,
         manifest_digest: row.get(5)?,
-        restore_capture_id: row.get(6)?,
-        error: row.get(7)?,
-        revision: row.get(8)?,
+        error: row.get(6)?,
+        revision: row.get(7)?,
     })
 }
 
@@ -79,7 +77,6 @@ fn root(purpose: Purpose) -> &'static str {
     match purpose {
         Purpose::Checkpoint => "statepoint_checkpoint",
         Purpose::Hibernate => "statepoint_hibernate",
-        Purpose::RollbackRescue => "statepoint_rescue",
     }
 }
 
@@ -236,7 +233,7 @@ impl Catalog {
             .db
             .query_row(
                 "SELECT operation_id,volatile_id,export_json,point_json,phase,
-            manifest_digest,restore_capture_id,error,revision FROM statepoints WHERE capture_id=?",
+            manifest_digest,error,revision FROM statepoints WHERE capture_id=?",
                 [id],
                 row,
             )
@@ -359,16 +356,11 @@ impl Catalog {
         ).optional()?.ok_or_else(|| Fault::new("E_STATEPOINT_CORRUPT", "kernel CoW StatePoint checkpoint is unavailable"))
     }
 
-    pub(crate) fn statepoint_stop(
-        &mut self,
-        record: &Record,
-        restore_capture_id: Option<&str>,
-    ) -> Result<Record> {
+    pub(crate) fn statepoint_stop(&mut self, record: &Record) -> Result<Record> {
         if self.db.execute(
-            "UPDATE statepoints SET phase='stop_committed',restore_capture_id=?,revision=revision+1
+            "UPDATE statepoints SET phase='stop_committed',revision=revision+1
             WHERE capture_id=? AND phase='durable' AND revision=?",
             params![
-                restore_capture_id,
                 record.export.capture_id,
                 record.revision
             ],
@@ -391,13 +383,12 @@ impl Catalog {
         }
         release_export(&tx, record, true)?;
         tx.execute("UPDATE managed_fork_batches SET source_released=1,error=NULL,
-                    stage=CASE WHEN restore_capture_id IS NULL THEN 'complete' ELSE 'rollback_target' END
+                    stage='complete'
                     WHERE operation_id=?", [&record.operation_id])?;
         tx.execute(
             "UPDATE operations SET phase='COMPLETED',revision=revision+1
-            WHERE operation_id=? AND phase='NEW' AND kind<>'vm_rollback'", [&record.operation_id])?;
-        tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?1
-                   AND NOT EXISTS(SELECT 1 FROM operations WHERE operation_id=?1 AND kind='vm_rollback')",[&record.operation_id])?;
+            WHERE operation_id=? AND phase='NEW'", [&record.operation_id])?;
+        tx.execute("UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?",[&record.operation_id])?;
         tx.commit()?;
         self.require_statepoint(&record.export.capture_id)
     }
@@ -430,7 +421,7 @@ impl Catalog {
 
     pub(crate) fn pending_statepoint_stops(&self) -> Result<Vec<Record>> {
         let mut query = self.db.prepare("SELECT operation_id,volatile_id,export_json,point_json,phase,
-            manifest_digest,restore_capture_id,error,revision FROM statepoints WHERE phase='stop_committed'")?;
+            manifest_digest,error,revision FROM statepoints WHERE phase='stop_committed'")?;
         let rows = query.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }

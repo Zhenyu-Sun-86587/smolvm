@@ -566,6 +566,15 @@ pub(crate) fn target_cancelled(c: &Catalog, id: &str) -> Result<bool> {
     Ok(c.db.query_row("SELECT EXISTS(SELECT 1 FROM managed_fork_children WHERE operation_id=? AND cancelled=1)",[id],|r|r.get(0))?)
 }
 
+pub(crate) fn capture_span(id: &str, capture: &str, phase: &str, started: Instant) {
+    let mut stamp = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } == 0 {
+        let monotonic_us = (stamp.tv_sec as u64) * 1_000_000 + stamp.tv_nsec as u64 / 1_000;
+        eprintln!("resourced managed capture operation={id} capture={capture} phase={phase} monotonic_us={monotonic_us} duration_us={}",
+            started.elapsed().as_micros());
+    }
+}
+
 #[derive(Clone)]
 struct Job {
     id: String,
@@ -1065,6 +1074,7 @@ fn record_pivot_reply(
     action: PivotCommand,
     reply: Result<String>,
 ) -> Result<()> {
+    let started = Instant::now();
     let state = reply
         .as_ref()
         .ok()
@@ -1118,11 +1128,13 @@ fn record_pivot_reply(
             }
         }
     }
+    pivots::pivot_timing(catalog, id, "pivot_reply", started);
     Ok(())
 }
 
 impl Actor {
-    pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str) -> Result<Progress> {
+    pub(crate) fn tick(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow,
+                       parked: &mut HashMap<String, Vec<File>>, boot: &str) -> Result<Progress> {
         let mut progress = Progress::default();
         while let Ok(completion) = self.rx.try_recv() {
             match completion {
@@ -1218,7 +1230,7 @@ impl Actor {
         };
         for job in jobs {
             progress.active = true;
-            let result = self.step(c, objects, escrow, boot, &job);
+            let result = self.step(c, objects, escrow, parked, boot, &job);
             let next = current_stage(c, &job.id)?;
             progress.advanced |= next != job.stage;
             if !uses_prepared_anchor(&next) {
@@ -1236,14 +1248,25 @@ impl Actor {
                 }
             }
         }
+        if let Err(fault) = pivots::discard_unoffered(c, objects, parked) {
+            eprintln!("resourced preparing writer cleanup: {}", fault.message);
+        }
         Ok(progress)
     }
-    fn step(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow, boot: &str, j: &Job) -> Result<()> {
+
+    fn step(&mut self, c: &mut Catalog, objects: &File, escrow: &mut Escrow,
+            parked: &mut HashMap<String, Vec<File>>, boot: &str, j: &Job) -> Result<()> {
         if j.stage == "children" {
             return dispatch_children(c, j);
         }
         if j.stage=="cancel_preflight" {return finish_abort(c,&j.id,None)}
         let ep = Endpoint::load(&c.db, &j.inc, boot)?;
+        if j.pivot.is_some() && !j.cancel_requested &&
+            (j.stage == "arming" || j.stage == "holding" && j.original == "STANDBY")
+        {
+            let execution = c.execution(&j.inc)?;
+            pivots::prestage_capture(c, objects, parked, &j.id, &execution, &j.token)?;
+        }
         let scope = j.scope();
         if j.kernel_cow && matches!(j.stage.as_str(), "arming" | "holding") {
             // A cancelled standby capture has not issued a hold in this broker

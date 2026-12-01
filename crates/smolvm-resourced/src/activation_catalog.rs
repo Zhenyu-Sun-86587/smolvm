@@ -639,8 +639,7 @@ fn stable_network_rebind(
     Ok(catalog.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM managed_state_restores r
           JOIN statepoints captured ON captured.capture_id=r.capture_id
-          JOIN statepoints fenced ON fenced.capture_id=coalesce(r.rescue_capture_id,r.capture_id)
-          JOIN executions predecessor ON predecessor.incarnation_id=fenced.source_incarnation_id
+          JOIN executions predecessor ON predecessor.incarnation_id=captured.source_incarnation_id
           JOIN network_tap_leases old ON old.lease_id=?3 AND old.incarnation_id=captured.source_incarnation_id
           JOIN network_attachments address ON address.attachment_id=old.attachment_id
           WHERE r.operation_id=?1 AND captured.representation_id=?2 AND captured.source_incarnation_id=?4
@@ -648,7 +647,7 @@ fn stable_network_rebind(
             AND address.state='reserved' AND address.operation_id=r.operation_id AND address.instance_id=?5
             AND predecessor.instance_id=?5 AND predecessor.route_id=?6 AND predecessor.bundle_digest=?7
             AND predecessor.phase='exited' AND predecessor.execution_epoch=?8-1
-            AND fenced.phase='hibernated' AND json_extract(fenced.export_json,'$.purpose') IN ('hibernate','rollback_rescue'))",
+            AND captured.phase='hibernated' AND json_extract(captured.export_json,'$.purpose')='hibernate')",
         params![execution.last_operation_id,resource,old.lease_id,source.incarnation_id,execution.instance_id,
             execution.route_id,execution.bundle_digest,execution.execution_epoch],
         |row| row.get(0),

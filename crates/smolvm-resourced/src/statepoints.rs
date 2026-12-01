@@ -58,7 +58,6 @@ struct Release {
 pub(crate) struct Stop {
     pub capture_id: String,
     pub expected_revision: i64,
-    pub restore_capture_id: Option<String>,
 }
 
 pub(crate) struct Prepared {
@@ -873,25 +872,24 @@ impl StatePoints {
                 "StatePoint lease was already attached or fenced",
             ));
         }
-        if catalog.db.execute(
-            "INSERT INTO statepoint_restore_leases VALUES(?,?,?)
-            ON CONFLICT(lease_id) DO UPDATE SET capture_id=excluded.capture_id
-            WHERE capture_id=excluded.capture_id AND volume_policy=excluded.volume_policy",
-            rusqlite::params![
-                lease.lease_id,
-                point.export.capture_id,
-                input.volume_restore_policy.as_str()
-            ],
-        )? != 1
-        {
-            return Err(conflict(
-                "StatePoint restore lease or volume policy changed",
-            ));
-        }
         let open = |file: &File| {
             File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(host_io)
         };
-        let descriptors = vec![open(checkpoint)?.into(), open(ram)?.into()];
+        let checkpoint = open(checkpoint)?;
+        let ram = open(ram)?;
+        let stamp = statepoint_store::file_stamp(&ram).map_err(host_io)?;
+        let identity = serde_json::to_string(&stamp).map_err(|error| Fault::new("E_CATALOG", error.to_string()))?;
+        if catalog.db.execute(
+            "INSERT INTO statepoint_restore_leases(lease_id,capture_id,volume_policy,reader_identity)
+             VALUES(?,?,?,?)
+             ON CONFLICT(lease_id) DO UPDATE SET capture_id=excluded.capture_id
+             WHERE capture_id=excluded.capture_id AND volume_policy=excluded.volume_policy
+                 AND reader_identity=excluded.reader_identity",
+            rusqlite::params![lease.lease_id, point.export.capture_id, input.volume_restore_policy.as_str(), identity],
+        )? != 1 {
+            return Err(conflict("StatePoint restore lease, policy or RAM file changed"));
+        }
+        let descriptors = vec![checkpoint.into(), ram.into()];
         Ok(Prepared {
             table: ["statepoint_checkpoint", "statepoint_ram"]
                 .into_iter()

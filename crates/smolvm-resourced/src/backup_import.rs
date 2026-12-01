@@ -177,7 +177,6 @@ pub(crate) fn capture(tx: &Transaction<'_>, manifest: &Manifest, item: &Capture)
     let kind = match origin.purpose {
         Purpose::Checkpoint => "vm_snapshot",
         Purpose::Hibernate => "hibernate",
-        Purpose::RollbackRescue => "vm_rollback",
     };
     tx.execute(
         "INSERT INTO operations VALUES(?,? ,?,'deep',?,?,?,?, 'COMPLETED','NONE',1)",

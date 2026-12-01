@@ -82,7 +82,7 @@ pub(crate) fn source_with_backup_pin(
     if !matches!(
         (record.export.purpose, record.phase.as_str()),
         (Purpose::Checkpoint, "durable")
-            | (Purpose::Hibernate | Purpose::RollbackRescue, "hibernated")
+            | (Purpose::Hibernate, "hibernated")
     ) && !(record.export.purpose == Purpose::Hibernate && record.phase == "durable"
         && crate::machine_migration::is_held_source(catalog, &operation.operation_id)?) {
         return Err(unavailable(
@@ -129,10 +129,7 @@ pub(crate) fn exact_heads(
     {
         return Ok(Vec::new());
     }
-    if !matches!(
-        record.export.purpose,
-        Purpose::Hibernate | Purpose::RollbackRescue
-    ) || source.instance_id != target_instance
+    if record.export.purpose != Purpose::Hibernate || source.instance_id != target_instance
     {
         return Err(crate::pivots::generation_mismatch());
     }
@@ -140,11 +137,11 @@ pub(crate) fn exact_heads(
 }
 
 pub(crate) fn submit(catalog: &mut Catalog, request: &Request, input: Input) -> Result<Operation> {
-    queue(catalog, request, input, None, None, false)
+    queue(catalog, request, input, None, false)
 }
 
 pub(crate) fn submit_migration(catalog: &mut Catalog, request: &Request, input: Input) -> Result<Operation> {
-    queue(catalog, request, input, None, None, true)
+    queue(catalog, request, input, None, true)
 }
 
 pub(crate) fn queue_rollback(
@@ -152,7 +149,6 @@ pub(crate) fn queue_rollback(
     parent: &Operation,
     name: &str,
     restore_capture_id: &str,
-    rescue_capture_id: Option<&str>,
     mode: RestoreMode,
 ) -> Result<Operation> {
     let source = parent.expected_incarnation_id.as_deref().ok_or_else(|| invalid("missing rollback source"))?;
@@ -163,26 +159,15 @@ pub(crate) fn queue_rollback(
     {
         return Err(Fault::new("E_FENCE_UNPROVEN", "rollback source execution is not fenced"));
     }
-    if let Some(rescue_capture_id) = rescue_capture_id {
-        let rescue = catalog.require_statepoint(rescue_capture_id)?;
-        if rescue.export.purpose != Purpose::RollbackRescue
-            || rescue.operation_id != parent.operation_id || rescue.phase != "hibernated"
-            || rescue.restore_capture_id.as_deref() != Some(restore_capture_id)
-            || rescue.point.incarnation_id != source.incarnation_id
-        {
-            return Err(Fault::new("E_FENCE_UNPROVEN", "historical rollback rescue changed"));
-        }
-    } else {
-        let cut: bool = catalog.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM managed_fork_batches b JOIN statepoints p ON p.capture_id=b.restore_capture_id
-             JOIN root_refs r ON r.owner_id=b.operation_id AND r.resource_id=p.representation_id
-             WHERE b.operation_id=? AND b.source_incarnation=? AND b.restore_capture_id=? AND b.source_released=1
-               AND b.stage IN ('rollback_target','rollback_activating') AND r.owner_kind='rollback_target' AND r.state='active')",
-            params![parent.operation_id,source.incarnation_id,restore_capture_id], |row| row.get(0),
-        )?;
-        if !cut {
-            return Err(Fault::new("E_FENCE_UNPROVEN", "rollback has no pinned target and fenced source"));
-        }
+    let cut: bool = catalog.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_fork_batches b JOIN statepoints p ON p.capture_id=b.restore_capture_id
+         JOIN root_refs r ON r.owner_id=b.operation_id AND r.resource_id=p.representation_id
+         WHERE b.operation_id=? AND b.source_incarnation=? AND b.restore_capture_id=? AND b.source_released=1
+           AND b.stage IN ('rollback_target','rollback_activating') AND r.owner_kind='rollback_target' AND r.state='active')",
+        params![parent.operation_id,source.incarnation_id,restore_capture_id], |row| row.get(0),
+    )?;
+    if !cut {
+        return Err(Fault::new("E_FENCE_UNPROVEN", "rollback has no pinned target and fenced source"));
     }
     let request = Request {
         protocol: PROTOCOL.into(),
@@ -197,7 +182,7 @@ pub(crate) fn queue_rollback(
                 "{}\0{}\0{}\0{}",
                 parent.request_digest,
                 restore_capture_id,
-                rescue_capture_id.unwrap_or(&source.incarnation_id),
+                source.incarnation_id,
                 mode.as_str(),
             ))
         )),
@@ -218,7 +203,6 @@ pub(crate) fn queue_rollback(
             mode,
             network_id: None,
         },
-        rescue_capture_id,
         Some(&parent.operation_id),
         false,
     )
@@ -228,7 +212,6 @@ fn queue(
     catalog: &mut Catalog,
     request: &Request,
     input: Input,
-    rescue_capture_id: Option<&str>,
     predecessor: Option<&str>,
     migration: bool,
 ) -> Result<Operation> {
@@ -251,12 +234,12 @@ fn queue(
             "target network selection requires an imported backup",
         ));
     }
-    if let Some((capture, mode, rescue)) = catalog.db.query_row(
-        "SELECT capture_id,mode,rescue_capture_id FROM managed_state_restores WHERE operation_id=?",
+    if let Some((capture, mode)) = catalog.db.query_row(
+        "SELECT capture_id,mode FROM managed_state_restores WHERE operation_id=?",
         [id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ).optional()? {
-        if capture != input.capture_id || mode != input.mode.as_str() || rescue.as_deref() != rescue_capture_id {
+        if capture != input.capture_id || mode != input.mode.as_str() {
             return Err(Fault::new("E_IDEMPOTENCY_CONFLICT", "durable restore parameters changed"));
         }
         if imported && !migration {
@@ -279,7 +262,7 @@ fn queue(
     let archived_target = imported
         && !same_machine
         && expected.execution_epoch == 0
-        && rescue_capture_id.is_none()
+        && predecessor.is_none()
         && input.mode == RestoreMode::CloneConflicts;
     if (imported && !archived_target)
         || (!imported
@@ -447,8 +430,8 @@ fn queue(
         }
         tx.execute("INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,spec_json,devices_json,vcpus,memory_mib)
             VALUES(?,?,?,?,?,?,?,?)", params![id,incarnation,namespace,machine.name,machine_json,devices_json,machine.cpus,machine.memory_mib])?;
-        tx.execute("INSERT INTO managed_state_restores(operation_id,capture_id,rescue_capture_id,mode,volume_map_json)
-            VALUES(?,?,?,?,?)", params![id,input.capture_id,rescue_capture_id,input.mode.as_str(),volume_map_json])?;
+        tx.execute("INSERT INTO managed_state_restores(operation_id,capture_id,mode,volume_map_json)
+            VALUES(?,?,?,?)", params![id,input.capture_id,input.mode.as_str(),volume_map_json])?;
         for resource in &roots {
             tx.execute("INSERT OR IGNORE INTO root_refs(owner_kind,owner_id,resource_id,state,revision,created_by_operation)
                 VALUES('operation',?,?,'active',1,?)", params![id,resource,id])?;
@@ -495,12 +478,12 @@ pub(crate) fn plan(catalog: &Catalog, operation: &Operation) -> Result<Option<Re
 }
 
 pub(crate) fn receipt(catalog: &Catalog, op: &Operation) -> Result<Option<Value>> {
-    let Some((capture, rescue, volumes, code, error, representation, manifest)) = catalog.db.query_row(
-        "SELECT r.capture_id,r.rescue_capture_id,r.volume_map_json,r.error_code,r.error_message,p.representation_id,p.manifest_digest
+    let Some((capture, volumes, code, error, representation, manifest)) = catalog.db.query_row(
+        "SELECT r.capture_id,r.volume_map_json,r.error_code,r.error_message,p.representation_id,p.manifest_digest
          FROM managed_state_restores r JOIN statepoints p USING(capture_id) WHERE r.operation_id=?",
         [&op.operation_id],
-        |row| Ok((row.get::<_, String>(0)?,row.get::<_, Option<String>>(1)?,row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,row.get::<_, Option<String>>(4)?,row.get::<_, String>(5)?,row.get::<_, String>(6)?)),
+        |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,row.get::<_, String>(4)?,row.get::<_, String>(5)?)),
     ).optional()? else { return Ok(None) };
     let volume_map: Value = serde_json::from_str(&volumes).map_err(invalid)?;
     let authorization: Option<(String, String)> = catalog
@@ -518,7 +501,7 @@ pub(crate) fn receipt(catalog: &Catalog, op: &Operation) -> Result<Option<Value>
             .as_ref()
             .map_or("preparing", |(phase, _)| phase),
     };
-    let mut value = json!({"stage":stage,"capture_id":capture,"rescue_capture_id":rescue,"representation_id":representation,
+    let mut value = json!({"stage":stage,"capture_id":capture,"representation_id":representation,
         "manifest_digest":manifest,"target_operation_id":op.operation_id,"volume_map":volume_map,"error_code":code,"error":error,
         "activation_decision":authorization.as_ref().map(|(_, decision)| decision)});
     if op.phase == "COMPLETED" {

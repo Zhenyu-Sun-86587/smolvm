@@ -596,7 +596,7 @@ fn fenced_hibernation(
          JOIN executions e ON e.incarnation_id=p.source_incarnation_id
          JOIN network_tap_leases t ON t.incarnation_id=e.incarnation_id
          WHERE o.instance_id=?1 AND e.execution_epoch=?2 AND e.phase='exited' AND p.phase='hibernated'
-           AND json_extract(p.export_json,'$.purpose') IN ('hibernate','rollback_rescue')
+           AND json_extract(p.export_json,'$.purpose') = 'hibernate'
            AND t.attachment_id=?3 AND t.state='retired'
            AND (?4 IS NULL OR (e.incarnation_id=?4 AND o.kind='hibernate')))",
         params![target.instance, epoch, attachment, incarnation],

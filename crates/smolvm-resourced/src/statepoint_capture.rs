@@ -22,8 +22,8 @@ const MAX_RAM_BACKINGS: usize = 512;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
     Checkpoint,
+    #[serde(alias = "rollback_rescue")]
     Hibernate,
-    RollbackRescue,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]

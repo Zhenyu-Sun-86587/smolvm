@@ -21,7 +21,7 @@ pub(crate) fn receipt(c: &Catalog, op: &Operation) -> Result<Option<Value>> {
     let child = target_operation.as_deref().map(|id| c.operation(id)).transpose()?;
     let target_point=target.as_deref().map(|id|c.require_statepoint(id)).transpose()?;
     let represented=target_point.as_ref().or(durable);
-    let cut = target.is_some() && point.is_none()
+    let cut = target.is_some()
         && matches!(stage.as_str(), "rollback_target" | "rollback_activating" | "complete");
     let stopped = if cut {
         c.db.query_row(
@@ -35,12 +35,11 @@ pub(crate) fn receipt(c: &Catalog, op: &Operation) -> Result<Option<Value>> {
     } else { None };
     Ok(Some(json!({
         "stage":stage, "capture_id":target.as_ref().unwrap_or(&capture),
-        "rescue_capture_id":target.as_ref().and(point.as_ref()).map(|_|&capture), "target_operation_id":target_operation,
+        "target_operation_id":target_operation,
         "original_source_disposition":original, "source_released":released,
         "phase":if cut { Some("stopped") } else { point.as_ref().map(|p|p.phase.as_str()) },
         "stopped_execution":stopped,
         "volume_map":child.as_ref().and_then(|op|op.statepoint.as_ref()).and_then(|p|p.get("volume_map")),
-        "rescue_manifest_digest":target.as_ref().and_then(|_|durable).and_then(|p|p.manifest_digest.as_ref()),
         "representation_id":represented.map(|p|&p.point.representation_id),
         "manifest_digest":represented.and_then(|p|p.manifest_digest.as_ref()),
         "error":error.as_ref().or_else(||point.as_ref().and_then(|p|p.error.as_ref()))
@@ -81,19 +80,12 @@ impl Job {
             anchor: Option<&mut crate::kernel_mm_anchor::Prepared>) -> Result<Option<Request>> {
         let op=c.operation(&self.id)?;
         let capture=&self.capture;
-        let purpose=match op.kind.as_str(){
-            "vm_snapshot"=>Purpose::Checkpoint, "hibernate"=>Purpose::Hibernate, "vm_rollback"=>Purpose::RollbackRescue,
-            _=>return Err(Fault::invalid("unexpected durable capture kind"))
-        };
-        let export=Export {capture_id:capture.clone(), representation_id:key(&self.id,"representation",0),
-                           purpose,session:self.session,hold_token:self.token.clone()};
-        let req=request(&op,json!(export));
         if self.stage=="restore_preflight" {
             let target=self.target.as_ref().ok_or_else(||Fault::invalid("missing rollback target"))?;
             let prepare=request(&op,json!({"capture_id":target,"volume_restore_policy":self.mode}));
             let result=points.prepare_restore(c,objects,&prepare)?;
             if result["phase"]=="prepared" {
-                points.require_rollback_target(c,&req,&op,target)?;
+                points.require_rollback_target(c,&prepare,&op,target)?;
                 self.next(c,if self.original=="STANDBY"{"holding"}else{"arming"})?;
             }
             return Ok(None);
@@ -103,10 +95,9 @@ impl Job {
             let mode=if self.mode.as_deref()==Some("exact") {crate::managed_state_restore::RestoreMode::Exact}
                 else {crate::managed_state_restore::RestoreMode::CloneConflicts};
             let template:String=c.db.query_row("SELECT json_extract(template,'$.name') FROM managed_fork_batches WHERE operation_id=?",[&self.id],|r|r.get(0))?;
-            let rescue = c.statepoint(capture)?.map(|_| capture.as_str());
-            let child = match crate::managed_state_restore::queue_rollback(c,&op,&template,target,rescue,mode) {
+            let child = match crate::managed_state_restore::queue_rollback(c,&op,&template,target,mode) {
                 Ok(child) => child,
-                Err(error) if rescue.is_none() && matches!(error.code,
+                Err(error) if matches!(error.code,
                     "E_RESOURCE_LIMIT" | "E_RESOURCE_PRESSURE" | "E_VOLUME_GENERATION_MISMATCH"
                     | "E_STATEPOINT_CORRUPT" | "E_RESOURCE_UNAVAILABLE" | "E_NO_SPACE") => {
                     let tx = c.db.transaction()?;
@@ -135,9 +126,7 @@ impl Job {
             return Ok(None);
         }
         let cancel:bool=c.db.query_row("SELECT cancel_requested FROM managed_fork_batches WHERE operation_id=?",[&self.id],|r|r.get(0))?;
-        if self.stage == "cold_hold" || self.stage == "exporting"
-            && c.statepoint(capture)?.is_none() && crate::machine_migration::cold_source_operation(c, &self.id)?
-        {
+        if crate::machine_migration::cold_source_operation(c, &self.id)? {
             if cancel {
                 let inc = op.expected_incarnation_id.as_deref().ok_or_else(|| Fault::invalid("missing cold source"))?;
                 let endpoint = crate::native_control::Endpoint::load(&c.db, inc, boot)?;
@@ -159,7 +148,7 @@ impl Job {
         let incarnation=op.expected_incarnation_id.as_deref().ok_or_else(||Fault::invalid("missing capture source"))?;
         let source=c.execution(incarnation)?;
         let mut record=c.statepoint(capture)?;
-        if op.kind == "vm_rollback" && record.is_none() {
+        if op.kind == "vm_rollback" {
             let target = self.target.as_deref().ok_or_else(|| Fault::invalid("missing rollback target"))?;
             let prepare = request(&op, json!({"capture_id":target,"volume_restore_policy":self.mode}));
             if points.prepare_restore(c, objects, &prepare)?["phase"] == "prepared" {
@@ -176,6 +165,13 @@ impl Job {
             }
             return Ok(None);
         }
+        let purpose=match op.kind.as_str(){
+            "vm_snapshot"=>Purpose::Checkpoint, "hibernate"=>Purpose::Hibernate,
+            _=>return Err(Fault::invalid("unexpected durable capture kind"))
+        };
+        let export=Export {capture_id:capture.clone(), representation_id:key(&self.id,"representation",0),
+                           purpose,session:self.session,hold_token:self.token.clone()};
+        let req=request(&op,json!(export));
         if record.as_ref().is_none_or(|p|p.phase=="exporting") {
             if self.kernel && self.stage == "exporting" && !points.export_in_progress(capture) {
                 let expired: bool = c.db.query_row(
@@ -211,12 +207,7 @@ impl Job {
                 if crate::machine_migration::source_operation(c, &op.operation_id)? {
                     return Ok(None);
                 }
-                if let Some(target)=&self.target {
-                    let preflight=request(&op,json!({"capture_id":target,"volume_restore_policy":self.mode}));
-                    if points.prepare_restore(c,objects,&preflight)?["phase"]!="prepared" {return Ok(None)}
-                }
-                return Ok(Some(request(&op,json!({"capture_id":capture,"expected_revision":record.revision,
-                                                  "restore_capture_id":self.target}))));
+                return Ok(Some(request(&op,json!({"capture_id":capture,"expected_revision":record.revision}))));
             }
             _ => (),
         }

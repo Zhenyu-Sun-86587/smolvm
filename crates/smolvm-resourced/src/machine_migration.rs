@@ -223,7 +223,10 @@ fn native_id(id: &str, side: &str) -> String {
 
 fn proof_payload(receipt: &Value) -> Result<String> {
     let mut body = receipt.clone();
-    body.as_object_mut().ok_or_else(|| Fault::invalid("migration receipt must be an object"))?.remove("proof");
+    let fields = body.as_object_mut().ok_or_else(|| Fault::invalid("migration receipt must be an object"))?;
+    fields.remove("proof");
+    // All scope fields are derived from the checked ticket, side and result.
+    fields.remove("proof_scope");
     Ok(digest(encode(body)?.as_bytes()))
 }
 
@@ -1080,7 +1083,10 @@ fn hold_source(
         [&op.operation_id],
         |row| row.get(0),
     )?;
-    if stage == "cold_hold" {
+    if input.ticket().mode == "cold" {
+        if stage != "cold_hold" {
+            return Err(pending("source is still entering the disk-only capture boundary"));
+        }
         let (session, token) = source_hold_scope(catalog, &op.operation_id)?;
         let endpoint = crate::native_control::Endpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
         require_held_reply(&endpoint.command(&format!("CAPTURE_QUERY {session} {token}"))?, session, &token, false)?;
@@ -2149,7 +2155,7 @@ fn source_fence(
                 "tap_gate":transfer.as_ref().map(|_|"retired"),"overlay_fence":overlay_fence}}),
         );
     }
-    if input.ticket().mode == "cold" && hold["capture_id"].is_null() {
+    if input.ticket().mode == "cold" {
         let (execution, plan) = source_plan(catalog, input)?;
         let (session, token) = source_hold_scope(catalog, &input.op())?;
         let details: HeldDetails = serde_json::from_value(hold["details"].clone())
@@ -2529,6 +2535,35 @@ fn abort_target_tap(catalog: &Catalog, network: &mut NetworkRuntime, input: &Inp
 }
 
 impl crate::worker::Worker {
+    fn cold_migration_source_exited(&mut self, input: &Input) -> Result<bool> {
+        let source = &input.ticket().source;
+        if input.ticket().mode != "cold" || source.execution.incarnation_id.is_none() {
+            return Ok(false);
+        }
+        let native = input.native(source.execution.clone(), json!({}));
+        let execution = self.scoped_execution(&native)?;
+        if !self.exit_observed(&execution)? {
+            return Ok(false);
+        }
+        let incarnation = execution.incarnation_id.clone();
+        self.finalize_scoped_execution(execution)?;
+        let fenced: bool = self.catalog.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instance_bindings b JOIN executions e
+                ON e.instance_id=b.instance_id AND e.route_id=b.route_id AND e.execution_epoch=b.execution_epoch
+                WHERE e.incarnation_id=?1 AND e.execution_epoch=?2 AND e.bundle_digest=?3
+                    AND e.phase='exited' AND b.incarnation_id IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM writer_reservations WHERE incarnation_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM writer_grants WHERE incarnation_id=?1 AND state<>'released')
+            AND NOT EXISTS(SELECT 1 FROM network_tap_leases WHERE incarnation_id=?1 AND state<>'retired')",
+            params![incarnation, source.execution.execution_epoch, source.bundle_digest],
+            |row| row.get(0),
+        )?;
+        if !fenced {
+            return Err(crate::grants::fence_unproven("cold migration source exit still has unsettled authority"));
+        }
+        Ok(true)
+    }
+
     pub(crate) fn machine_migration(
         &mut self,
         request: &Request,
@@ -2539,6 +2574,9 @@ impl crate::worker::Worker {
         let step = input.request.step.as_str();
         if !matches!(step, "prepare_target" | "prewarm_target") && !descriptors.is_empty() {
             return Err(Fault::invalid("unexpected migration transfer descriptor"));
+        }
+        if matches!(step, "hold_source" | "fence_source") && self.cold_migration_source_exited(&input)? {
+            return Err(Fault::new("E_MIGRATION_COLD_SOURCE_EXITED", "cold migration source exited before the owner decision"));
         }
         if state(&self.catalog, &input)?.is_none() {
             if !matches!(
@@ -2892,6 +2930,10 @@ impl crate::worker::Worker {
                 self.abort_source_precopy_if_any(Some(&input.ticket().id));
                 abort_receipt(&input)?;
                 self.statepoints.take_migration_cut(&input.op());
+                if self.cold_migration_source_exited(&input)? {
+                    return remember(&mut self.catalog, &input, "resumed",
+                        json!({"details":{"stopped_execution":execution_json(&input.ticket().source.execution)}}));
+                }
                 self.catalog.db.execute(
                     "UPDATE machine_migrations SET state='resuming' WHERE migration_id=?",
                     [&input.ticket().id],
@@ -2954,10 +2996,7 @@ impl crate::worker::Worker {
                     finish_stopped_source(&mut self.catalog, &self.objects, &input)?;
                     return remember(&mut self.catalog, &input, "complete", json!({}));
                 }
-                let disk_only = input.ticket().mode == "cold"
-                    && previous(&self.catalog, &input, "hold_source")?
-                        .is_some_and(|hold| hold["capture_id"].is_null());
-                if disk_only {
+                if input.ticket().mode == "cold" {
                     let operation = self.catalog.operation(&input.op())?;
                     if operation.phase == "NEW" {
                         let native = input.native(input.endpoint().execution.clone(), json!({}));
@@ -2985,7 +3024,7 @@ impl crate::worker::Worker {
                 }
                 let mut record = source_point(&self.catalog, &input)?;
                 if record.phase == "durable" {
-                    record = self.catalog.statepoint_stop(&record, None)?;
+                    record = self.catalog.statepoint_stop(&record)?;
                 }
                 if record.phase == "stop_committed" {
                     record = self.drive_statepoint_stop(record)?;

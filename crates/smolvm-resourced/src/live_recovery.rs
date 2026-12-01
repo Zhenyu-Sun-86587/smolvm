@@ -211,13 +211,13 @@ impl Worker {
     }
 
     fn recover_reader(&mut self, execution: &Execution, lease: &LeaseRecord) -> Result<()> {
-        let capture: Option<String> = self.catalog.db.query_row(
-            "SELECT capture_id FROM statepoint_restore_leases WHERE lease_id=?",
+        let durable: Option<(String, Option<String>)> = self.catalog.db.query_row(
+            "SELECT capture_id,reader_identity FROM statepoint_restore_leases WHERE lease_id=?",
             [&lease.lease_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        if let Some(capture) = capture {
-            return self.recover_statepoint_reader(execution, lease, &capture);
+        if let Some((capture, identity)) = durable {
+            return self.recover_statepoint_reader(execution, lease, &capture, identity.as_deref());
         }
         if self.catalog.has_managed_block(&lease.resource_id)? {
             return self.recover_block_reader(execution, lease);
