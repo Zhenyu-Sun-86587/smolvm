@@ -149,7 +149,7 @@ impl StatePoints {
         &self, catalog: &Catalog, objects: &File, operation_id: &str, record: &Record,
     ) -> Result<Option<(Materialized, BTreeMap<String, File>)>> {
         let row: Option<(String, Option<String>)> = catalog.db.query_row(
-            "SELECT m.migration_id,json_extract(i.result,'$.seal') FROM machine_migrations m
+            "SELECT m.migration_id,json_extract(i.result,'$.disks') FROM machine_migrations m
              LEFT JOIN machine_migration_receipts i ON i.migration_id=m.migration_id AND i.step='target_image'
                  AND json_extract(i.result,'$.capture_id')=? AND json_extract(i.result,'$.manifest_digest')=?
              WHERE m.side='target' AND m.native_operation_id=?",
@@ -157,7 +157,7 @@ impl StatePoints {
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
         let Some((id, sealed)) = row else { return Ok(None) };
-        let seal: statepoint_store::IncomingSeal = serde_json::from_str(
+        let stamps: BTreeMap<String, statepoint_store::DiskStamp> = serde_json::from_str(
             sealed.as_deref().ok_or_else(|| integrity(io::Error::other("prepared migration image is missing")))?,
         ).map_err(|err| integrity(err.into()))?;
         let pinned = catalog.exists(
@@ -176,17 +176,18 @@ impl StatePoints {
         }
         let disks = statepoint_capture::open_disks(catalog, objects, &record.point.disk_generations)
             .map_err(statepoint_backing_fault)?;
-        if statepoint_store::disk_stamps(&disks).map_err(host_io)? != seal.disks {
+        if statepoint_store::disk_stamps(&disks).map_err(host_io)? != stamps {
             eprintln!("resourced incoming StatePoint disk stamp changed capture={}", record.point.capture_id);
             return Err(integrity(io::Error::other("a verified migration disk changed")));
         }
-        let (checkpoint, ram) = statepoint_store::incoming_files(&statepoint_store::incoming_path(&self.directory, &id))
-            .map_err(integrity)?;
-        if statepoint_store::file_stamp(&checkpoint).map_err(integrity)? != seal.checkpoint
-            || statepoint_store::file_stamp(&ram).map_err(integrity)? != seal.ram {
-            return Err(integrity(io::Error::other("the prepared migration CPU or RAM inode changed")));
+        let manifest = statepoint_store::read(&self.directory, &record.point,
+            &catalog.operation(&record.operation_id)?.bundle_digest, &record.operation_id).map_err(integrity)?;
+        let digest = manifest.digest().map_err(integrity)?;
+        if record.manifest_digest.as_ref() != Some(&digest) {
+            return Err(integrity(io::Error::other("the prepared migration image differs from its receipt")));
         }
-        Ok(Some(((record.manifest_digest.clone().unwrap(), checkpoint, ram), disks)))
+        let (checkpoint, ram) = statepoint_store::local_migration_assets(&self.directory, &manifest).map_err(integrity)?;
+        Ok(Some(((digest, checkpoint, ram), disks)))
     }
 
     pub fn begin(

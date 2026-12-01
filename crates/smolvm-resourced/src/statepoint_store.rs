@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 const MANIFEST: &str = "CaptureManifest.json";
@@ -156,6 +156,8 @@ pub(crate) struct Manifest {
     chunk_index_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_memory: Option<DiskStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration_source: Option<String>,
     disk_assets: Vec<DiskAsset>,
 }
 
@@ -532,6 +534,7 @@ pub(crate) fn write_capture(
         closure_digest: digest(&serde_json::to_vec(&point)?),
         chunk_index_digest,
         local_memory,
+        migration_source: None,
         encoding: encoding.into(),
         durability: "durable".into(),
         disk_assets,
@@ -682,6 +685,7 @@ pub(crate) fn portable(
     let mut portable = manifest.clone();
     portable.encoding = PORTABLE.into();
     portable.local_memory = None;
+    portable.migration_source = None;
     portable.chunk_index_digest = store::index_digest(stage.path())?;
     cancel.check()?;
     // Readers of a committed backup may reuse this conversion after reboot.
@@ -716,8 +720,10 @@ pub(crate) fn read(
         ));
     }
     let valid = match (manifest.encoding.as_str(), &manifest.local_memory) {
-        (PORTABLE, None) => manifest.chunk_index_digest == store::index_digest(&artifact)?,
+        (PORTABLE, None) => manifest.migration_source.is_none()
+            && manifest.chunk_index_digest == store::index_digest(&artifact)?,
         (LOCAL, Some(stamp)) => manifest.chunk_index_digest == digest(&serde_json::to_vec(stamp)?)
+            && manifest.migration_source.as_deref().is_none_or(crate::ipc::valid_digest)
             && local_ram(directory, &manifest)?.is_some(),
         _ => false,
     };
@@ -783,39 +789,31 @@ pub(crate) fn verify_retained_ram(
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IncomingSeal {
-    pub(crate) checkpoint: DiskStamp,
-    pub(crate) ram: DiskStamp,
-    pub(crate) disks: BTreeMap<String, DiskStamp>,
-}
-
-pub(crate) fn incoming_path(points: &Path, migration: &str) -> PathBuf {
-    points.join(".incoming").join(migration)
-}
-
-pub(crate) fn retire_incoming(points: &Path, migration: &str) -> io::Result<()> {
-    match fs::remove_dir_all(incoming_path(points, migration)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub(crate) fn incoming_files(path: &Path) -> io::Result<(File, File)> {
-    let open = |name| OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path.join(name));
-    Ok((open(CHECKPOINT)?, open(MEMORY)?))
+pub(crate) fn local_migration_assets(directory: &Path, manifest: &Manifest) -> io::Result<(File, File)> {
+    let memory = local_ram(directory, manifest)?.filter(|_| manifest.migration_source.is_some())
+        .ok_or_else(|| invalid("missing verified migration RAM"))?;
+    Ok((local_checkpoint(directory, manifest)?, memory))
 }
 
 pub(crate) fn finish_migration_import(
     directory: &Path,
-    manifest: &Manifest,
-    disks: BTreeMap<String, DiskStamp>,
-    destination: &Path,
-    ram: impl FnOnce(&ChunkedFile, &Path) -> crate::ipc::Result<()>,
-) -> crate::ipc::Result<IncomingSeal> {
+    staging: &Path,
+    mut manifest: Manifest,
+    apply_ram: impl FnOnce(&ChunkedFile, &Path) -> crate::ipc::Result<()>,
+) -> crate::ipc::Result<Manifest> {
     let invalid_import = |error: io::Error| crate::ipc::Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
-    let artifact = directory.join(&manifest.statepoint.representation_id);
+    let origin = manifest.digest().map_err(invalid_import)?;
+    match read(directory, &manifest.statepoint, &manifest.required_bundle, &manifest.commit_id) {
+        Ok(existing) if existing.migration_source.as_ref() == Some(&origin) => {
+            local_migration_assets(directory, &existing).map_err(invalid_import)?;
+            File::open(directory).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
+            return Ok(existing);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(invalid_import(invalid("the existing target image differs from the source capture"))),
+    }
+    let representation = &manifest.statepoint.representation_id;
+    let artifact = staging.join(representation);
     let image = ChunkedFile::open(&artifact, MEMORY).map_err(invalid_import)?;
     if image.bundle() != manifest.required_bundle || image.size() != manifest.statepoint.memory_bytes().map_err(invalid_import)? {
         return Err(invalid_import(invalid("incoming RAM layout differs from StatePoint")));
@@ -834,23 +832,21 @@ pub(crate) fn finish_migration_import(
         }
     }
     manifest.statepoint.validate_checkpoint(&bytes).map_err(invalid_import)?;
-    let parent = destination.parent().unwrap();
-    fs::create_dir_all(parent).map_err(invalid_import)?;
-    let stage = tempfile::tempdir_in(parent).map_err(invalid_import)?;
+    let mounts = crate::saved_files::portable_mounts(staging, representation, &manifest).map_err(invalid_import)?;
+    let stage = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory).map_err(invalid_import)?;
     let mut checkpoint = OpenOptions::new().write(true).create_new(true).mode(0o400)
         .open(stage.path().join(CHECKPOINT)).map_err(invalid_import)?;
     checkpoint.write_all(&bytes).and_then(|()| checkpoint.sync_all()).map_err(invalid_import)?;
-    ram(&image, &stage.path().join(MEMORY))?;
-    let (checkpoint, ram) = incoming_files(stage.path()).map_err(invalid_import)?;
-    let seal = IncomingSeal {
-        checkpoint: file_stamp(&checkpoint).map_err(invalid_import)?,
-        ram: file_stamp(&ram).map_err(invalid_import)?,
-        disks,
-    };
-    File::open(stage.path()).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
-    fs::rename(stage.path(), destination).map_err(invalid_import)?;
-    File::open(parent).and_then(|dir| dir.sync_all()).map_err(invalid_import)?;
-    Ok(seal)
+    let ram_path = stage.path().join(MEMORY);
+    apply_ram(&image, &ram_path)?;
+    let file = open_immutable(&ram_path, image.size()).map_err(invalid_import)?;
+    let stamp = file_stamp(&file).map_err(invalid_import)?;
+    manifest.chunk_index_digest = digest(&serde_json::to_vec(&stamp).map_err(|err| invalid_import(err.into()))?);
+    manifest.local_memory = Some(stamp);
+    manifest.migration_source = Some(origin);
+    manifest.encoding = LOCAL.into();
+    publish_manifest(directory, stage.path(), &manifest, mounts).map_err(invalid_import)?;
+    Ok(manifest)
 }
 
 pub(crate) fn materialize_in(
@@ -1000,6 +996,24 @@ mod tests {
         bytes.clear();
         restored.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, ram);
+
+        let target = tempfile::tempdir().unwrap();
+        let prepared = target.path().join("prepared");
+        fs::copy(&local_path, &prepared).unwrap();
+        let inode = fs::metadata(&prepared).unwrap().ino();
+        let received = finish_migration_import(target.path(), &cached, converted.clone(), |index, destination| {
+            assert_eq!(index.size(), ram.len() as u64);
+            fs::rename(&prepared, destination).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(received.migration_source, Some(converted.digest().unwrap()));
+        assert!(!target.path().join("sparse/objects").exists());
+        let (_, received_ram) = local_migration_assets(target.path(), &received).unwrap();
+        assert_eq!(received_ram.metadata().unwrap().ino(), inode);
+        let replay = finish_migration_import(target.path(), &cached, converted, |_, _| {
+            panic!("replay must reuse the prepared RAM")
+        }).unwrap();
+        assert_eq!(received, replay);
 
         fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(local_ram(temp.path(), &local).is_err());

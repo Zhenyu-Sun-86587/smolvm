@@ -6,14 +6,14 @@ use crate::bulk_work::{self, Cancel, Job};
 use crate::catalog::Catalog;
 use crate::machine_migration::precopy::TargetPrecopyStore;
 use crate::ipc::{Fault, Request, Result, sha256_digest, valid_digest, valid_id};
-use crate::statepoint_store::{self, DiskStamp, IncomingSeal};
+use crate::statepoint_store::{self, DiskStamp};
 use crate::verified_digests::{self, VerifiedDigest};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -286,7 +286,7 @@ struct Cleaning {
 struct Prepared {
     objects: Vec<BlockObject>,
     verified_to_record: Vec<VerifiedDigest>,
-    capture: Option<(Manifest, IncomingSeal)>,
+    capture: Option<(Manifest, BTreeMap<String, DiskStamp>)>,
 }
 
 struct Plan {
@@ -302,7 +302,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn execute(self, cancel: &Cancel) -> Result<Prepared> {
+    fn execute(mut self, cancel: &Cancel) -> Result<Prepared> {
         let mut verified_to_record = Vec::new();
         let mut disks = BTreeMap::new();
         for object in &self.existing {
@@ -358,12 +358,13 @@ impl Plan {
         let mut point_moved = false;
         let capture = if let Some(migration) = &self.migration {
             let (verified, moved) = publish_capture(
-                &self.archive, &self.manifest, &migration.points, disks, cancel, &migration.migration_id,
+                &self.archive, &self.manifest, &migration.points,
                 |ram, destination| self.precopy.as_ref().ok_or_else(|| invalid("target RAM store is missing"))?
                     .finish_ram(&migration.migration_id, ram, cancel, destination),
             )?;
             point_moved = moved;
-            Some((self.manifest, verified))
+            self.manifest.captures[0].manifest_digest = verified;
+            Some((self.manifest, disks))
         } else {
             None
         };
@@ -606,13 +607,13 @@ fn publish(
         blocks::publish_block_record(&tx, op, object)?;
     }
     bulk_work::hold_immutable(&tx, KIND, &input.import_id, op, &input.generation_ids)?;
-    if let Some((manifest, seal)) = &prepared.capture {
+    if let Some((manifest, disks)) = &prepared.capture {
         let capture = &manifest.captures[0];
         crate::backup_import::capture(&tx, manifest, capture)?;
         tx.execute(
             "INSERT INTO machine_migration_receipts VALUES(?,'target_image',?)",
             params![input.import_id, json!({
-                "capture_id":capture.point.capture_id, "manifest_digest":capture.manifest_digest, "seal":seal,
+                "capture_id":capture.point.capture_id, "manifest_digest":capture.manifest_digest, "disks":disks,
             }).to_string()],
         )?;
         // The captured frame is a migration staging root, owned by this attempt.
@@ -930,20 +931,16 @@ impl Actor {
 fn publish_capture(
     archive: &Archive,
     manifest: &Manifest,
-    points: &std::path::Path,
-    disks: BTreeMap<String, DiskStamp>,
-    cancel: &Cancel,
-    migration: &str,
+    points: &Path,
     ram: impl FnOnce(&smolvm_checkpoint::store::ChunkedFile, &Path) -> Result<()>,
-) -> Result<(IncomingSeal, bool)> {
+) -> Result<(String, bool)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
     let received = archive.received.as_ref().ok_or_else(|| invalid("live migration requires a verified stream"))?;
     let destination = points.join(representation);
     let existing = destination.exists();
     let arriving = received.path().join("statepoints");
-    let root = if existing { points } else { &arriving };
-    let stored = statepoint_store::read(root, &item.point, &manifest.bundle_digest, &item.commit_id)
+    let stored = statepoint_store::read(&arriving, &item.point, &manifest.bundle_digest, &item.commit_id)
         .map_err(invalid)?;
     if stored.is_local() || stored.digest().map_err(invalid)? != item.manifest_digest {
         return Err(invalid("imported capture does not match the final StatePoint digest"));
@@ -955,21 +952,13 @@ fn publish_capture(
         return Err(invalid("StatePoint disk digests differ from the migration closure"));
     }
     let start = Instant::now();
-    let destination_ram = statepoint_store::incoming_path(points, migration);
-    let seal = statepoint_store::finish_migration_import(root, &stored, disks, &destination_ram, ram)?;
+    let local = statepoint_store::finish_migration_import(points, &arriving, stored, ram)?;
     eprintln!(
         "resourced statepoint incoming delta capture={} stage=import duration_us={} disk_bytes={} ram_bytes={} unix_ms={}",
         item.point.capture_id, start.elapsed().as_micros(),
-        stored.disk_hash_bytes(), item.point.memory_bytes().map_err(invalid)?, crate::boot_environment::wall_ms(),
+        local.disk_hash_bytes(), item.point.memory_bytes().map_err(invalid)?, crate::boot_environment::wall_ms(),
     );
-    cancel.check().map_err(invalid)?;
-    if !existing {
-        let from = arriving.join(representation);
-        backup_closure::sync_directories(&from).map_err(invalid)?;
-        fs::rename(from, &destination).map_err(invalid)?;
-        File::open(points).and_then(|file| file.sync_all()).map_err(invalid)?;
-    }
-    Ok((seal, !existing))
+    Ok((local.digest().map_err(invalid)?, !existing))
 }
 
 impl Actor {

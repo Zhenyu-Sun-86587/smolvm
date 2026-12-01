@@ -1479,7 +1479,9 @@ impl Catalog {
             "SELECT r.rowid,r.resource_id,r.revision,r.state='available' FROM resources r
              WHERE r.rowid>? AND (r.state='deleting' OR (r.state='available'
                 AND EXISTS(SELECT 1 FROM root_refs p WHERE p.resource_id=r.resource_id
-                  AND p.owner_kind IN ('statepoint_checkpoint','statepoint_hibernate') AND p.state='dropped')
+                  AND p.state='dropped' AND (p.owner_kind IN ('statepoint_checkpoint','statepoint_hibernate')
+                    OR (p.owner_kind='disk_closure_import' AND EXISTS(
+                        SELECT 1 FROM statepoints s WHERE s.representation_id=r.resource_id))))
                 AND NOT EXISTS(SELECT 1 FROM root_refs p WHERE p.resource_id=r.resource_id AND p.state='active')
                 AND NOT EXISTS(SELECT 1 FROM resource_edges e WHERE e.child_resource_id=r.resource_id)
                 AND NOT EXISTS(SELECT 1 FROM fd_leases l WHERE l.resource_id=r.resource_id AND l.state<>'released')

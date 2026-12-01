@@ -2883,8 +2883,6 @@ impl crate::worker::Worker {
                     return Err(crate::bulk_work::deferred());
                 }
                 self.precopy_target.remove(&input.ticket().id);
-                crate::statepoint_store::retire_incoming(self.statepoints.directory(), &input.ticket().id)
-                    .map_err(Fault::host_io)?;
                 seal_aborted_target_heads(&mut self.catalog, &self.objects, &input)?;
                 release_import(
                     &mut self.catalog,
@@ -3033,8 +3031,6 @@ impl crate::worker::Worker {
                 )?;
                 record_decision(&self.catalog, &input, decision.as_deref())?;
                 self.precopy_target.remove(&input.ticket().id);
-                crate::statepoint_store::retire_incoming(self.statepoints.directory(), &input.ticket().id)
-                    .map_err(Fault::host_io)?;
                 release_import(
                     &mut self.catalog,
                     &mut self.closure_imports,
