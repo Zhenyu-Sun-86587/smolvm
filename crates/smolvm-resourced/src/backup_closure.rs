@@ -235,8 +235,12 @@ impl LiveCut {
             LIVE_CUT_SCHEMA, self.migration_id, point.required_bundle.clone(), self.reader, point.statepoint.disk_generations.clone(),
         );
         enumerate(staging, Path::new(representation), 0, &mut closure.members, &cancel)?;
+        let prefix = format!("statepoints/{representation}/");
+        closure.members.retain(|name, _| {
+            name.strip_prefix(&prefix).is_some_and(statepoint_store::is_transfer_asset)
+        });
         let mut digests = Some(digest_members(
-            &File::open(staging)?, &format!("statepoints/{representation}/"), &closure.members, &cancel,
+            &File::open(staging)?, &prefix, &closure.members, &cancel,
         )?);
         for (id, hash, bytes) in point.disk_hashes() {
             let spec = self.blocks.remove(id).ok_or_else(|| io::Error::other("verified disk is outside the Live cut"))?;

@@ -1110,6 +1110,14 @@ mod tests {
         assert_eq!(closure.captures[0].point, point);
         assert_eq!(closure.captures[0].manifest_digest, manifest.digest().unwrap());
         assert!(closure.captures[0].origin.is_some());
+        let source = File::open(root.path()).unwrap();
+        assert!(root.path().join("image/.capture-owner").is_file());
+        for (name, length) in &closure.members {
+            let path = name.strip_prefix("statepoints/image/").unwrap();
+            assert!(is_transfer_asset(path), "{name}");
+            let member = crate::backup_closure::open_member(&source, &format!("image/{path}")).unwrap();
+            assert_eq!(member.metadata().unwrap().len(), *length);
+        }
         let decoded: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         let native = decoded["closure"].as_str().unwrap();
         assert_eq!(inner, digest(native.as_bytes()));
