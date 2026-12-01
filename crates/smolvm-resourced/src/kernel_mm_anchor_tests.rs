@@ -299,6 +299,8 @@ fn recovery_hides_unregistered_target_and_fences_its_exact_process_claim() {
             FROM runtime_bundles;
          INSERT INTO managed_fork_children (batch_id,ordinal,name,instance_id,operation_id,prior_epoch)
             VALUES('op',0,'target','target-vm','target',0);
+         INSERT INTO instance_bindings(route_id,instance_id,execution_epoch,active_operation_id)
+            VALUES('deep','target-vm',0,'target');
          INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,spec_json,devices_json,vcpus,memory_mib)
             VALUES('target','target-inc','0123456789abcdef0123456789abcdef','target',
                 '{"name":"target","boot_profile":"system","cpus":1,"memory_mib":64,"disks":[],"init":"/init"}', '[]',1,64);"#,
@@ -318,9 +320,14 @@ fn recovery_hides_unregistered_target_and_fences_its_exact_process_claim() {
     assert_eq!(catalog.complete_recovery("second").unwrap_err().code, "E_RECOVERING");
     catalog.db.execute("UPDATE operations SET phase='ABORTED' WHERE operation_id='unrelated'", []).unwrap();
     assert_eq!(catalog.complete_recovery("second").unwrap()["state"], "ready");
-    assert_eq!(pending(&catalog, serve, &bundle).unwrap().len(), 1);
+    assert!(pending(&catalog, serve, &bundle).unwrap().is_empty());
     old.exit();
     assert!(live_claim(&catalog, "target").unwrap().is_none());
+    let launches = pending(&catalog, serve, &bundle).unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].plan.launch.operation_id, "target");
+    assert_eq!(launches[0].current.execution_epoch, 0);
+    assert!(launches[0].current.incarnation_id.is_none());
     claim(&catalog, "target", "boot-a", next.pid(), next_start).unwrap();
     assert_eq!(live_claim(&catalog, "target").unwrap(), Some((next.pid(), next_start)));
 
@@ -332,9 +339,13 @@ fn recovery_hides_unregistered_target_and_fences_its_exact_process_claim() {
          VALUES('target-inc','deep','target-vm',1,?,'boot-a',?,?,20101,'registered','target')",
         params![bundle, next.pid(), next_start],
     ).unwrap();
+    catalog.db.execute("UPDATE instance_bindings SET incarnation_id='target-inc',execution_epoch=1
+        WHERE route_id='deep' AND instance_id='target-vm'", []).unwrap();
     drop(catalog);
     let catalog = Catalog::open(&path, "boot-a", "third").unwrap();
-    assert_eq!(pending(&catalog, serve, &bundle).unwrap().len(), 1);
+    let launches = pending(&catalog, serve, &bundle).unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].current, launches[0].plan.launch.execution);
 }
 
 #[test]
