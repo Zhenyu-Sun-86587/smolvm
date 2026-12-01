@@ -84,6 +84,23 @@ impl Changes {
     pub(crate) fn take(&self) -> Keys { std::mem::take(&mut *self.0.lock().unwrap()) }
 }
 
+/// Only committed request and terminal operation rows can unblock a waiting access.
+pub(crate) fn waking_instances(catalog: &Catalog, keys: &Keys) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for &(index, row) in keys {
+        let sql = match index.map(|i| DEPENDENTS[i].0) {
+            Some("lifecycle_protections") => "SELECT instance_id FROM lifecycle_protections WHERE rowid=? AND kind='wake' AND state='pending'",
+            Some("operations") => "SELECT o.instance_id FROM operations o WHERE o.rowid=? AND o.phase IN ('COMPLETED','ABORTED')
+                AND EXISTS (SELECT 1 FROM lifecycle_protections p WHERE p.instance_id=o.instance_id AND p.kind='wake' AND p.state='pending')",
+            _ => continue,
+        };
+        if let Some(id) = catalog.db.prepare_cached(sql)?.query_row([row], |r| r.get(0)).optional()? {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
 struct Waiter {
     socket: Socket,
     request_id: String,

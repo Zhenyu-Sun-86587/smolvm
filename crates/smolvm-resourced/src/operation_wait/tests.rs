@@ -206,3 +206,33 @@ fn bucket_attempt_wakes_only_its_migration_after_commit() {
     );
     assert!(waiters.0.is_empty());
 }
+
+#[test]
+fn wake_dispatch_resolves_only_committed_demand_on_the_affected_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(&dir.path().join("catalog"), "boot", "test").unwrap();
+    let db = &mut catalog.db;
+    db.execute_batch("INSERT INTO runtime_bundles VALUES('bundle','bin',1);
+        INSERT INTO lifecycle_policies(instance_id,bundle_digest,revision,policy_json) VALUES
+            ('vm','bundle',1,'{}'), ('other','bundle',1,'{}');
+        INSERT INTO operations VALUES
+            ('restore','vm_restore','d','deep','vm','bundle',1,NULL,'NEW','NONE',1),
+            ('unrelated','vm_restore','d','deep','other','bundle',1,NULL,'NEW','NONE',1);").unwrap();
+    let changes = Changes::install(db).unwrap();
+    let insert = "INSERT INTO lifecycle_protections(instance_id,id,kind,principal,epoch,revision,state,reason)
+        VALUES('vm','access','wake','user',1,1,'pending','test')";
+    let tx = db.transaction().unwrap();
+    tx.execute(insert, []).unwrap();
+    tx.rollback().unwrap();
+    assert!(waking_instances(&catalog, &changes.take()).unwrap().is_empty());
+
+    catalog.db.execute(insert, []).unwrap();
+    let expected = HashSet::from(["vm".to_owned()]);
+    assert_eq!(waking_instances(&catalog, &changes.take()).unwrap(), expected);
+    catalog.db.execute("UPDATE operations SET phase='COMPLETED' WHERE operation_id='unrelated'", []).unwrap();
+    assert!(waking_instances(&catalog, &changes.take()).unwrap().is_empty());
+    catalog.db.execute("UPDATE operations SET phase='ABORTED' WHERE operation_id='restore'", []).unwrap();
+    assert_eq!(waking_instances(&catalog, &changes.take()).unwrap(), expected);
+    catalog.db.execute("UPDATE lifecycle_protections SET state='released'", []).unwrap();
+    assert!(waking_instances(&catalog, &changes.take()).unwrap().is_empty());
+}

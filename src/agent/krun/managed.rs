@@ -39,6 +39,10 @@ type Toggle = unsafe extern "C" fn(u32, bool) -> i32;
 type Config = unsafe extern "C" fn(u32, *const u8, usize) -> i32;
 
 impl KrunFunctions {
+    unsafe fn managed_symbol<T>(&self, name: &[u8]) -> Result<libloading::Symbol<'_, T>, String> {
+        unsafe { self._handle.get(name) }.map_err(|e| e.to_string())
+    }
+
     pub(crate) fn supports_managed_storage_floor(&self) -> bool {
         unsafe { self._handle.get::<SetStorageFloor>(b"krun_set_managed_storage_floor_v1\0").is_ok() }
     }
@@ -103,16 +107,6 @@ impl KrunFunctions {
             });
             chains.push(layers);
         }
-        let check = |step: &str, result: i32| {
-            if result == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{step} returned {result}: {}",
-                    self.last_error_message().unwrap_or_default()
-                ))
-            }
-        };
         let cpath = CString::new(control.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         let mut args = plan
             .machine
@@ -171,57 +165,42 @@ impl KrunFunctions {
         // Strings, layer arrays and descriptors outlive the entire attach call, which
         // duplicates the FDs. No filename is substituted for a Worker grant.
         unsafe {
-            let attach = self
-                ._handle
-                .get::<Attach>(b"krun_attach_block_set_v1\0")
-                .map_err(|e| e.to_string())?;
-            let mount = self
-                ._handle
-                .get::<Mount>(b"krun_set_root_disk_remount\0")
-                .map_err(|e| e.to_string())?;
-            let kernel_console = self
-                ._handle
-                .get::<Text>(b"krun_set_kernel_console\0")
-                .map_err(|e| e.to_string())?;
-            let irq = self
-                ._handle
-                .get::<Toggle>(b"krun_split_irqchip\0")
-                .map_err(|e| e.to_string())?;
-            let configure_pivot = self
-                ._handle
-                .get::<Config>(b"krun_configure_worker_block_pivot_v1\0")
-                .map_err(|e| e.to_string())?;
+            let attach = self.managed_symbol::<Attach>(b"krun_attach_block_set_v1\0")?;
+            let mount = self.managed_symbol::<Mount>(b"krun_set_root_disk_remount\0")?;
+            let kernel_console = self.managed_symbol::<Text>(b"krun_set_kernel_console\0")?;
+            let irq = self.managed_symbol::<Toggle>(b"krun_split_irqchip\0")?;
+            let configure_pivot = self.managed_symbol::<Config>(b"krun_configure_worker_block_pivot_v1\0")?;
             if plan.machine.live_compute_growth && plan.restore.is_none() {
                 let resize = self
                     .set_live_resize
                     .ok_or("the installed VMM lacks the requested live compute geometry")?;
-                check("managed CPU and RAM hot-add", resize(ctx, 3))?;
+                self.check_managed("managed CPU and RAM hot-add", resize(ctx, 3))?;
             }
             if !disks.ranges.is_empty() {
                 let range = self._handle.get::<BucketRange>(b"krun_set_managed_block_range_v1\0")
                     .map_err(|_| "installed libkrun lacks the managed Bucket range reader".to_owned())?;
                 for (id, (bytes, fd)) in &disks.ranges {
-                    check("managed Bucket base", range(ctx, string(id)?, fd.as_raw_fd(), *bytes))?;
+                    self.check_managed("managed Bucket base", range(ctx, string(id)?, fd.as_raw_fd(), *bytes))?;
                 }
             }
             if let Some(floor) = disks.storage_floor {
                 let configure_floor = self._handle.get::<SetStorageFloor>(b"krun_set_managed_storage_floor_v1\0")
                     .map_err(|_| "installed libkrun lacks the managed storage floor reader".to_owned())?;
-                check("managed storage floor", configure_floor(ctx, floor.bytes, floor.percent))?;
+                self.check_managed("managed storage floor", configure_floor(ctx, floor.bytes, floor.percent))?;
             }
-            check("block set", attach(ctx, blocks.as_ptr(), blocks.len()))?;
-            check(
+            self.check_managed("block set", attach(ctx, blocks.as_ptr(), blocks.len()))?;
+            self.check_managed(
                 "VM resources",
                 (self.set_vm_config)(ctx, plan.machine.cpus, plan.machine.memory_mib),
             )?;
-            check("console", (self.add_virtio_console_default)(ctx, 0, 1, 2))?;
-            check("kernel console", kernel_console(ctx, c"hvc0".as_ptr()))?;
+            self.check_managed("console", (self.add_virtio_console_default)(ctx, 0, 1, 2))?;
+            self.check_managed("kernel console", kernel_console(ctx, c"hvc0".as_ptr()))?;
             let root_flags = if plan.machine.disks[0].read_only {
                 c"ro,noload"
             } else {
                 c"rw"
             };
-            check(
+            self.check_managed(
                 "root disk",
                 mount(
                     ctx,
@@ -231,31 +210,31 @@ impl KrunFunctions {
                 ),
             )?;
             if system || guest_relay.is_some() {
-                check("managed vsock", (self.add_vsock)(ctx, 0))?;
+                self.check_managed("managed vsock", (self.add_vsock)(ctx, 0))?;
             }
             if system {
                 let path = control.with_file_name("agent.sock");
                 let guest_socket =
                     CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-                check(
+                self.check_managed(
                     "System Guest Agent",
                     (self.add_vsock_port2)(ctx, smolvm_protocol::ports::AGENT_CONTROL, guest_socket.as_ptr(), true),
                 )?;
                 // Preserve the port/direction geometry when rebinding a parked System Guest.
                 let bell = control.with_file_name(crate::runtime_ext::managed::READY_BELL);
                 let bell = CString::new(bell.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-                check("System Guest ready", (self.add_vsock_port2)(
+                self.check_managed("System Guest ready", (self.add_vsock_port2)(
                     ctx, smolvm_protocol::ports::AGENT_READY, bell.as_ptr(), false,
                 ))?;
             }
             if let Some(path) = guest_relay.as_ref() {
-                check(
+                self.check_managed(
                     "Guest management relay",
                     (self.add_vsock_port2)(ctx, 6001, path.as_ptr(), false),
                 )?;
             }
-            check("workdir", (self.set_workdir)(ctx, c"/".as_ptr()))?;
-            check(
+            self.check_managed("workdir", (self.set_workdir)(ctx, c"/".as_ptr()))?;
+            self.check_managed(
                 "Guest executable",
                 (self.set_exec)(
                     ctx,
@@ -264,20 +243,20 @@ impl KrunFunctions {
                     env.as_ptr(),
                 ),
             )?;
-            check(
+            self.check_managed(
                 "identity helper",
                 self.set_guest_identity_helper
                     .ok_or("missing Guest identity ABI")?(
                     ctx, helper.as_ptr(), helper.len()
                 ),
             )?;
-            check(
+            self.check_managed(
                 "native control",
                 self.set_control_socket
                     .ok_or("missing native control ABI")?(ctx, cpath.as_ptr()),
             )?;
-            check("interrupt controller", irq(ctx, false))?;
-            check(
+            self.check_managed("interrupt controller", irq(ctx, false))?;
+            self.check_managed(
                 "Worker block pivot",
                 configure_pivot(ctx, pivot.as_ptr(), pivot.len()),
             )?;
@@ -292,7 +271,7 @@ impl KrunFunctions {
             let enable = self._handle.get::<unsafe extern "C" fn(u32) -> i32>(
                 b"krun_enable_worker_kernel_cow_v1\0",
             ).map_err(|error| error.to_string())?;
-            self.check_managed_restore("Kernel CoW RAM profile", enable(ctx))
+            self.check_managed("Kernel CoW RAM profile", enable(ctx))
         }
     }
 
@@ -309,8 +288,7 @@ impl KrunFunctions {
         ) -> i32;
         let kvm_group = crate::process::kvm_group_gid().unwrap_or(0);
         unsafe {
-            let import = self._handle.get::<Import>(b"krun_import_worker_kernel_cow_v1\0")
-                .map_err(|error| error.to_string())?;
+            let import = self.managed_symbol::<Import>(b"krun_import_worker_kernel_cow_v1\0")?;
             // The donor pidfd is transferred at entry, including when the
             // runtime rejects the import. This process never needs it again.
             let status = import(
@@ -324,7 +302,7 @@ impl KrunFunctions {
                 gid,
                 kvm_group,
             );
-            self.check_managed_restore("Kernel CoW RAM import", status)?;
+            self.check_managed("Kernel CoW RAM import", status)?;
             if libc::geteuid() != uid || libc::getegid() != gid {
                 return Err("Kernel CoW bootstrap did not assume its execution credentials".into());
             }
@@ -360,26 +338,13 @@ impl KrunFunctions {
         drop(file);
         let path = CString::new(snapshot.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         let fds: Vec<_> = memory.ram.iter().map(AsRawFd::as_raw_fd).collect();
-        let check = |op: &str, status: i32| {
-            if status == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{op} returned {status}: {}",
-                    self.last_error_message().unwrap_or_default()
-                ))
-            }
-        };
         unsafe {
-            let import = self
-                ._handle
-                .get::<Ram>(b"krun_set_diskless_snapshot_ram_v1\0")
-                .map_err(|e| e.to_string())?;
-            check(
+            let import = self.managed_symbol::<Ram>(b"krun_set_diskless_snapshot_ram_v1\0")?;
+            self.check_managed(
                 "parked checkpoint",
                 self.set_snapshot.ok_or("missing snapshot loader")?(ctx, path.as_ptr()),
             )?;
-            check(
+            self.check_managed(
                 "sealed RAM closure",
                 import(
                     ctx,
@@ -405,11 +370,8 @@ impl KrunFunctions {
             "capture_id":restore.capture_id,"lease_id":durable.lease_id,"volume_restore_policy":durable.mode
         })).map_err(|e| e.to_string())?;
         unsafe {
-            let attach = self
-                ._handle
-                .get::<Config>(b"krun_configure_worker_statepoint_restore_v1\0")
-                .map_err(|e| e.to_string())?;
-            self.check_managed_restore(
+            let attach = self.managed_symbol::<Config>(b"krun_configure_worker_statepoint_restore_v1\0")?;
+            self.check_managed(
                 "durable StatePoint",
                 attach(ctx, config.as_ptr(), config.len()),
             )
@@ -425,11 +387,8 @@ impl KrunFunctions {
     ) -> Result<(), String> {
         type Authority = unsafe extern "C" fn(u32, i32, *const u8, *const u8, u64) -> i32;
         unsafe {
-            let configure = self
-                ._handle
-                .get::<Authority>(b"krun_set_guest_target_authority_v1\0")
-                .map_err(|e| e.to_string())?;
-            self.check_managed_restore(
+            let configure = self.managed_symbol::<Authority>(b"krun_set_guest_target_authority_v1\0")?;
+            self.check_managed(
                 "target identity authority",
                 configure(
                     ctx,
@@ -440,17 +399,13 @@ impl KrunFunctions {
                 ),
             )?;
             type TargetEvent = unsafe extern "C" fn(u32, i32) -> i32;
-            let register = self._handle.get::<TargetEvent>(b"krun_set_guest_target_event_v1\0")
-                .map_err(|e| e.to_string())?;
-            self.check_managed_restore("target identity event", register(ctx, authority.event.as_raw_fd()))?;
+            let register = self.managed_symbol::<TargetEvent>(b"krun_set_guest_target_event_v1\0")?;
+            self.check_managed("target identity event", register(ctx, authority.event.as_raw_fd()))?;
             if restore.source_pivot {
-                let configure = self
-                    ._handle
-                    .get::<Config>(b"krun_configure_worker_block_restore_v1\0")
-                    .map_err(|e| e.to_string())?;
+                let configure = self.managed_symbol::<Config>(b"krun_configure_worker_block_restore_v1\0")?;
                 let proof=serde_json::to_vec(&serde_json::json!({"operation_id":plan.launch.operation_id,"request_digest":plan.launch.request_digest,
                     "source_pivot_id":restore.batch_id,"grant_id":plan.grant_id,"expected_revision":2})).map_err(|e| e.to_string())?;
-                self.check_managed_restore(
+                self.check_managed(
                     "restored writer set",
                     configure(ctx, proof.as_ptr(), proof.len()),
                 )?;
@@ -459,7 +414,7 @@ impl KrunFunctions {
         Ok(())
     }
 
-    fn check_managed_restore(&self, step: &str, status: i32) -> Result<(), String> {
+    fn check_managed(&self, step: &str, status: i32) -> Result<(), String> {
         if status == 0 {
             Ok(())
         } else {

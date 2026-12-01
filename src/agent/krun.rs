@@ -183,6 +183,8 @@ pub struct KrunFunctions {
     /// Register a Unix control socket for the VM (pause/resume/checkpoint/restore).
     pub set_control_socket: Option<unsafe extern "C" fn(u32, *const libc::c_char) -> i32>,
     #[cfg(feature = "deep-runtime")]
+    pub set_control_ready_fd: Option<unsafe extern "C" fn(u32, i32) -> i32>,
+    #[cfg(feature = "deep-runtime")]
     pub enable_guest_gate: Option<unsafe extern "C" fn(u32) -> i32>,
     #[cfg(feature = "deep-runtime")]
     pub set_guest_identity_helper: Option<unsafe extern "C" fn(u32, *const u8, usize) -> i32>,
@@ -283,7 +285,8 @@ impl KrunFunctions {
     }
 
     #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
-    pub(crate) unsafe fn load_managed_kernel_cow(lib_dir: &Path) -> Result<Self, String> {
+    /// Managed block-root plans configure CPU devices and have no renderer.
+    pub(crate) unsafe fn load_managed(lib_dir: &Path) -> Result<Self, String> {
         Self::load_inner(lib_dir, false)
     }
 
@@ -375,6 +378,8 @@ impl KrunFunctions {
         let get_guest_ram = load_optional_sym!("krun_get_guest_ram");
         let set_control_socket = load_optional_sym!("krun_set_control_socket");
         #[cfg(feature = "deep-runtime")]
+        let set_control_ready_fd = load_optional_sym!("krun_set_control_ready_fd");
+        #[cfg(feature = "deep-runtime")]
         let enable_guest_gate = load_optional_sym!("krun_enable_guest_gate_v1");
         #[cfg(feature = "deep-runtime")]
         let set_guest_identity_helper = load_optional_sym!("krun_set_guest_identity_helper_v1");
@@ -423,6 +428,8 @@ impl KrunFunctions {
             add_input_device,
             get_guest_ram,
             set_control_socket,
+            #[cfg(feature = "deep-runtime")]
+            set_control_ready_fd,
             #[cfg(feature = "deep-runtime")]
             enable_guest_gate,
             #[cfg(feature = "deep-runtime")]

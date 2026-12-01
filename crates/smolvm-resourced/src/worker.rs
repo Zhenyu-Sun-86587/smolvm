@@ -81,6 +81,8 @@ ipc::wire_payload! {
     struct Finish { abort: bool, expected_revision: i64 }
     struct Target { pid: i32, uid: u32 }
     struct Token { launch_permit: String }
+    struct ManagedDevices { launch_permit: String, storage_floor_v1: bool }
+    struct Empty {}
     struct Session { broker_session_id: String }
     struct Resource { resource_id: String, durability: String, descriptor: Value }
     struct ResourceId { resource_id: String }
@@ -113,7 +115,6 @@ pub(crate) struct Worker {
     permits: HashMap<String, Permit>,
     pub(crate) executions: HashMap<String, OwnedFd>,
     launch_observations: HashMap<String, Value>,
-    lifecycle_requested: bool,
     reserved: HashMap<String, Vec<File>>,
     escrow: Escrow,
     pub(crate) network: crate::network_runtime::NetworkRuntime,
@@ -446,7 +447,23 @@ impl Worker {
         Ok(())
     }
 
-    fn managed_devices(&mut self, r: &Request, execution: &Execution) -> Result<Reply> {
+    // The measured VMM requests its next authority or publishes its listener
+    // only after libkrun has consumed the disk descriptors.
+    fn attach_managed_devices(&mut self, request: &Request, execution: &Execution) -> Result<()> {
+        let id = &execution.last_operation_id;
+        if !self.catalog.exists("SELECT EXISTS(SELECT 1 FROM managed_launches WHERE operation_id=? AND incarnation_id=? AND disks_attached=0)",
+            [id, &execution.incarnation_id])? { return Ok(()); }
+        let op = self.catalog.active_operation(request)?;
+        if op.operation_id != *id { return Err(stale_execution()); }
+        let plan = crate::managed::plan(&self.catalog, &op)?.ok_or_else(stale_execution)?;
+        if !plan.heads().is_empty() {
+            self.attach_writer_set(&request.derived("AckWriterSetAttached", json!({"grant_id":plan.grant_id,"expected_revision":1})), execution, Vec::new())?;
+        }
+        self.catalog.db.execute("UPDATE managed_launches SET disks_attached=1 WHERE operation_id=?", [id])?;
+        Ok(())
+    }
+
+    fn managed_devices(&mut self, r: &Request, execution: &Execution, storage_floor_v1: bool) -> Result<Reply> {
         let op = self.catalog.active_operation(r)?;
         let plan = crate::managed::plan(&self.catalog, &op)?
             .ok_or_else(|| Fault::invalid("missing managed launch"))?;
@@ -455,7 +472,7 @@ impl Worker {
         }
         let heads = plan.heads();
         let storage_floor = if heads.is_empty() { None } else { crate::admission::storage_floor_policy()? };
-        if storage_floor.is_some() && r.payload::<Value>()?["storage_floor_v1"] != true {
+        if storage_floor.is_some() && !storage_floor_v1 {
             return Err(Fault::new("E_CAPABILITY_UNSUPPORTED", "managed writable disks require the Worker storage floor reader"));
         }
         let mut layouts = Vec::new();
@@ -552,7 +569,7 @@ impl Worker {
             ranges,
             "managed block capability descriptors exceed Worker limits",
         )?;
-        packet.result = json!({"bucket_ranges":bucket_ranges,"devices":layouts,"grant":packet.result.get("grant"),"incarnation_id":execution.incarnation_id,"execution_epoch":execution.execution_epoch,"storage_floor":storage_floor});
+        packet.result = json!({"pid":execution.pid,"uid":execution.uid,"bucket_ranges":bucket_ranges,"devices":layouts,"grant":packet.result.get("grant"),"incarnation_id":execution.incarnation_id,"execution_epoch":execution.execution_epoch,"storage_floor":storage_floor});
         Ok(packet)
     }
     fn reconnect_native_endpoints(&mut self) -> Result<()> {
@@ -623,6 +640,8 @@ impl Worker {
             operation_id: String,
             revision: i64,
             after: usize,
+            #[serde(default)]
+            guest_identity: bool,
         }
         let page: Query = request.payload()?;
         if page.operation_id != op.operation_id || page.revision != op.revision {
@@ -641,7 +660,7 @@ impl Worker {
         let mut bytes = 1024;
         for child in children.iter().skip(page.after).take(8) {
             if child["phase"] == "COMPLETED" {
-                if let Some(witness) = self.fork_child_witness(op, child, next)? {
+                if let Some(witness) = self.fork_child_witness(op, child, next, page.guest_identity)? {
                     let size = witness.to_string().len();
                     if bytes + size >= ipc::MAX_PACKET - 1024 {
                         if next == page.after {
@@ -660,7 +679,7 @@ impl Worker {
             "children":proven}))
     }
 
-    fn fork_child_witness(&self, op: &crate::catalog::Operation, child: &Value, ordinal: usize) -> Result<Option<Value>> {
+    fn fork_child_witness(&self, op: &crate::catalog::Operation, child: &Value, ordinal: usize, guest_identity: bool) -> Result<Option<Value>> {
         let (Some(id), Some(instance), Some(incarnation), Some(epoch)) = (
             child["operation_id"].as_str(), child["instance_id"].as_str(),
             child["incarnation_id"].as_str(), child["execution_epoch"].as_i64(),
@@ -688,12 +707,37 @@ impl Worker {
         if !activation.matches(&execution) || activation.phase != "released" || activation.decision != "commit" {
             return Err(fence_unproven("fork publication has no committed target activation"));
         }
+        // The Gate acknowledged this exact frame before commit. Only publish
+        // its Guest-visible identity. The entropy and challenge stay private.
+        if guest_identity {
+            let (encoded, heads): (String, String) = self.catalog.db.query_row(
+                "SELECT ch.frame_hex,json_extract(p.plan_json,'$.heads') FROM managed_fork_children ch
+                 JOIN writer_pivots p ON p.operation_id=ch.batch_id AND p.state='complete'
+                 WHERE ch.operation_id=?1 AND ch.batch_id=?2 AND p.incarnation_id=?3 AND p.execution_epoch=?4",
+                rusqlite::params![id, op.operation_id, op.expected_incarnation_id, op.expected_execution_epoch],
+                |row| Ok((row.get(0)?, row.get(1)?)))?;
+            proof["guest_identity"] = Self::warm_identity(&encoded, activation.wire_digest.as_deref(), &heads)?;
+        }
         if child["has_product_volumes"] == true {
             let receipt = self.catalog.operation(id)?.fork.ok_or_else(stale_execution)?;
             proof["product_attachments"] = receipt["product_attachments"].clone();
             proof["volume_map"] = receipt["volume_map"].clone();
         }
         Ok(Some(json!({"ordinal":ordinal,"operation_id":id,"observation":proof})))
+    }
+
+    fn warm_identity(encoded: &str, wire_digest: Option<&str>, heads: &str) -> Result<Value> {
+        let frame = hex::decode(encoded).map_err(|_| fence_unproven("invalid Guest identity frame"))?;
+        if frame.len() != crate::activation_authority::FRAME_SIZE
+            || wire_digest != Some(hex::encode(Sha256::digest(&frame)).as_str()) {
+            return Err(fence_unproven("Guest identity differs from the committed authority"));
+        }
+        let writers: Vec<Value> = serde_json::from_str(heads).map_err(|_| fence_unproven("invalid source writer set"))?;
+        let [root] = writers.as_slice() else { return Err(fence_unproven("warm source needs one root writer")); };
+        let hostname = frame.get(113..113 + usize::from(frame[112])).and_then(|v| std::str::from_utf8(v).ok())
+            .ok_or_else(|| fence_unproven("invalid Guest hostname"))?;
+        Ok(json!({"machine_id":hex::encode(&frame[96..112]),"hostname":hostname,
+            "source_volume_id":root["volume_id"],"source_head":root["head_resource_id"],"next_source_head":root["next_resource_id"]}))
     }
 
     fn packet(
@@ -849,12 +893,10 @@ impl Worker {
             "AcquireManagedForkAuthority" => {
                 let execution = self.authenticated_execution(request, peer)?;
                 let op = self.catalog.active_operation(request)?;
-                let input = match crate::managed_state_restore::plan(&self.catalog, &op)? {
-                    Some(restore) => crate::managed_state_restore::activation_input(&self.catalog, &op, &restore)?,
-                    None => crate::managed_fork::activation_input(&self.catalog, &op)?,
-                };
+                self.attach_managed_devices(request, &execution)?;
+                let input = crate::managed_fork::activation_input(&self.catalog, &op)?;
                 let (record, descriptors) = self.activation.acquire(
-                    &self.catalog, &execution, request, input,
+                    &self.catalog, &execution, &op, input,
                 )?;
                 return Ok(Reply::with_fds(
                     json!(record),
@@ -865,37 +907,16 @@ impl Worker {
             "AckBootEnvironment" => {
                 let execution = self.authenticated_execution(request, peer)?;
                 crate::boot_environment::acknowledge(&self.catalog, request, &execution)?;
+                if self.launch_observations.contains_key(&execution.incarnation_id) {
+                    let op = self.catalog.matching_operation(request)?;
+                    if op.phase == "NEW" && op.kind == "launch" { self.finish_managed_boot(request, op.revision)?; }
+                }
                 Ok(json!({"applied":true}))
             }
             "AcquireManagedLaunchDisks" => {
-                let execution = self.authenticated_execution(request, peer)?;
-                return self.managed_devices(request, &execution);
-            }
-            "AckManagedLaunchDisks" => {
-                let execution = self.authenticated_execution(request, peer)?;
-                let op = self.catalog.active_operation(request)?;
-                let plan = crate::managed::plan(&self.catalog, &op)?
-                    .ok_or_else(|| Fault::invalid("missing managed launch"))?;
-                if !execution.matches(&op.route_id, &op.bundle_digest, &plan.launch.execution) {
-                    return Err(stale_execution());
-                }
-                if !plan.heads().is_empty() {
-                    self.attach_writer_set(
-                        &request.derived(
-                            "AckWriterSetAttached",
-                            json!({"grant_id":plan.grant_id,"expected_revision":1}),
-                        ),
-                        &execution,
-                        Vec::new(),
-                    )?;
-                }
-                self.catalog.db.execute(
-                    "UPDATE managed_launches SET disks_attached=1 WHERE operation_id=?",
-                    [&op.operation_id],
-                )?;
-                Ok(
-                    json!({"disks_attached":true,"incarnation_id":execution.incarnation_id,"execution_epoch":execution.execution_epoch}),
-                )
+                let input: ManagedDevices = request.payload()?;
+                let execution = self.register_execution(request, peer, &input.launch_permit)?;
+                return self.managed_devices(request, &execution, input.storage_floor_v1);
             }
             "ValidateRestoreWriterSet" => {
                 let execution = self.authenticated_execution(request, peer)?;
@@ -1028,7 +1049,9 @@ impl Worker {
                     self.verify_live_execution(&execution)?;
                     execution
                 } else {
-                    self.authenticated_execution(request, peer)?
+                    let execution = self.authenticated_execution(request, peer)?;
+                    self.attach_managed_devices(request, &execution)?;
+                    execution
                 };
                 Ok(json!(self.network.publish_initial(
                     &self.catalog,
@@ -1149,7 +1172,32 @@ impl Worker {
 
     fn handle(&mut self, request: &Request, peer: libc::ucred) -> Result<Value> {
         match request.method.as_str() {
-            "RegisterExecution" => return self.register_execution(request, peer),
+            "PublishLaunchControl" => {
+                let binding: crate::native_control::Binding = request.payload()?;
+                let op = self.catalog.active_operation(request)?;
+                let execution = self.scoped_execution(request)?;
+                if execution.last_operation_id != op.operation_id || !op.launches_execution() {
+                    return Err(stale_execution());
+                }
+                let execution = if self.is_admin(peer) {
+                    self.control_execution(execution, &binding.control_socket)?
+                } else {
+                    self.confirm_execution_identity(execution, peer)?
+                };
+                self.bind_native(&execution, binding)?;
+                self.attach_managed_devices(request, &execution)?;
+                if op.kind == "restore_target" {
+                    self.progress_managed_target(request)?;
+                } else {
+                    self.finish_managed_boot(request, op.revision)?;
+                }
+                return Ok(json!({}));
+            }
+            "RegisterExecution" => {
+                let permit: Token = request.payload()?;
+                let execution = self.register_execution(request, peer, &permit.launch_permit)?;
+                return Ok(json!({"execution":execution,"network_state":"closed","network_enforcement_observed":false}));
+            }
             "ReconcileExecution" => return self.reconcile_execution(request, peer),
             _ => {}
         }
@@ -1197,13 +1245,8 @@ impl Worker {
             "ApplyPrivatePacketWakeRule" | "QueryPrivatePacketWakeRule" | "QueryPrivatePacketWakeEndpoint" =>
                 self.network.packet_rule(&mut self.catalog, request),
             "QueryLifecycleEvents"|"ApplyLifecyclePolicy"|"GetLifecycleStatus"|"ReportActivity"|"AcquireActivityHold"|"ReleaseActivityHold"|"AcquireRunningLease"|"RenewRunningLease"|
-            "ReleaseRunningLease"|"AuthorizeWakeActivation"|"CancelWakeDemand"|"CloseAccessProtection"|"QueryProtection" =>
+            "ReleaseRunningLease"|"RequestWake"|"AuthorizeWakeActivation"|"CancelWakeDemand"|"CloseAccessProtection"|"QueryProtection" =>
                 crate::lifecycle_controller::handle(&mut self.catalog,request),
-            "RequestWake" => {
-                let receipt = crate::lifecycle_controller::handle(&mut self.catalog,request)?;
-                self.lifecycle_requested |= receipt["kind"] == "wake" && receipt["state"] == "pending";
-                Ok(receipt)
-            }
             "QueryHostActivity" => {
                 let source=self.scoped_execution(request)?;
                 if source.phase!="registered" || source.host_boot_id!=self.boot{return Err(stale_execution())}
@@ -1337,27 +1380,16 @@ impl Worker {
                     bundle
                 )?))
             }
+            "AbortManagedLaunch" => {
+                let _: Empty = request.payload()?;
+                Ok(json!(self.abort_managed_launch(request)?))
+            }
             "CheckManagedLaunch" => self.check_managed_launch(request),
             "QueryInstanceBinding" => self.catalog.query_binding(request),
             "BindNativeControl" => {
                 let binding: crate::native_control::Binding = request.payload()?;
-                let mut execution = self.scoped_execution(request)?;
-                if execution.phase == "unknown" {
-                    let probe = std::os::unix::net::UnixStream::connect(&binding.control_socket)
-                        .map_err(broker_error)?;
-                    let socket = socket2::Socket::from(probe);
-                    let peer = ipc::peer(&socket).map_err(broker_error)?;
-                    execution = self.confirm_execution_identity(execution, peer)?;
-                }
-                let inventory = crate::native_control::Endpoint::bind(
-                    &self.catalog,
-                    &execution,
-                    &binding.control_socket,
-                    &self.boot,
-                )?;
-                let observation = json!({"execution":execution,"inventory":inventory});
-                self.launch_observations.insert(execution.incarnation_id, observation.clone());
-                Ok(observation)
+                let execution = self.control_execution(self.scoped_execution(request)?, &binding.control_socket)?;
+                self.bind_native(&execution, binding)
             }
             "QueryNativeInventory" => self.observe_native_execution(&self.scoped_execution(request)?),
             "SubmitNativeOperation" => {
@@ -1413,35 +1445,6 @@ impl Worker {
                 .network
                 .prepare(&self.catalog, request)
                 .map(|lease| json!(lease)),
-            "PrepareManagedLaunchNetwork" => {
-                self.catalog.ready()?;
-                let op = self.catalog.active_operation(request)?;
-                let plan = crate::managed::plan(&self.catalog, &op)?
-                    .ok_or_else(|| Fault::invalid("managed launch intent is required"))?;
-                let attachment_id = plan
-                    .network_attachment_id()
-                    .ok_or_else(|| Fault::invalid("managed launch has no network intent"))?;
-                let network = plan
-                    .machine
-                    .network
-                    .as_ref()
-                    .expect("network attachment ID");
-                let dns = format!("{}.private", crate::managed::key(&op.instance_id, "vm", 0));
-                self.catalog
-                    .reserve_managed_network(request, &attachment_id, &dns, network, self.network.overlay())?;
-                let fixed = network.fixed_route();
-                let prepare = request.derived(
-                    "PrepareNetworkAttachment",
-                    json!({
-                        "attachment_id":attachment_id,
-                        "guest_gateway_ipv4":fixed.map(|(_, gateway, _)| gateway),
-                        "guest_prefix":fixed.map(|(_, _, prefix)| prefix),
-                    }),
-                );
-                self.network
-                    .prepare(&self.catalog, &prepare)
-                    .map(|lease| json!(lease))
-            }
             "ApplyHostBoundDelivery" => {
                 let execution = self.scoped_execution(request)?;
                 self.verify_live_execution(&execution)?;
@@ -1661,6 +1664,19 @@ impl Worker {
         }
     }
 
+    fn abort_managed_launch(&mut self, request: &Request) -> Result<crate::catalog::Operation> {
+        let op = self.catalog.active_operation(request)?;
+        let plan = crate::managed::plan(&self.catalog, &op)?.ok_or_else(|| Fault::invalid("managed launch required"))?;
+        if let Some(attachment) = plan.network_attachment_id() {
+            let mut prior = request.derived("FenceNetworkAttachment", json!({"attachment_id":attachment}));
+            prior.expected = Some(Expected { instance_id: op.instance_id.clone(), incarnation_id: None, execution_epoch: op.expected_execution_epoch });
+            if let Err(error) = self.network.fence(&self.catalog, &prior) {
+                if error.code != "E_NOT_FOUND" { return Err(error); }
+            }
+        }
+        self.finish_operation(request, true, op.revision)
+    }
+
     fn check_managed_launch(&self, r: &Request) -> Result<Value> {
         let (_, _, expected) = r.scope()?;
         let op = self.catalog.matching_operation(r)?;
@@ -1710,6 +1726,22 @@ impl Worker {
         let (start, pidfd) = observe_pid(target.pid)?;
         verify_executable(target.pid, start, &pidfd, &self.catalog.bundle(bundle)?)?;
         self.verify_execution_scope(&op.operation_id, target.pid)?;
+        if let Some(plan) = crate::managed::plan(&self.catalog, &op)? {
+            if let Some((id, network)) = plan.network_attachment_id().zip(plan.machine.network.as_ref()) {
+                let fixed = network.fixed_route();
+                let mut prior = r.derived("PrepareNetworkAttachment", json!({
+                    "attachment_id":id, "guest_gateway_ipv4":fixed.map(|(_,gateway,_)|gateway),
+                    "guest_prefix":fixed.map(|(_,_,prefix)|prefix),
+                }));
+                prior.expected = Some(Expected { instance_id: op.instance_id.clone(), incarnation_id: None, execution_epoch: op.expected_execution_epoch });
+                let dns = format!("{}.private", crate::managed::key(&op.instance_id, "vm", 0));
+                self.catalog.reserve_managed_network(&prior, &id, &dns, network, self.network.overlay())?;
+                let lease = self.network.prepare(&self.catalog, &prior)?;
+                if lease.state != "quarantined" || lease.gate != "closed" || lease.incarnation_id.is_some() {
+                    return Err(fence_unproven("network lease is no longer a closed launch reservation"));
+                }
+            }
+        }
         crate::managed::claim(
             &self.catalog,
             &op.operation_id,
@@ -1768,11 +1800,40 @@ impl Worker {
         Ok(Reply::with_fds(result, table, descriptors))
     }
 
-    fn register_execution(&mut self, r: &Request, peer: libc::ucred) -> Result<Value> {
+    fn control_execution(&mut self, execution: Execution, path: &Path) -> Result<Execution> {
+        if execution.phase == "unknown" {
+            let stream = std::os::unix::net::UnixStream::connect(path).map_err(broker_error)?;
+            let peer = ipc::peer(&socket2::Socket::from(stream)).map_err(broker_error)?;
+            return self.confirm_execution_identity(execution, peer);
+        }
+        self.verify_registered_handle(&execution)?;
+        Ok(execution)
+    }
+
+    fn bind_native(&mut self, execution: &Execution, binding: crate::native_control::Binding) -> Result<Value> {
+        let inventory = crate::native_control::Endpoint::bind(
+            &self.catalog,
+            execution,
+            &binding.control_socket,
+            &self.boot,
+            self.executions.get(&execution.incarnation_id).ok_or_else(stale_execution)?,
+        )?;
+        let observation = json!({"execution":execution,"inventory":inventory});
+        self.launch_observations.insert(execution.incarnation_id.clone(), observation.clone());
+        Ok(observation)
+    }
+
+    fn finish_managed_boot(&mut self, request: &Request, revision: i64) -> Result<()> {
+        match self.finish_operation(request, false, revision) {
+            Err(error) if error.code == "E_FENCE_UNPROVEN" && error.message == "System boot environment is not confirmed" => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    fn register_execution(&mut self, r: &Request, peer: libc::ucred, token: &str) -> Result<Execution> {
         let (route, bundle, expected) = r.scope()?;
         let op = self.catalog.matching_operation(r)?;
-        let supplied: Token = r.payload()?;
-        let permit_digest = ipc::sha256_digest(supplied.launch_permit.as_bytes());
+        let permit_digest = ipc::sha256_digest(token.as_bytes());
         let id = expected
             .incarnation_id
             .as_deref()
@@ -1783,14 +1844,11 @@ impl Worker {
             {
                 return Err(stale_execution());
             }
-            let execution = self.confirm_execution_identity(execution, peer)?;
-            return Ok(
-                json!({"execution":execution,"network_state":"closed","network_enforcement_observed":false}),
-            );
+            return self.confirm_execution_identity(execution, peer);
         }
         let permit = self
             .permits
-            .get(&supplied.launch_permit)
+            .get(token)
             .filter(|p| {
                 p.operation == op.operation_id
                     && p.expected == *expected
@@ -1833,13 +1891,11 @@ impl Worker {
         )?;
         let permit = self
             .permits
-            .remove(&supplied.launch_permit)
+            .remove(token)
             .expect("validated permit exists");
         self.executions
             .insert(execution.incarnation_id.clone(), permit.pidfd);
-        Ok(
-            json!({"execution":execution,"network_state":"closed","network_enforcement_observed":false}),
-        )
+        Ok(execution)
     }
 
     pub(crate) fn progress_managed_target(&mut self, request: &Request) -> Result<String> {
@@ -1860,21 +1916,14 @@ impl Worker {
         let execution = self.scoped_execution(request)?;
         self.verify_registered_handle(&execution)?;
         let op = self.catalog.active_operation(request)?;
-        let durable = crate::managed_state_restore::plan(&self.catalog, &op)?.is_some();
-        if !durable && crate::managed_fork::restore(&self.catalog, &op.operation_id)?.is_none() {
-            return Err(Fault::invalid("missing managed target"));
-        }
         if crate::managed_fork::target_cancelled(&self.catalog, &op.operation_id)? {
             return Err(Fault::new("E_CANCELLED","the batch cancelled this unpublished target"));
         }
-        let record = self.activation.current(&self.catalog, &execution, request)?;
+        let record = self.activation.current(&self.catalog, &execution, &op)?;
+        let observing_identity = matches!(record.phase.as_str(), "offered" | "applying");
         let outcome = match record.phase.as_str() {
             "offered" => {
-                let frame = if durable {
-                    crate::managed_state_restore::identity_frame(&self.catalog, &op, &record)?
-                } else {
-                    crate::managed_fork::identity_frame(&self.catalog, &op, &record)?
-                };
+                let frame = crate::managed_fork::identity_frame(&self.catalog, &op, &record)?;
                 self.activation.begin(
                     &self.catalog,
                     &execution,
@@ -1886,7 +1935,7 @@ impl Worker {
                 &self.catalog,
                 &self.network,
                 &execution,
-                request,
+                record,
                 || self.verify_live_execution(&execution),
             )?,
             "identity_ready" | "released" | "failed_held" => record,
@@ -1916,7 +1965,7 @@ impl Worker {
                 &self.catalog,
                 &self.network,
                 &execution,
-                request, revision,
+                outcome, observing_identity, revision,
                 || self.verify_live_execution(&execution),
             )?
         } else {
@@ -1936,12 +1985,6 @@ impl Worker {
             self.catalog
                 .finish(request, abort, revision)?;
         self.catalog.capture_wakeup |= operation.kind == "restore_target";
-        if operation.launches_execution() {
-            self.lifecycle_requested |= self.catalog.exists(
-                "SELECT EXISTS(SELECT 1 FROM lifecycle_decisions WHERE id=? AND origin='wake' AND stage IN ('running','dispatching'))",
-                [&operation.operation_id],
-            )?;
-        }
         if operation.launches_execution() && operation.phase == "COMPLETED" {
             if let Some(incarnation) = operation.execution.as_ref().and_then(|ref_| ref_.incarnation_id.as_ref()) {
                 if let Some(proof) = self.launch_observations.get_mut(incarnation) {
@@ -2096,6 +2139,10 @@ impl Worker {
             || execution.uid != peer.uid
         {
             return Err(stale_execution());
+        }
+        if execution.phase == "registered" && self.executions.contains_key(&execution.incarnation_id) {
+            self.verify_live_execution(&execution)?;
+            return Ok(execution);
         }
         let (start, pidfd) = observe_pid(peer.pid)?;
         if start != execution.pid_start_time {
@@ -2464,14 +2511,7 @@ impl Worker {
                 Some(expected),
                 Value::Null,
             );
-            if let Some(attachment) = plan.network_attachment_id() {
-                let mut prior = request.derived("FenceNetworkAttachment", json!({"attachment_id":attachment}));
-                prior.expected = Some(Expected { instance_id: op.instance_id.clone(), incarnation_id: None, execution_epoch: op.expected_execution_epoch });
-                if let Err(e) = self.network.fence(&self.catalog, &prior) {
-                    if e.code != "E_NOT_FOUND" { return Err(e); }
-                }
-            }
-            self.catalog.finish(&request, true, op.revision)?;
+            self.abort_managed_launch(&request)?;
         }
         Ok(())
     }
@@ -2999,7 +3039,6 @@ fn serve(
         permits: HashMap::new(),
         executions: HashMap::new(),
         launch_observations: HashMap::new(),
-        lifecycle_requested: false,
         reserved: HashMap::new(),
         escrow: Escrow::default(),
         network: crate::network_runtime::NetworkRuntime::new(
@@ -3121,7 +3160,7 @@ fn serve(
             });
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
-        if std::mem::take(&mut worker.lifecycle_requested) || Instant::now() >= next_guard_check {
+        if Instant::now() >= next_guard_check {
             run_step("lifecycle controller", worker.lifecycle.tick(&mut worker.catalog, &worker.boot));
             if tiered_pressure {
                 let _ = worker.native_signal.try_send(());
@@ -3152,6 +3191,9 @@ fn serve(
             launch_watches.notify();
         }
         local.extend(native_changes.try_iter().flatten());
+        run_step("access wake", crate::operation_wait::waking_instances(&worker.catalog, &local)
+            .and_then(|ids| worker.lifecycle.wake(&mut worker.catalog, &worker.boot, ids)));
+        local.extend(changes.take());
         run_step("operation wait", operation_waiters.progress(&worker.catalog, local));
         let mut pending = vec![
             libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -3404,3 +3446,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "worker_warm_identity_tests.rs"]
+mod warm_identity_tests;

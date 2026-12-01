@@ -684,6 +684,15 @@ fn choose_reclaim(
 }
 
 impl Controller {
+    pub(crate) fn wake(&mut self, c: &mut Catalog, boot: &str, instances: std::collections::HashSet<String>) -> Result<()> {
+        if !instances.is_empty() {
+            let pressure = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
+            for id in instances {
+                self.machine(c, &id, boot, &pressure, &mut Vec::new())?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn tick(&mut self, c: &mut Catalog, boot: &str) -> Result<()> {
         protections::expire(&c.db)?;
         let p = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
@@ -749,17 +758,18 @@ impl Controller {
         p: &pressure::Pressure,
         candidates: &mut Vec<Victim>,
     ) -> Result<()> {
-        let m = Machine::load(c, id)?;
+        let mut m = Machine::load(c, id)?;
         if let Some(d) = pending(&c.db, id)? {
             return step(c, &m, &d, boot, p);
         }
         let now = monotonic()?;
         let new_epoch=c.db.execute("UPDATE lifecycle_policies SET last_incarnation=?,grace_until=?,idle_since=NULL,freeze_seq=NULL,activity_seq=activity_seq+1
             WHERE instance_id=? AND last_incarnation IS NOT ?",params![m.expected.incarnation_id,now+i64::from(m.policy.min_running_after_wake_seconds)*1000,id,m.expected.incarnation_id])?;
-        if new_epoch > 0 {
-            return Ok(());
-        }
         let demand = m.demand(&c.db)?;
+        if new_epoch > 0 {
+            if !demand { return Ok(()) }
+            m = Machine::load(c, id)?;
+        }
         if let Some(active) = &m.active {
             // A pending access may race an explicitly requested hibernate as well.
             if demand {
@@ -794,7 +804,11 @@ impl Controller {
                 _ => None,
             };
             if let Some(kind) = kind {
-                return record(c, &m, kind, "wake", &obs, p.sample.slice_current);
+                record(c, &m, kind, "wake", &obs, p.sample.slice_current)?;
+                if let Some(decision) = pending(&c.db, id)? {
+                    step(c, &m, &decision, boot, p)?;
+                }
+                return Ok(());
             }
         }
         if !obs.blockers.is_empty() || !matches!(obs.power.as_str(), "RUNNING" | "STANDBY") {
