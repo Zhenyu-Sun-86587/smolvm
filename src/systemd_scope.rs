@@ -469,23 +469,29 @@ pub fn adopt_into_scope(machine_id: &str, pid: i32, caps: &ScopeCaps) -> Result<
         unavailable()
     }
     #[cfg(target_os = "linux")]
-    adopt_scope(machine_id, pid, caps, false)
+    {
+        #[cfg(feature = "deep-runtime")]
+        let name = deep_scope_name(&crate::deep_state::require_instance()?, machine_id);
+        #[cfg(not(feature = "deep-runtime"))]
+        let name = scope_name(machine_id);
+        adopt_scope(machine_id, &name, pid, caps, false)
+    }
 }
 
 #[cfg(feature = "deep-runtime")]
 pub(crate) fn adopt_managed_scope(
     machine_id: &str,
+    scope: &str,
     child: &mut std::process::Child,
     caps: &ScopeCaps,
 ) -> Result<()> {
-    let pid = child.id() as i32;
-    adopt_scope(machine_id, pid, caps, true)?;
-    verify_managed_adoption(machine_id, child)
+    adopt_scope(machine_id, scope, child.id() as i32, caps, true)?;
+    verify_managed_adoption(scope, child)
 }
 
 #[cfg(feature = "deep-runtime")]
 pub(crate) fn verify_managed_adoption(
-    machine_id: &str,
+    scope: &str,
     child: &mut std::process::Child,
 ) -> Result<()> {
     // The unreaped Child prevents PID reuse. A parked boot cannot proceed
@@ -499,44 +505,41 @@ pub(crate) fn verify_managed_adoption(
     verify_exact_scope(
         &std::fs::read_to_string(format!("/proc/{}/cgroup", child.id()))?,
         vm_slice()?,
-        &scope_name(machine_id),
+        scope,
     )
 }
 
 #[cfg(target_os = "linux")]
-fn adopt_scope(machine_id: &str, pid: i32, caps: &ScopeCaps, managed: bool) -> Result<()> {
-    #[cfg(feature = "deep-runtime")]
-    crate::deep_state::require_instance()?;
+fn adopt_scope(machine_id: &str, name: &str, pid: i32, caps: &ScopeCaps, managed: bool) -> Result<()> {
     let pid = u32::try_from(pid)
         .ok()
         .filter(|pid| *pid != 0)
         .ok_or_else(|| Error::agent("VM scope", "invalid VM process ID"))?;
-    let name = scope_name(machine_id);
     let slice = vm_slice()?;
     let properties = scope_start_properties(machine_id, pid, caps, slice);
     let aux: [(&str, &[bus::Property<'_>]); 0] = [];
     let started = std::time::Instant::now();
     bus::transact(async {
         let manager = bus::manager().await?;
-        let start = (&name, "fail", &properties, &aux[..]);
-        let mut result = bus::unit_job(&manager, "StartTransientUnit", &name, &start).await;
+        let start = (name, "fail", &properties, &aux[..]);
+        let mut result = bus::unit_job(&manager, "StartTransientUnit", name, &start).await;
         if matches!(&result, Err(error) if bus::collided(error)) {
             // Failed and empty active units can outlast their original VM.
             #[cfg(feature = "deep-runtime")]
             let retry = if managed {
-                empty_managed_scope(&manager, machine_id, &name, slice).await?
+                empty_managed_scope(&manager, machine_id, name, slice).await?
             } else {
-                reset_failed_scope(&manager, &name).await;
+                reset_failed_scope(&manager, name).await;
                 true
             };
             #[cfg(not(feature = "deep-runtime"))]
             let retry = {
                 debug_assert!(!managed);
-                reset_failed_scope(&manager, &name).await;
+                reset_failed_scope(&manager, name).await;
                 true
             };
             if retry {
-                result = bus::unit_job(&manager, "StartTransientUnit", &name, &start).await;
+                result = bus::unit_job(&manager, "StartTransientUnit", name, &start).await;
             }
         }
         result
@@ -683,38 +686,40 @@ impl ScopeState {
             && (self.group.is_empty() || self.group == format!("/{slice}/{name}"))
     }
 
-    async fn read(manager: &zbus::Proxy<'_>, name: &str) -> zbus::Result<Self> {
-        use zbus::zvariant::OwnedObjectPath;
-        let unit = bus::unit_proxy(manager, name, "org.freedesktop.systemd1.Unit").await?;
-        let scope = zbus::Proxy::new(
-            unit.connection(),
-            unit.destination().clone(),
-            unit.path().clone(),
-            "org.freedesktop.systemd1.Scope",
-        )
-        .await?;
-        let (job, _): (u32, OwnedObjectPath) = unit.get_property("Job").await?;
+    async fn read(manager: &bus::Manager, name: &str) -> zbus::Result<Self> {
+        use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+        type Properties = std::collections::HashMap<String, OwnedValue>;
+        fn take<T: TryFrom<OwnedValue>>(map: &mut Properties, key: &str) -> zbus::Result<T>
+        where T::Error: Into<zbus::Error> {
+            map.remove(key).ok_or(zbus::Error::InvalidReply)?.try_into().map_err(Into::into)
+        }
+        let path: OwnedObjectPath = manager.call("GetUnit", &(name,)).await?;
+        let properties = zbus::Proxy::new(manager.connection(), manager.destination().clone(),
+            path, "org.freedesktop.DBus.Properties").await?;
+        let (mut unit, mut scope) = futures_util::try_join!(
+            properties.call("GetAll", &("org.freedesktop.systemd1.Unit",)),
+            properties.call("GetAll", &("org.freedesktop.systemd1.Scope",)),
+        )?;
+        let (job, _): (u32, OwnedObjectPath) = take(&mut unit, "Job")?;
         Ok(Self {
-            id: unit.get_property("Id").await?,
-            load: unit.get_property("LoadState").await?,
-            active: unit.get_property("ActiveState").await?,
-            transient: unit.get_property("Transient").await?,
-            description: unit.get_property("Description").await?,
+            id: take(&mut unit, "Id")?,
+            load: take(&mut unit, "LoadState")?,
+            active: take(&mut unit, "ActiveState")?,
+            transient: take(&mut unit, "Transient")?,
+            description: take(&mut unit, "Description")?,
             job,
-            slice: scope.get_property("Slice").await?,
-            group: scope.get_property("ControlGroup").await?,
+            slice: take(&mut scope, "Slice")?,
+            group: take(&mut scope, "ControlGroup")?,
         })
     }
 }
 
 /// Repair an empty transient scope while the caller holds the launch lock.
 #[cfg(feature = "deep-runtime")]
-pub(crate) fn stop_empty_managed_scope(machine_id: &str) -> Result<bool> {
-    crate::deep_state::require_instance()?;
+pub(crate) fn stop_empty_managed_scope(machine_id: &str, name: &str) -> Result<bool> {
     let slice = vm_slice()?;
-    let name = scope_name(machine_id);
     bus::transact(async {
-        empty_managed_scope(&bus::manager().await?, machine_id, &name, slice).await
+        empty_managed_scope(&bus::manager().await?, machine_id, name, slice).await
     })
 }
 

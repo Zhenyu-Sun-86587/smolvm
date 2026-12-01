@@ -33,8 +33,6 @@ struct Boot {
     uid: u32,
     gid: u32,
     scope: String,
-    #[serde(default)]
-    network: Option<WorkerNetworkScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<smolvm_resourced::boot_environment::Delivery>,
 }
@@ -120,11 +118,11 @@ impl LaunchWork {
         }
     }
 
-    fn run(self, client: &Client<'_>, serve: &str, prepared: &PreparedLaunches) -> Result<()> {
+    fn run(self, client: &Client<'_>, host: &LaunchHost, prepared: &PreparedLaunches) -> Result<()> {
         match self {
-            Self::Run(plan) => drive(client, &plan, prepared),
+            Self::Run(plan) => drive(client, &plan, host, prepared),
             Self::Prepare(prep) => {
-                if prepare_launch(client, serve, prep, prepared)? {
+                if prepare_launch(client, host, prep, prepared)? {
                     notify_launch_delivery();
                 }
                 Ok(())
@@ -154,31 +152,36 @@ pub(super) fn dispatch(socket: PathBuf) {
                 let slots = Arc::new(Mutex::new(LaunchSlots::default()));
                 let prepared = PreparedLaunches::default();
                 let mut watch: Option<ManagedLaunchWatch> = None;
+                let mut host = None;
                 let mut generation = 1;
                 let mut retry = None;
                 loop {
                     boot_environment::reap();
                     let next = (|| -> Result<_> {
-                        let serve = deep_state::require_instance()?;
+                        if host.is_none() {
+                            host = Some(Arc::new(LaunchHost::open()?));
+                        }
+                        let host = host.as_ref().unwrap();
                         let client = super::launch::verified_client(&socket).map_err(failed)?;
                         if watch.is_none() {
                             watch = Some(client.watch_managed_launches().map_err(failed)?);
                         }
                         // Subscribe before the scan. A commit or a materialization
                         // during the scan remains readable on the eventfd.
-                        let candidates = client.migration_preparations(&serve).map_err(failed)?;
-                        let plans = client.managed_pending(&serve).map_err(failed)?;
+                        let preparing = slots.lock().unwrap().active.values().any(|active| *active);
+                        let parked = !prepared.lock().unwrap().is_empty();
+                        let migrations = || client.migration_preparations(&host.serve).map_err(failed);
+                        // If a bootstrap exists, read migrations first. A target
+                        // promoted between the two reads is then visible in either.
+                        let candidates = (preparing || parked).then(migrations).transpose()?;
+                        let plans = client.managed_pending(&host.serve).map_err(failed)?;
                         let next_expiry = plans.iter().filter_map(|plan| {
                             let remaining = plan.boot_environment.as_ref()?.expires_ms
                                 - smolvm_resourced::boot_environment::wall_ms();
                             (remaining > 0).then(|| Instant::now() + Duration::from_millis(remaining as u64))
                         }).min();
                         slots.lock().unwrap().begin_scan(generation);
-                        let work = plans.into_iter().map(LaunchWork::Run)
-                            .chain(candidates.into_iter().map(LaunchWork::Prepare)).collect::<Vec<_>>();
-                        let live = work.iter().map(LaunchWork::id).collect::<HashSet<_>>();
-                        prepared.lock().unwrap().retain(|id, _| live.contains(id.as_str()));
-                        for work in work {
+                        let start = |work: LaunchWork| {
                             let id = work.id().to_owned();
                             let preparing = matches!(work, LaunchWork::Prepare(_));
                             let mut open = slots.lock().unwrap();
@@ -186,24 +189,24 @@ pub(super) fn dispatch(socket: PathBuf) {
                                 let parked = prepared.lock().unwrap();
                                 if parked.len() + open.active.values().filter(|v| **v).count() >= MAX_MANAGED_LAUNCHES {
                                     open.waiting_for_slot = true;
-                                    break;
+                                    return;
                                 }
                                 if parked.contains_key(&id) {
-                                    continue;
+                                    return;
                                 }
                             }
                             if !open.try_start(&id, preparing) {
-                                continue;
+                                return;
                             }
                             drop(open);
                             let slots = Arc::clone(&slots);
                             let prepared = Arc::clone(&prepared);
                             let socket = socket.clone();
                             let bundle = client.bundle.to_string();
-                            let serve = serve.clone();
+                            let host = Arc::clone(host);
                             thread::spawn(move || {
                                 let client = Client { socket: &socket, bundle: &bundle };
-                                let retry = if let Err(error) = work.run(&client, &serve, &prepared) {
+                                let retry = if let Err(error) = work.run(&client, &host, &prepared) {
                                     tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
                                     RETRY_NEEDED.store(true, Ordering::Release);
                                     true
@@ -214,7 +217,14 @@ pub(super) fn dispatch(socket: PathBuf) {
                                     wake.notify();
                                 }
                             });
-                        }
+                        };
+                        // With no parked migration, start authorized plans before the secondary scan.
+                        let live_plans: HashSet<_> = plans.iter().map(|p| p.launch.operation_id.clone()).collect();
+                        plans.into_iter().map(LaunchWork::Run).for_each(&start);
+                        let candidates = candidates.map_or_else(migrations, Ok)?;
+                        let live: HashSet<_> = candidates.iter().map(|p| &p.operation_id).collect();
+                        prepared.lock().unwrap().retain(|id, _| live_plans.contains(id) || live.contains(id));
+                        candidates.into_iter().map(LaunchWork::Prepare).for_each(start);
                         Ok(next_expiry)
                     })();
                     if RETRY_NEEDED.swap(false, Ordering::AcqRel) {
@@ -303,14 +313,26 @@ fn directory(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-fn logs_dir() -> Result<PathBuf> {
-    let state = PathBuf::from(
-        std::env::var_os("SMOLVM_DATA_DIR").ok_or_else(|| failed("missing state directory"))?,
-    );
-    let logs = state.join("managed");
-    deep_state::require_private_path(&logs)?;
-    directory(&logs, 0o700, 0, 0)?;
-    Ok(logs)
+struct LaunchHost {
+    serve: String,
+    logs: PathBuf,
+    namespace: PathBuf,
+}
+
+impl LaunchHost {
+    fn open() -> Result<Self> {
+        let serve = deep_state::require_instance()?;
+        let logs = PathBuf::from(std::env::var_os("SMOLVM_DATA_DIR")
+            .ok_or_else(|| failed("missing state directory"))?).join("managed");
+        deep_state::require_private_path(&logs)?;
+        directory(&logs, 0o700, 0, 0)?;
+        let namespace = runtime_namespace(&serve)?;
+        Ok(Self { serve, logs, namespace })
+    }
+
+    fn scope(&self, machine: &str) -> String {
+        smolvm_runtime_protocol::managed_scope_name(&self.serve, machine)
+    }
 }
 
 fn valid_incarnation(incarnation: &str) -> Result<()> {
@@ -367,7 +389,8 @@ pub(super) fn start_guest_ready(work: &Path, execution: &ExecutionRef, restored:
 pub(super) fn guest_pending(expected: &ExecutionRef) -> Result<Option<PathBuf>> {
     let Some(incarnation) = expected.incarnation_id.as_deref() else { return Ok(None) };
     valid_incarnation(incarnation)?;
-    Ok(Some(pending_path(&runtime_namespace()?.join(incarnation), expected)))
+    let namespace = runtime_namespace(&deep_state::require_instance()?)?;
+    Ok(Some(pending_path(&namespace.join(incarnation), expected)))
 }
 
 fn pin_gate(path: &Path) -> std::io::Result<Option<File>> {
@@ -424,38 +447,28 @@ pub(super) async fn wait_pending(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn runtime_namespace() -> Result<PathBuf> {
-    let serve = deep_state::require_instance()?;
+fn runtime_namespace(serve: &str) -> Result<PathBuf> {
     // Long deployment state paths can exceed sockaddr_un. Each namespace gets
     // its own root-owned directory under /run; VMMs can only write their leaf.
     let top = Path::new("/run/smolvm-custom");
     directory(top, 0o755, 0, 0)?;
     let run = top.join("managed");
     directory(&run, 0o711, 0, 0)?;
-    let ns = run.join(&serve);
+    let ns = run.join(serve);
     directory(&ns, 0o711, 0, 0)?;
     Ok(ns)
 }
 
-fn paths(incarnation: &str, logs: &Path) -> Result<(PathBuf, PathBuf, u32, u32)> {
-    valid_incarnation(incarnation)?;
-    let work = runtime_namespace()?.join(incarnation);
-    let uid_key = logs.join(incarnation);
-    directory(&uid_key, 0o700, 0, 0)?;
-    deep_state::prepare_uid_registry()?;
+fn prepare_workdir(work: &Path, uid_key: &Path) -> Result<(u32, u32)> {
+    directory(uid_key, 0o700, 0, 0)?;
     let (uid, gid) =
-        process::vm_drop_ids(Path::new(deep_state::UID_REGISTRY), &uid_key, None, None)
+        process::vm_drop_ids(Path::new(deep_state::UID_REGISTRY), uid_key, None, None)
             .ok_or_else(|| failed("a dedicated VMM UID is required"))??;
     if uid == 0 || gid == 0 {
         return Err(failed("invalid VMM UID"));
     }
-    directory(&work, 0o700, uid, gid)?;
-    Ok((
-        work.join("c.sock"),
-        logs.join(format!("{incarnation}.log")),
-        uid,
-        gid,
-    ))
+    directory(work, 0o700, uid, gid)?;
+    Ok((uid, gid))
 }
 
 fn launch_lock(logs: &Path, scope: &str) -> Result<Option<File>> {
@@ -477,26 +490,24 @@ fn launch_lock(logs: &Path, scope: &str) -> Result<Option<File>> {
 }
 
 fn prepare_launch(
-    client: &Client<'_>, serve: &str, preparation: Preparation, prepared: &PreparedLaunches,
+    client: &Client<'_>, host: &LaunchHost, preparation: Preparation, prepared: &PreparedLaunches,
 ) -> Result<bool> {
-    let logs = logs_dir()?;
-    let scope = systemd_scope::scope_name(&preparation.machine_name);
-    let Some(_launch_lock) = launch_lock(&logs, &scope)? else { return Ok(false) };
-    runtime_namespace()?;
+    let scope = host.scope(&preparation.machine_name);
+    let Some(_launch_lock) = launch_lock(&host.logs, &scope)? else { return Ok(false) };
     let Some(lock) = preparation.try_lock()? else { return Ok(false) };
     // A scan can race an abort or the real target launch. Recheck the live
     // durable intent while both sides share the preparation lock.
-    if !client.migration_preparations(serve).map_err(failed)?.contains(&preparation) {
+    if !client.migration_preparations(&host.serve).map_err(failed)?.contains(&preparation) {
         return Ok(false);
     }
     valid_incarnation(&preparation.incarnation_id)?;
-    let log = logs.join(format!("{}.log", preparation.incarnation_id));
-    let mut child = spawn_scoped(&preparation.operation_id, &preparation.machine_name,
+    let log = host.logs.join(format!("{}.log", preparation.incarnation_id));
+    let mut child = spawn_scoped(&preparation.operation_id, &preparation.machine_name, &scope,
         preparation.cpus, preparation.memory_mib, &log)?;
     let pid_start = match lock.record(child.id() as i32) {
         Ok(start) => start,
         Err(error) => {
-            discard_child(&mut child, &preparation.machine_name);
+            discard_child(&mut child, &preparation.machine_name, &scope);
             return Err(error.into());
         }
     };
@@ -507,7 +518,7 @@ fn prepare_launch(
     Ok(true)
 }
 
-fn spawn_scoped(operation: &str, machine: &str, cpus: u8, memory_mib: u32, log: &Path) -> Result<Child> {
+fn spawn_scoped(operation: &str, machine: &str, scope: &str, cpus: u8, memory_mib: u32, log: &Path) -> Result<Child> {
     let file = OpenOptions::new()
         .append(true)
         .create(true)
@@ -538,8 +549,8 @@ fn spawn_scoped(operation: &str, machine: &str, cpus: u8, memory_mib: u32, log: 
         cpu_quota_usec_per_sec: Some(u64::from(cpus) * 1_000_000),
         tasks_max: Some(256),
     };
-    if let Err(error) = systemd_scope::adopt_managed_scope(machine, &mut child, &caps) {
-        discard_child(&mut child, machine);
+    if let Err(error) = systemd_scope::adopt_managed_scope(machine, scope, &mut child, &caps) {
+        discard_child(&mut child, machine, scope);
         return Err(error);
     }
     tracing::info!(operation_id=%operation, machine=%machine,
@@ -547,193 +558,173 @@ fn spawn_scoped(operation: &str, machine: &str, cpus: u8, memory_mib: u32, log: 
     Ok(child)
 }
 
-fn discard_child(child: &mut Child, machine: &str) {
+fn discard_child(child: &mut Child, machine: &str, scope: &str) {
     drop(child.stdin.take());
     let _ = child.kill();
     if child.wait().is_ok() {
-        if let Err(error) = systemd_scope::stop_empty_managed_scope(machine) {
-            tracing::warn!(%machine, %error, "Empty managed scope cleanup");
-        }
+        repair_empty_scope(machine, scope);
     }
 }
 
-fn drive(client: &Client<'_>, plan: &Plan, prepared: &PreparedLaunches) -> Result<()> {
+fn drive(client: &Client<'_>, plan: &Plan, host: &LaunchHost, prepared: &PreparedLaunches) -> Result<()> {
     let launch = &plan.launch;
-    let logs = logs_dir()?;
-    // Serialize the same scope across Serve processes and retry attempts.
-    let scope = systemd_scope::scope_name(&plan.machine.name);
-    let Some(_scope_lock) = launch_lock(&logs, &scope)? else { return Ok(()) };
-    let binding = client
-        .binding(&launch.execution.instance_id)
-        .map_err(failed)?;
-    if binding.active_operation_id.as_deref() != Some(launch.operation_id.as_str()) {
+    let machine = &plan.machine.name;
+    let scope = host.scope(machine);
+    let Some(_scope_lock) = launch_lock(&host.logs, &scope)? else { return Ok(()) };
+    let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
+    if binding.active_operation_id.as_deref() != Some(&launch.operation_id) {
         return Ok(());
     }
-    if binding.incarnation_id.is_none()
-        && binding.execution_epoch == launch.execution.execution_epoch
-    {
-        return abort_launch(client, plan, &binding.expected());
-    }
-    let mut materializing = false;
-    if binding.incarnation_id.is_none() {
-        let prior = binding.expected();
-        match client.managed_launch_claimed(launch) {
-            Ok(true) => return Ok(()),
-            Ok(false) => (),
-            Err(error) if error.code == "E_CAPTURE_LOST" => {
-                return abort_launch(client, plan, &prior);
-            }
-            Err(error) => return Err(failed(error)),
-        }
-        if let Some(attempt) = &plan.boot_environment {
-            if attempt.expired() {
-                return abort_launch(client, plan, &prior);
-            }
-            if !boot_environment::received(plan) {
-                return Ok(());
-            }
-        }
-        materializing = plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some())
-            && !client.prepare_state_restore(launch, &prior).map_err(failed)?;
-    } else if binding.expected() != launch.execution {
-        return Err(failed("active incarnation differs from pending launch"));
-    }
+    let prior = binding.expected();
     let incarnation = launch.execution.incarnation_id.as_deref().ok_or_else(|| failed("missing incarnation"))?;
-    let (control, log, uid, gid) = paths(incarnation, &logs)?;
-    let mut child = None;
-    if binding.incarnation_id.is_none() {
-        let prior = binding.expected();
-        let network = plan.network_attachment_id().map(|attachment_id| WorkerNetworkScope {
-            socket: client.socket.into(), bundle_digest: client.bundle.into(), operation_id: launch.operation_id.clone(),
-            request_digest: launch.request_digest.clone(), instance_id: launch.execution.instance_id.clone(),
-            incarnation_id: incarnation.into(), execution_epoch: launch.execution.execution_epoch, attachment_id,
-        });
-        let preparation = prepared.lock().unwrap().get(&launch.operation_id)
-            .map(|parked| parked.preparation.clone());
-        let prep_lock = if let Some(preparation) = &preparation {
-            let Some(lock) = preparation.try_lock()? else {
-                // The abort path holds this lock only long enough to fence.
-                return Ok(());
-            };
-            Some(lock)
-        } else {
-            None
-        };
-        let mut prepared_child = None;
-        if let Some(mut parked) = prepared.lock().unwrap().remove(&launch.operation_id) {
-            let candidate = Preparation {
-                operation_id: launch.operation_id.clone(),
-                request_digest: launch.request_digest.clone(),
-                instance_id: launch.execution.instance_id.clone(),
-                incarnation_id: incarnation.into(),
-                execution_epoch: launch.execution.execution_epoch,
-                machine_name: plan.machine.name.clone(),
-                cpus: plan.machine.cpus,
-                memory_mib: plan.machine.memory_mib,
-            };
-            let valid = parked.preparation == candidate
-                && systemd_scope::verify_managed_adoption(&plan.machine.name, parked.child.as_mut().unwrap()).is_ok();
-            if valid {
-                prepared_child = parked.child.take();
-                tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
-            } else {
-                discard_child(&mut parked.child.take().unwrap(), &plan.machine.name);
-                prep_lock.as_ref().unwrap().clear()?;
-            }
+    valid_incarnation(incarnation)?;
+    let work = host.namespace.join(incarnation);
+    let control = work.join("c.sock");
+    if binding.incarnation_id.is_some() {
+        if prior != launch.execution {
+            return Err(failed("active incarnation differs from pending launch"));
         }
-        let mut proc = match prepared_child {
-            Some(child) => child,
-            None => spawn_scoped(&launch.operation_id, &plan.machine.name,
-                plan.machine.cpus, plan.machine.memory_mib, &log)?,
+        let watch = client.watch_managed_launches().map_err(failed)?;
+        return confirm(client, plan, &scope, &control, &watch, None);
+    }
+    if prior.execution_epoch == launch.execution.execution_epoch {
+        return abort_launch(client, plan, &scope, &prior);
+    }
+    match client.managed_launch_claimed(launch) {
+        Ok(true) => return Ok(()),
+        Ok(false) => (),
+        Err(error) if error.code == "E_CAPTURE_LOST" => return abort_launch(client, plan, &scope, &prior),
+        Err(error) => return Err(failed(error)),
+    }
+    if let Some(attempt) = &plan.boot_environment {
+        if attempt.expired() {
+            return abort_launch(client, plan, &scope, &prior);
+        }
+        if !boot_environment::received(plan) {
+            return Ok(());
+        }
+    }
+
+    let preparation = prepared.lock().unwrap().get(&launch.operation_id)
+        .map(|parked| parked.preparation.clone());
+    let prep_lock = match &preparation {
+        Some(preparation) => match preparation.try_lock()? {
+            Some(lock) => Some(lock),
+            None => return Ok(()), // Abort holds this lock while fencing the parked process.
+        },
+        None => None,
+    };
+    let mut parked = prepared.lock().unwrap().remove(&launch.operation_id);
+    let mut proc = None;
+    if let Some(parked) = &mut parked {
+        let mut child = parked.child.take().unwrap();
+        let candidate = Preparation {
+            operation_id: launch.operation_id.clone(),
+            request_digest: launch.request_digest.clone(),
+            instance_id: launch.execution.instance_id.clone(),
+            incarnation_id: incarnation.into(),
+            execution_epoch: launch.execution.execution_epoch,
+            machine_name: machine.clone(),
+            cpus: plan.machine.cpus,
+            memory_mib: plan.machine.memory_mib,
         };
-        let setup = (|| -> Result<()> {
-            if materializing {
-                // This scoped child still holds only its private boot pipe.
-                // Subscribe before rereading the exact operation to cover completion during adoption.
-                let watch = client.watch_managed_launches().map_err(failed)?;
-                let deadline = Instant::now() + Duration::from_secs(120);
-                while !client.prepare_state_restore(launch, &prior).map_err(failed)? {
-                    wait_launch_event(&watch, -1, deadline)?;
+        if parked.preparation == candidate && systemd_scope::verify_managed_adoption(&scope, &mut child).is_ok() {
+            tracing::info!(operation_id=%launch.operation_id, "Using fenced migration bootstrap");
+            proc = Some(child);
+        } else {
+            discard_child(&mut child, machine, &scope);
+            prep_lock.as_ref().unwrap().clear()?;
+        }
+    }
+
+    let prepare = || -> Result<_> {
+        // Subscribe before the first materialization check and keep the same
+        // subscription through control publication.
+        let watch = client.watch_managed_launches().map_err(failed)?;
+        let pending = plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some())
+            && !client.prepare_state_restore(launch, &prior).map_err(failed)?;
+        let ids = prepare_workdir(&work, &host.logs.join(incarnation))?;
+        Ok((watch, pending, ids))
+    };
+    let (mut proc, assets) = if let Some(proc) = proc {
+        (proc, prepare())
+    } else {
+        let log = host.logs.join(format!("{incarnation}.log"));
+        // The persisted plan supplied the exact cgroup and quota. Its child
+        // has only stdio until both scope placement and the Worker are ready.
+        thread::scope(|threads| -> Result<_> {
+            let spawn = threads.spawn(|| spawn_scoped(&launch.operation_id, machine, &scope,
+                plan.machine.cpus, plan.machine.memory_mib, &log));
+            let assets = prepare();
+            Ok((spawn.join().expect("managed bootstrap thread")?, assets))
+        })?
+    };
+    let startup = (|| -> Result<_> {
+        let (watch, mut pending, (uid, gid)) = assets?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while pending {
+            wait_launch_event(&watch, -1, deadline)?;
+            pending = !client.prepare_state_restore(launch, &prior).map_err(failed)?;
+        }
+        let permit = match client.issue_permit(launch, proc.id() as i32, uid) {
+            Ok(permit) => permit,
+            Err(error) => {
+                if plan.restore.is_none() && plan.network_attachment_id().is_some() && matches!(error.code.as_str(),
+                    "E_RESOURCE_LIMIT" | "E_INVALID_REQUEST" | "E_NETWORK_ATTACHMENT_CONFLICT" | "E_HOST_IO") {
+                    client.abort_managed_launch(launch, &prior).map_err(failed)?;
                 }
+                return Err(failed(error));
             }
-            let pid = proc.id() as i32;
-            let permit = match client.issue_permit(launch, pid, uid) {
-                Ok(permit) => permit,
-                Err(error) => {
-                    if plan.restore.is_none() && network.is_some() && matches!(error.code.as_str(),
-                        "E_RESOURCE_LIMIT" | "E_INVALID_REQUEST" | "E_NETWORK_ATTACHMENT_CONFLICT" | "E_HOST_IO") {
-                        abort_launch(client, plan, &prior)?;
-                    }
-                    return Err(failed(error));
-                }
-            };
-            if let Some(lock) = &prep_lock {
-                // Worker now has an exact launch claim for this PID. The
-                // parked process marker no longer owns its lifecycle.
-                lock.clear()?;
-            }
-            let boot = Boot {
-                plan: plan.clone(),
-                worker: client.socket.into(),
-                bundle: client.bundle.into(),
-                permit,
-                control: control.clone(),
-                helper: super::launch::measured_helper()?,
-                uid,
-                gid,
-                scope,
-                network,
-                environment: if plan.boot_environment.is_some() {
-                    Some(boot_environment::take(plan).ok_or_else(|| failed("boot environment attempt is unavailable"))?)
-                } else {
-                    None
-                },
-            };
-            let mut channel = proc
-                .stdin
-                .take()
-                .ok_or_else(|| failed("lost launch channel"))?;
-            let mut body = serde_json::to_vec(&boot).map_err(failed)?;
-            let result = channel.write_all(&body);
-            body.fill(0);
-            Ok(result?)
-        })();
-        if let Err(e) = setup {
-            discard_child(&mut proc, &plan.machine.name);
+        };
+        if let Some(lock) = &prep_lock {
+            lock.clear()?; // The Worker now owns the exact launch claim.
+        }
+        let boot = Boot {
+            plan: plan.clone(), worker: client.socket.into(), bundle: client.bundle.into(),
+            permit, control: control.clone(), helper: super::launch::measured_helper()?,
+            uid, gid, scope: scope.clone(),
+            environment: if plan.boot_environment.is_some() {
+                Some(boot_environment::take(plan).ok_or_else(|| failed("boot environment attempt is unavailable"))?)
+            } else {
+                None
+            },
+        };
+        let mut body = serde_json::to_vec(&boot).map_err(failed)?;
+        let result = proc.stdin.take().ok_or_else(|| failed("lost launch channel"))
+            .and_then(|mut channel| channel.write_all(&body).map_err(Into::into));
+        body.fill(0);
+        result?;
+        Ok(watch)
+    })();
+    let watch = match startup {
+        Ok(watch) => watch,
+        Err(error) => {
+            discard_child(&mut proc, machine, &scope);
             if let Some(lock) = &prep_lock {
                 let _ = lock.clear();
             }
-            return Err(e);
+            return Err(error);
         }
-        child = Some(proc);
-    }
-    // Reconcile a surviving child through its credential-checked native endpoint.
-    // Before registration a second process can never obtain the original claim.
-    let result = confirm(client, plan, &control, &mut child);
-    if let Some(mut proc) = child {
-        thread::spawn(move || {
-            let _ = proc.wait();
-        });
-    }
+    };
+    drop(prep_lock);
+    let result = confirm(client, plan, &scope, &control, &watch, Some(&mut proc));
+    thread::spawn(move || { let _ = proc.wait(); });
     result
 }
 
 fn confirm(
-    client: &Client<'_>,
-    plan: &Plan,
-    control: &Path,
-    child: &mut Option<Child>,
+    client: &Client<'_>, plan: &Plan, scope: &str, control: &Path,
+    watch: &ManagedLaunchWatch, mut child: Option<&mut Child>,
 ) -> Result<()> {
     let launch = &plan.launch;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let watch = client.watch_managed_launches().map_err(failed)?;
     let pidfd = child.as_ref().map(|c| {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, c.id(), 0u32) };
         if fd < 0 { return Err(std::io::Error::last_os_error()) }
         Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
     }).transpose()?;
-    // Only recovery needs to rediscover a surviving VMM. New children report
-    // the listening control endpoint directly.
+    let pidfd = pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    // A surviving VMM may have listened before it could publish to its Worker.
     if child.is_none() && control.exists() {
         match client.publish_launch_control(launch, control) {
             Ok(()) => (),
@@ -741,19 +732,22 @@ fn confirm(
             Err(error) => return Err(failed(error)),
         }
     }
+    if child.is_some() {
+        wait_launch_event(watch, pidfd, deadline)?;
+    }
     loop {
         let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
         if binding.active_operation_id.as_deref() != Some(&launch.operation_id) { return Ok(()); }
         let exited = child.as_mut().map(|p| p.try_wait()).transpose()?.flatten().is_some();
         if exited || child.is_none() {
-            if binding.incarnation_id.is_none() { return abort_launch(client, plan, &binding.expected()); }
+            if binding.incarnation_id.is_none() { return abort_launch(client, plan, scope, &binding.expected()); }
             if binding.expected() == launch.execution && client.fence_exit(&launch.execution).is_ok() {
                 let current = client.binding(&launch.execution.instance_id).map_err(failed)?;
-                return abort_launch(client, plan, &current.expected());
+                return abort_launch(client, plan, scope, &current.expected());
             }
             if exited { return Err(failed("execution exit not yet fenced")); }
         }
-        wait_launch_event(&watch, pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd), deadline)?;
+        wait_launch_event(watch, pidfd, deadline)?;
     }
 }
 
@@ -767,15 +761,15 @@ fn wait_launch_event(watch: &ManagedLaunchWatch, pidfd: i32, deadline: Instant) 
     Ok(())
 }
 
-fn abort_launch(client: &Client<'_>, plan: &Plan, expected: &ExecutionRef) -> Result<()> {
+fn abort_launch(client: &Client<'_>, plan: &Plan, scope: &str, expected: &ExecutionRef) -> Result<()> {
     client.abort_managed_launch(&plan.launch, expected).map_err(failed)?;
-    repair_empty_scope(plan);
+    repair_empty_scope(&plan.machine.name, scope);
     Ok(())
 }
 
-fn repair_empty_scope(plan: &Plan) {
-    if let Err(error) = systemd_scope::stop_empty_managed_scope(&plan.machine.name) {
-        tracing::warn!(machine=%plan.machine.name, %error, "Empty managed scope cleanup");
+fn repair_empty_scope(machine: &str, scope: &str) {
+    if let Err(error) = systemd_scope::stop_empty_managed_scope(machine, scope) {
+        tracing::warn!(%machine, %error, "Empty managed scope cleanup");
     }
 }
 
@@ -828,6 +822,15 @@ pub fn boot() -> Result<()> {
         socket: &boot.worker,
         bundle: &boot.bundle,
     };
+    let launch = &boot.plan.launch;
+    let incarnation_id = launch.execution.incarnation_id.as_ref().ok_or_else(|| failed("missing incarnation"))?;
+    let network_scope = boot.plan.network_attachment_id().map(|attachment_id| WorkerNetworkScope {
+        socket: boot.worker.clone(), bundle_digest: boot.bundle.clone(),
+        operation_id: launch.operation_id.clone(), request_digest: launch.request_digest.clone(),
+        instance_id: launch.execution.instance_id.clone(),
+        incarnation_id: incarnation_id.clone(),
+        execution_epoch: launch.execution.execution_epoch, attachment_id,
+    });
     let kernel = boot.plan.machine.kernel_cow();
     let mut imported = None;
     if let Some(restore) = boot.plan.restore.as_ref().filter(|_| kernel) {
@@ -876,8 +879,7 @@ pub fn boot() -> Result<()> {
         let disks = client
             .managed_disks(&boot.plan, &boot.permit, k.supports_managed_storage_floor())
             .map_err(failed)?;
-        let network = boot
-            .network
+        let network = network_scope
             .as_ref()
             .map(|scope| k.attach_prepared_worker_network(ctx, scope))
             .transpose()
@@ -925,7 +927,7 @@ pub fn boot() -> Result<()> {
         // A cold Guest starts with carrier. The restore path opens its TAP
         // only after the Worker records the Guest identity release.
         if boot.plan.restore.is_none() {
-            if let Some((scope, lease)) = boot.network.as_ref().zip(network.as_ref()) {
+            if let Some((scope, lease)) = network_scope.as_ref().zip(network.as_ref()) {
                 scope.publish_initial(lease).map_err(failed)?;
             }
         }

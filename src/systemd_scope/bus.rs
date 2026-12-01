@@ -100,15 +100,6 @@ pub(super) async fn set_properties(unit: &str, properties: &[Property<'_>]) -> R
         .map_err(|e| failed("SetUnitProperties", e))
 }
 
-pub(super) async fn unit_proxy(
-    manager: &Proxy<'_>,
-    unit: &str,
-    interface: &'static str,
-) -> zbus::Result<Proxy<'static>> {
-    let path: OwnedObjectPath = manager.call("GetUnit", &(unit,)).await?;
-    Proxy::new(manager.connection(), SERVICE, path, interface).await
-}
-
 /// Subscribe before the method call so a fast job can finish before its
 /// method reply without losing the JobRemoved notification.
 pub(super) async fn unit_job<B>(
