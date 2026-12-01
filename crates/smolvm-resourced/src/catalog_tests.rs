@@ -122,18 +122,20 @@ fn upgrades_both_version_30_capture_journals_without_losing_their_rows() {
             assert_eq!(journal.2, i64::from(cow));
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_backings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_digests", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
+            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 43);
         }
     }
 }
 
 #[test]
-fn upgrades_version_41_catalog_to_42_with_empty_verified_block_digests() {
+fn upgrades_version_41_catalog_with_verified_digests_and_exact_reader_leases() {
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("catalog.sqlite");
     let old = Catalog::open(&path, "boot", "initial").unwrap();
     old.db
-        .execute_batch("DROP TABLE verified_block_digests; PRAGMA user_version=41;")
+        .execute_batch("DROP TABLE verified_block_digests;
+                        ALTER TABLE statepoint_restore_leases DROP COLUMN reader_identity;
+                        PRAGMA user_version=41;")
         .unwrap();
     drop(old);
     let upgraded = Catalog::open(&path, "boot", "after-upgrade").unwrap();
@@ -142,7 +144,7 @@ fn upgrades_version_41_catalog_to_42_with_empty_verified_block_digests() {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        42
+        43
     );
     assert_eq!(
         upgraded
@@ -151,6 +153,10 @@ fn upgrades_version_41_catalog_to_42_with_empty_verified_block_digests() {
             .unwrap(),
         0
     );
+    assert!(upgraded.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statepoint_restore_leases') WHERE name='reader_identity')",
+        [], |row| row.get::<_, bool>(0),
+    ).unwrap());
 }
 
 #[test]

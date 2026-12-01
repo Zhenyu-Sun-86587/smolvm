@@ -475,7 +475,6 @@ impl Catalog {
             tx.execute_batch(include_str!("schema_boot_environment.sql"))?;
         }
         if version < 43 {
-            tx.execute("ALTER TABLE statepoint_restore_leases ADD COLUMN reader_identity TEXT", [])?;
             let previous_cut_in_flight: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM statepoints p JOIN operations o USING(operation_id)
                     WHERE json_extract(p.export_json,'$.purpose')='rollback_rescue' AND o.phase='NEW')
@@ -488,6 +487,13 @@ impl Catalog {
             )?;
             if previous_cut_in_flight {
                 return Err(conflict("E_SCHEMA_UNSUPPORTED", "finish the historical capture with its original Worker before upgrading"));
+            }
+            let reader_identity: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statepoint_restore_leases') WHERE name='reader_identity')",
+                [], |row| row.get(0),
+            )?;
+            if !reader_identity {
+                tx.execute("ALTER TABLE statepoint_restore_leases ADD COLUMN reader_identity TEXT", [])?;
             }
             tx.execute_batch(
                 "UPDATE root_refs SET owner_kind='statepoint_hibernate',revision=revision+1
