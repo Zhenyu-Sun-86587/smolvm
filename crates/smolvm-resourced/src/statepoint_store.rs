@@ -1144,11 +1144,9 @@ mod tests {
                 })).unwrap(),
             }),
         ).unwrap();
-        let (cut_digest, closure, mut file) = crate::backup_closure::read_live_cut(
+        let (cut_digest, closure, encoded) = crate::backup_closure::read_live_cut(
             root.path(), "image", "migration", &bundle, "reader:1",
         ).unwrap();
-        let mut encoded = Vec::new();
-        file.read_to_end(&mut encoded).unwrap();
         assert_eq!(cut_digest, digest(&encoded));
         assert_eq!(closure.captures[0].point, point);
         assert_eq!(closure.captures[0].manifest_digest, manifest.digest().unwrap());
