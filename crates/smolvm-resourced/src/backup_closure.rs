@@ -991,19 +991,17 @@ mod tests {
             block_digests: BTreeMap::new(),
             members: BTreeMap::new(),
         };
-        let mut member_digests = Some(BTreeMap::new());
+        let cancel = Cancel::default();
         enumerate(
             &points,
-            &File::open(&points).unwrap(),
             Path::new("p1"),
             0,
             &mut manifest.members,
-            &mut member_digests,
-            &Cancel::default(),
+            &cancel,
         )
         .unwrap();
         let closure = serde_json::to_string(&manifest).unwrap();
-        let digest_map = member_digests.unwrap();
+        let digest_map = digest_members(&File::open(&points).unwrap(), &manifest.members, &cancel).unwrap();
         let member = "statepoints/p1/pack/ram";
         assert_eq!(manifest.members[member], 3);
         assert_eq!(digest_map[member], digest(b"ram"));
