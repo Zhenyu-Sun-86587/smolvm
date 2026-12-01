@@ -1439,7 +1439,7 @@ impl Actor {
             }
             "arming" | "parking" | "source_return" | "waking" => {
                 if j.stage == "arming" && matches!(j.kind.as_str(), "vm_snapshot" | "hibernate")
-                    && !crate::machine_migration::cold_source_operation(c, &j.id)? {
+                    && !crate::machine_migration::source_operation(c, &j.id)? {
                     crate::saved_files::record_mounts(c, &ep, &j.id)?;
                 }
                 let job = j.clone();
