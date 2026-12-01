@@ -126,3 +126,83 @@ fn fork_and_access_resolve_linked_rows_to_original_rpc() {
         "running"
     );
 }
+
+#[test]
+fn bucket_attempt_wakes_only_its_migration_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog");
+    let c = Catalog::open(&path, "boot", "test").unwrap();
+    c.db.execute_batch(r#"INSERT INTO runtime_bundles VALUES('bundle','binary',1);
+        INSERT INTO machine_migrations(migration_id,ticket_digest,ticket_json,side,instance_id,native_operation_id,state)
+        VALUES ('m1','digest','{"source":{"bundle_digest":"bundle"}}','source','vm','first','complete'),
+               ('m2','digest','{"source":{"bundle_digest":"bundle"}}','source','vm','second','preparing')"#).unwrap();
+    let mut writer = crate::native_control::actor_db(&path).unwrap();
+    let changes = Changes::install(&mut writer).unwrap();
+    let mut waiters = Waiters::default();
+    let subscribe = |waiters: &mut Waiters, id: &str| {
+        let (server, peer) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let cursor = migration_cursor(&c, "bundle", "vm", id).unwrap();
+        let request = Request::for_operation(
+            METHOD,
+            None,
+            None,
+            "deep".into(),
+            "bundle".into(),
+            None,
+            json!({"operation_id":id,"instance_id":"vm","after_revision":0,"after_migration_cursor":cursor}),
+        );
+        waiters.add(&c, server, request, "bundle".into()).unwrap();
+        peer
+    };
+    let first = subscribe(&mut waiters, "first");
+    let second = subscribe(&mut waiters, "second");
+    let insert = "INSERT INTO bucket_storage_attempts(attempt_id,instance_id,bundle_digest,expected_json,target,phase)
+                  VALUES (?,'vm','bundle','{}','automatic','upload')";
+    let attempt = crate::managed::key("first", "bucket-boundary", 0);
+    let tx = writer.transaction().unwrap();
+    tx.execute(insert, [&attempt]).unwrap();
+    tx.rollback().unwrap();
+    waiters.progress(&c, changes.take()).unwrap();
+    assert_eq!(waiters.0.len(), 2);
+
+    writer.execute(insert, [&attempt]).unwrap();
+    waiters.progress(&c, changes.take()).unwrap();
+    let read = |s: &Socket| -> Value {
+        serde_json::from_slice(&ipc::receive_packet(s).unwrap().body).unwrap()
+    };
+    assert_eq!(
+        read(&first)["result"]["observed"]["migration_cursor"],
+        migration_cursor(&c, "bundle", "vm", "first").unwrap()
+    );
+    assert_eq!(waiters.0.len(), 1);
+
+    let tail = subscribe(&mut waiters, "first");
+    writer.execute_batch("INSERT INTO operations VALUES('second','launch','digest','deep','vm','bundle',0,NULL,'NEW','NONE',1)").unwrap();
+    waiters.progress(&c, changes.take()).unwrap();
+    assert_eq!(
+        read(&second)["result"]["observed"]["migration_cursor"],
+        migration_cursor(&c, "bundle", "vm", "second").unwrap()
+    );
+    assert_eq!(waiters.0.len(), 1);
+
+    // Even a changed row from a rollback on an existing attempt cannot publish a new cursor.
+    let tx = writer.transaction().unwrap();
+    tx.execute(
+        "UPDATE bucket_storage_attempts SET phase='ready' WHERE attempt_id=?",
+        [&attempt],
+    )
+    .unwrap();
+    tx.rollback().unwrap();
+    waiters.progress(&c, changes.take()).unwrap();
+    assert_eq!(waiters.0.len(), 1);
+    for waiter in waiters.0.values_mut().flatten() {
+        waiter.deadline = Instant::now();
+    }
+    waiters.reap(&c, &[]);
+    assert_eq!(
+        read(&tail)["result"],
+        json!({"changed":false,"observed":null})
+    );
+    assert!(waiters.0.is_empty());
+}

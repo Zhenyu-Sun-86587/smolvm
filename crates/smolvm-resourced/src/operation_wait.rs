@@ -3,7 +3,7 @@
 
 use crate::catalog::Catalog;
 use crate::ipc::{self, Fault, Request, Result, PROTOCOL};
-use rusqlite::{functions::FunctionFlags, params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use socket2::Socket;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,10 @@ fn absent() -> Fault {
     Fault::new("E_NOT_FOUND", "no operation in this Worker binding")
 }
 
+fn boundary_attempt(operation: &str) -> String {
+    crate::managed::key(operation, "bucket-boundary", 0)
+}
+
 pub(crate) fn migration_cursor(catalog: &Catalog, bundle: &str, instance: &str, operation: &str) -> Result<String> {
     // A migration can have a reserved side before its native operation exists.
     let fields: String = catalog.db.query_row(
@@ -43,7 +47,7 @@ pub(crate) fn migration_cursor(catalog: &Catalog, bundle: &str, instance: &str, 
                 AND b.instance_id=m.instance_id AND b.bundle_digest=?1
              WHERE m.native_operation_id=?2 AND m.instance_id=?3
                 AND json_extract(m.ticket_json,'$.'||m.side||'.bundle_digest')=?1",
-            params![bundle, operation, instance, crate::managed::key(operation, "bucket-boundary", 0)], |r| r.get(0),
+            params![bundle, operation, instance, boundary_attempt(operation)], |r| r.get(0),
     ).optional()?.ok_or_else(absent)?;
     Ok(ipc::sha256_digest(fields.as_bytes()))
 }
@@ -56,7 +60,7 @@ const DEPENDENTS: &[(&str, &str)] = &[
     ("statepoints", "SELECT operation_id FROM statepoints WHERE rowid=?"),
     ("target_activations", "SELECT operation_id FROM target_activations WHERE rowid=?"),
     ("machine_migrations", "SELECT native_operation_id FROM machine_migrations WHERE rowid=?"),
-    ("bucket_storage_attempts", "SELECT m.native_operation_id FROM bucket_storage_attempts b JOIN machine_migrations m USING(instance_id) WHERE b.rowid=? AND b.attempt_id=bucket_boundary(m.native_operation_id)"),
+    ("bucket_storage_attempts", "SELECT 'bucket/'||attempt_id FROM bucket_storage_attempts WHERE rowid=?"),
     ("lifecycle_protections", "SELECT 'access/'||?"),
     ("lifecycle_decisions", "SELECT 'access/'||p.rowid FROM lifecycle_decisions d JOIN lifecycle_protections p ON p.instance_id=d.instance_id AND p.wake_operation=d.id WHERE d.rowid=?"),
 ];
@@ -67,9 +71,6 @@ pub(crate) struct Changes(Arc<Mutex<Keys>>);
 
 impl Changes {
     pub(crate) fn install(db: &mut Connection) -> rusqlite::Result<Self> {
-        db.create_scalar_function("bucket_boundary", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-            Ok(crate::managed::key(&ctx.get::<String>(0)?, "bucket-boundary", 0))
-        })?;
         let changes = Self::default();
         let pending = changes.clone();
         db.update_hook(Some(move |_, _: &str, table: &str, row| {
@@ -108,7 +109,7 @@ impl Waiter {
         }
         if let Some(cursor) = &c.after_migration_cursor {
             let current = migration_cursor(catalog, &self.bundle, &c.instance_id, &c.operation_id)?;
-            return Ok((c.operation_id.clone(), (current != *cursor).then(|| json!({"migration_cursor":current}))));
+            return Ok((format!("bucket/{}", boundary_attempt(&c.operation_id)), (current != *cursor).then(|| json!({"migration_cursor":current}))));
         }
         let revision: i64 = catalog.db.query_row(
             "SELECT revision FROM operations WHERE operation_id=? AND instance_id=? AND route_id='deep' AND bundle_digest=?",
@@ -209,7 +210,12 @@ impl Waiters {
         for (index, row) in keys {
             if let Some(index) = index {
                 let mut stmt = catalog.db.prepare_cached(DEPENDENTS[index].1)?;
-                affected.extend(stmt.query_map([row], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+                for key in stmt.query_map([row], |r| r.get::<_, String>(0))? {
+                    let key = key?;
+                    // A native operation and its Bucket attempt feed the same migration cursor.
+                    if !key.contains('/') { affected.insert(format!("bucket/{}", boundary_attempt(&key))); }
+                    affected.insert(key);
+                }
             }
         }
         for key in affected {
