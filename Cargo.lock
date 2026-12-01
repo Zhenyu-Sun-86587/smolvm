@@ -4333,6 +4333,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "notify",
+ "once_cell",
  "parking_lot",
  "pkg-config",
  "rand 0.10.3",

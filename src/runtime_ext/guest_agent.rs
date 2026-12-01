@@ -17,18 +17,9 @@ const MAX_PAYLOAD: usize = 512 * 1024;
 
 pub(super) fn router() -> Router<PathBuf> {
     Router::new()
-        .route(
-            "/api/v1/runtime-ext/v1/instances/{id}/guest/ping",
-            post(ping),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/instances/{id}/guest/exec",
-            post(exec),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/instances/{id}/guest/upload",
-            post(upload),
-        )
+        .route("/instances/{id}/guest/ping", post(ping))
+        .route("/instances/{id}/guest/exec", post(exec))
+        .route("/instances/{id}/guest/upload", post(upload))
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,7 @@
 //! Deep Runtime Bundle negotiation over the existing full Serve listener.
 use crate::api::error::ApiError;
 use axum::Json;
+use once_cell::sync::OnceCell;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "deep-runtime")]
 use smolvm_resourced::client::fault;
@@ -8,7 +9,6 @@ use smolvm_runtime_protocol::Handshake;
 use std::{
     fs::File,
     io::{BufReader, Read},
-    sync::OnceLock,
 };
 
 struct InstalledProfile {
@@ -20,11 +20,10 @@ struct InstalledProfile {
     #[cfg(feature = "deep-runtime")]
     helper: Result<Option<[u8; 32]>, String>,
     #[cfg(feature = "deep-runtime")]
-    measured: OnceLock<Option<smolvm_runtime_protocol::MeasuredRelease>>,
+    measured: OnceCell<Option<smolvm_runtime_protocol::MeasuredRelease>>,
 }
 
-static PROFILE: OnceLock<InstalledProfile> = OnceLock::new();
-static PROFILE_INIT: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+static PROFILE: OnceCell<InstalledProfile> = OnceCell::new();
 #[cfg(feature = "deep-runtime")]
 mod guest_agent;
 #[cfg(feature = "deep-runtime")]
@@ -35,17 +34,7 @@ pub(crate) mod managed;
 pub(crate) mod boot_environment;
 
 fn installed_profile() -> Result<&'static InstalledProfile, String> {
-    if let Some(profile) = PROFILE.get() {
-        return Ok(profile);
-    }
-    // Serialize the expensive read across async negotiation and synchronous
-    // launch. An invalid or missing installation can be retried.
-    let _init = PROFILE_INIT.lock();
-    if let Some(profile) = PROFILE.get() {
-        return Ok(profile);
-    }
-    let profile = read_installed_profile()?;
-    Ok(PROFILE.get_or_init(|| profile))
+    PROFILE.get_or_try_init(read_installed_profile)
 }
 
 fn read_installed_profile() -> Result<InstalledProfile, String> {
@@ -101,7 +90,7 @@ fn read_installed_profile() -> Result<InstalledProfile, String> {
         #[cfg(feature = "deep-runtime")]
         manifest,
         #[cfg(feature = "deep-runtime")]
-        measured: OnceLock::new(),
+        measured: OnceCell::new(),
     })
 }
 #[cfg(feature = "deep-runtime")]
@@ -212,54 +201,34 @@ pub(crate) async fn capabilities() -> Result<Json<Handshake>, ApiError> {
 
 /// Read durable receipts from the operator-selected Worker on the private Serve socket.
 pub fn worker_operations_router(socket: std::path::PathBuf) -> axum::Router {
-    let router = axum::Router::new().route(
-        "/api/v1/runtime-ext/v1/operations/{id}",
-        axum::routing::get(operation),
-    );
+    let router = worker_routes();
+    #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
+    managed::dispatch(socket.clone());
+    router.with_state(socket)
+}
+
+fn worker_routes() -> axum::Router<std::path::PathBuf> {
+    use axum::{routing::get, Router};
+    #[cfg(feature = "deep-runtime")]
+    use axum::routing::post;
+
+    let router = Router::new().route("/operations/{id}", get(operation));
     #[cfg(feature = "deep-runtime")]
     let router = router
-        .route(
-            "/api/v1/runtime-ext/v1/operations",
-            axum::routing::post(submit),
-        )
-        .route("/api/v1/runtime-ext/v1/operations/{id}/retry", axum::routing::post(retry_fork))
-        .route(
-            "/api/v1/runtime-ext/v1/operations/{id}/cancel",
-            axum::routing::post(cancel),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/instances/{id}/inventory",
-            axum::routing::get(inventory),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/instances/{id}/resources",
-            axum::routing::post(native_resources),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/machines/{name}/execution",
-            axum::routing::get(machine_execution),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/volumes",
-            axum::routing::post(apply_volume),
-        )
-        .route(
-            "/api/v1/runtime-ext/v1/volumes/{id}",
-            axum::routing::get(volume),
-        )
+        .route("/operations", post(submit))
+        .route("/operations/{id}/retry", post(retry_fork))
+        .route("/operations/{id}/cancel", post(cancel))
+        .route("/instances/{id}/inventory", get(inventory))
+        .route("/instances/{id}/resources", post(native_resources))
+        .route("/machines/{name}/execution", get(machine_execution))
+        .route("/volumes", post(apply_volume))
+        .route("/volumes/{id}", get(volume))
         .merge(guest_agent::router());
     #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
-    let router = {
-        managed::dispatch(socket.clone());
-        router.route(
-            "/api/v1/runtime-ext/v1/machines/{name}/binding",
-            axum::routing::get(machine_binding),
-        ).route(
-            "/api/v1/runtime-ext/v1/boot-environment",
-            axum::routing::get(boot_environment::probe).post(boot_environment::submit),
-        )
-    };
-    router.with_state(socket)
+    let router = router
+        .route("/machines/{name}/binding", get(machine_binding))
+        .route("/boot-environment", get(boot_environment::probe).post(boot_environment::submit));
+    Router::new().nest("/api/v1/runtime-ext/v1", router)
 }
 
 #[cfg(feature = "deep-runtime")]
@@ -506,12 +475,75 @@ async fn machine_binding(
     .await
 }
 
-#[cfg(all(test, feature = "deep-runtime"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    #[cfg(feature = "deep-runtime")]
     use serde_json::json;
+    use std::sync::Arc;
+    #[cfg(feature = "deep-runtime")]
     use std::{fs, process::Command};
+    use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn worker_routes_preserve_paths_methods_and_public_capabilities() {
+        let work = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&work.path().join("registry.db")).unwrap();
+        let state = Arc::new(crate::api::state::ApiState::with_db(db));
+        let app = crate::api::create_router(state, vec![])
+            .merge(worker_routes().with_state(work.path().join("worker.sock")));
+        let request = |method: &str, path: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{"))
+                    .unwrap(),
+            )
+        };
+        let routes = [("GET", "/operations/op_fixture"), ("GET", "/capabilities")].into_iter();
+        #[cfg(feature = "deep-runtime")]
+        let routes = routes.chain([
+            ("POST", "/operations"),
+            ("POST", "/operations/op_fixture/retry"),
+            ("POST", "/operations/op_fixture/cancel"),
+            ("GET", "/instances/instance_fixture/inventory"),
+            ("POST", "/instances/instance_fixture/resources"),
+            ("GET", "/machines/machine_fixture/execution"),
+            ("GET", "/machines/machine_fixture/binding"),
+            ("POST", "/instances/instance_fixture/guest/ping"),
+            ("POST", "/instances/instance_fixture/guest/exec"),
+            ("POST", "/instances/instance_fixture/guest/upload"),
+            ("POST", "/volumes"),
+            ("GET", "/volumes/volume_fixture"),
+            ("GET", "/boot-environment"),
+            ("POST", "/boot-environment"),
+        ]);
+        for (method, suffix) in routes {
+            let path = format!("/api/v1/runtime-ext/v1{suffix}");
+            let expected = if method == "POST" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(request(method, &path).await.unwrap().status(), expected, "{method} {path}");
+            assert_eq!(request("PUT", &path).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED, "PUT {path}");
+        }
+        assert_eq!(
+            request("GET", "/operations/op_fixture").await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+        );
+        #[cfg(not(feature = "deep-runtime"))]
+        assert_eq!(
+            request("POST", "/api/v1/runtime-ext/v1/operations").await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+        );
+    }
+
+    #[cfg(feature = "deep-runtime")]
     #[tokio::test]
     async fn launch_and_capabilities_share_the_verified_installation() {
         const CHILD: &str = "SMOLVM_TEST_INSTALLED_PROFILE";
