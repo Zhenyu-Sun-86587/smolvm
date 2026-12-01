@@ -450,14 +450,6 @@ pub(crate) struct SourceRoundInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct AbortInput {
-    #[serde(flatten)]
-    migration: Input,
-    side: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct QueryInput {
     migration_id: String,
     #[serde(default)]
@@ -467,6 +459,7 @@ pub(crate) struct QueryInput {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PrecopyStreamChunk {
     pub hash: String,
     pub compressed_bytes: u64,
@@ -475,6 +468,7 @@ pub(crate) struct PrecopyStreamChunk {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PrecopyStreamHeader {
     pub protocol: String,
     pub migration_id: String,
@@ -914,11 +908,14 @@ impl crate::worker::Worker {
         request: &Request,
         descriptors: Vec<OwnedFd>,
     ) -> Result<Value> {
-        let input: Input = request.payload()?;
+        let round: SourceRoundInput = request.payload()?;
+        let input = round.migration;
         input.validate(&self.catalog, request)?;
         let ticket = input.ticket();
         if ticket.mode != "live"
             || input.request.step != "preflight_target"
+            || round.round == 0
+            || round.max_bytes.is_some()
             || descriptors.len() != 1
             || request.fd_table.len() != 1
             || request.fd_table[0].role != PRECOPY_STREAM_ROLE
@@ -928,12 +925,8 @@ impl crate::worker::Worker {
                 "invalid target precopy receive scope or descriptor",
             ));
         }
-        if let Some((phase, decision)) = state(&self.catalog, &input)? {
-            if decision.is_some()
-                || matches!(phase.as_str(), "aborted" | "aborting" | "active" | "complete")
-            {
-                return Err(fenced("target migration is closed to precopy intake"));
-            }
+        if !matches!(state(&self.catalog, &input)?, Some((phase, None)) if phase == "reserved") {
+            return Err(fenced("target migration has no open precopy reservation"));
         }
         let mut stream = unix_stream_from_fd(descriptors.into_iter().next().unwrap())?;
         let mut prefix = [0u8; 4];
@@ -949,6 +942,7 @@ impl crate::worker::Worker {
         if header.protocol != "MigrationPrecopyStream/1"
             || header.migration_id != ticket.id
             || header.ticket_digest != input.ticket_digest
+            || header.round != round.round
             || header.chunks.len() > MAX_ROUND_CHUNKS
         {
             return Err(precopy_invalid("precopy stream header scope differs from ticket"));
@@ -1079,26 +1073,23 @@ impl crate::worker::Worker {
     }
 
     pub(crate) fn migration_precopy_abort(&mut self, request: &Request) -> Result<Value> {
-        let input: AbortInput = request.payload()?;
-        input.migration.validate(&self.catalog, request)?;
-        let id = input.migration.ticket().id.clone();
-        match input.side.as_str() {
-            "source" => {
-                self.abort_source_precopy_if_any(Some(&id));
-                // Also issue an unconditional PRECOPY_ABORT to the live source
-                // VMM if reachable, in case the Worker restarted mid-precopy.
-                if let Ok((execution, _)) = source_plan(&self.catalog, &input.migration) {
-                    if let Ok(endpoint) =
-                        NativeEndpoint::load(&self.catalog.db, &execution.incarnation_id, &self.boot)
-                    {
-                        let _ = endpoint.precopy_abort(None);
-                    }
+        let input: Input = request.payload()?;
+        input.validate(&self.catalog, request)?;
+        if input.ticket().mode != "live" || input.request.step != "inspect_source" {
+            return Err(Fault::invalid("invalid precopy source"));
+        }
+        let known = self.statepoints.precopy.active.is_some();
+        self.abort_source_precopy_if_any(Some(&input.ticket().id));
+        // A restarted Worker has no pre-copy state. Match the exact source
+        // execution before clearing the VMM's abandoned dirty epoch.
+        if !known {
+            if let Ok((execution, _)) = source_plan(&self.catalog, &input) {
+                if let Ok(endpoint) =
+                    NativeEndpoint::load(&self.catalog.db, &execution.incarnation_id, &self.boot)
+                {
+                    let _ = endpoint.precopy_abort(None);
                 }
             }
-            "target" => {
-                self.precopy_target.remove(&id);
-            }
-            _ => return Err(Fault::invalid("invalid precopy abort side")),
         }
         Ok(json!({"aborted": true}))
     }

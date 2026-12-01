@@ -6,6 +6,7 @@
 use crate::ipc::{Fault, Result};
 use rusqlite::{Transaction, params};
 use std::io::{self, Read};
+use std::os::fd::OwnedFd;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -18,6 +19,12 @@ pub(crate) const MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) fn deferred() -> Fault {
     Fault::new(DEFERRED, "waiting for local bulk I/O")
+}
+
+pub(crate) fn wait_exit(pidfd: OwnedFd) -> Fault {
+    let mut fault = deferred();
+    fault.exit_fd = Some(pidfd);
+    fault
 }
 
 pub(crate) fn busy() -> Fault {

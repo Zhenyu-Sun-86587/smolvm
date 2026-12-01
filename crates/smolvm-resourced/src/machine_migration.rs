@@ -2468,6 +2468,18 @@ fn abort_target_tap(catalog: &Catalog, network: &mut NetworkRuntime, input: &Inp
 }
 
 impl crate::worker::Worker {
+    fn release_source_pin(&mut self, input: &Input) -> Result<()> {
+        let source = &input.ticket().source;
+        let route = digest(format!("{}\0{}", source.runtime_instance_id, source.bundle_digest).as_bytes());
+        let ticket = digest(input.ticket_digest.as_bytes());
+        let id = format!("migration-{}-{}", &ticket[7..39], &route[7..31]);
+        let request = input.native(source.execution.clone(), json!({"backup_id":id}));
+        match self.backup_closures.release(&mut self.catalog, &request) {
+            Err(fault) if fault.code != "E_NOT_FOUND" => Err(fault),
+            _ => Ok(()),
+        }
+    }
+
     fn cold_migration_source_exited(&mut self, input: &Input) -> Result<bool> {
         let source = &input.ticket().source;
         if input.ticket().mode != "cold" || source.execution.incarnation_id.is_none() {
@@ -2608,6 +2620,9 @@ impl crate::worker::Worker {
                 }
                 "resume_source" => abort_receipt(&input)?,
                 _ => (),
+            }
+            if matches!(step, "resume_source" | "finalize_source") {
+                self.release_source_pin(&input)?;
             }
             return Ok(result);
         }
@@ -2758,15 +2773,13 @@ impl crate::worker::Worker {
                 if decision.is_none() =>
             {
                 self.catalog.db.execute(
-                    "UPDATE machine_migrations SET state='aborting' WHERE migration_id=?",
+                    "UPDATE machine_migrations SET state='aborting' WHERE migration_id=? AND state<>'aborting'",
                     [&input.ticket().id],
                 )?;
                 if let Some(preparation) = crate::migration_preparation::lookup(&self.catalog, &input.op())? {
-                    if !crate::migration_preparation::fence(
+                    crate::migration_preparation::fence(
                         &self.catalog, &self.boot, &input.endpoint().bundle_digest, &preparation,
-                    )? {
-                        return Err(pending("waiting for the prepared target launch process to exit"));
-                    }
+                    )?;
                 }
                 match self.catalog.operation(&input.op()) {
                     Ok(operation) if operation.phase == "NEW" => {
@@ -2784,7 +2797,7 @@ impl crate::worker::Worker {
                         };
                         let epoch = if let Some(execution) = execution {
                             if !self.stop_vmm(&execution)? {
-                                return Err(pending("waiting for held target writers to exit"));
+                                return Err(self.wait_migration_exit(&execution.incarnation_id));
                             }
                             self.finalize_scoped_execution(execution)?;
                             input.endpoint().execution.execution_epoch
@@ -2832,7 +2845,7 @@ impl crate::worker::Worker {
                 if cancelled_capture.as_deref().is_some_and(|capture| {
                     !self.statepoints.discard_restore_preparation(capture)
                 }) {
-                    return Err(pending("waiting for cancelled target StatePoint preparation to exit"));
+                    return Err(crate::bulk_work::deferred());
                 }
                 self.statepoints.discard_imported_restore(&input.ticket().id);
                 self.precopy_target.remove(&input.ticket().id);
@@ -2861,6 +2874,7 @@ impl crate::worker::Worker {
                 abort_receipt(&input)?;
                 self.statepoints.take_migration_cut(&input.op());
                 if self.cold_migration_source_exited(&input)? {
+                    self.release_source_pin(&input)?;
                     return remember(&mut self.catalog, &input, "resumed",
                         json!({"details":{"stopped_execution":execution_json(&input.ticket().source.execution)}}));
                 }
@@ -2894,6 +2908,7 @@ impl crate::worker::Worker {
                     Err(error) if error.code == "E_NOT_FOUND" => (),
                     Err(error) => return Err(error),
                 }
+                self.release_source_pin(&input)?;
                 let reopened = if input.endpoint().execution.incarnation_id.is_some() {
                     let native = input.native_current();
                     let execution = self.scoped_execution(&native)?;
@@ -2924,6 +2939,7 @@ impl crate::worker::Worker {
                 record_decision(&self.catalog, &input, decision.as_deref())?;
                 if input.endpoint().execution.incarnation_id.is_none() {
                     finish_stopped_source(&mut self.catalog, &self.objects, &input)?;
+                    self.release_source_pin(&input)?;
                     return remember(&mut self.catalog, &input, "complete", json!({}));
                 }
                 if input.ticket().mode == "cold" {
@@ -2942,13 +2958,14 @@ impl crate::worker::Worker {
                             return Err(fenced("source cannot retire without its exact stopped cut"));
                         }
                         if !self.stop_vmm(&execution)? {
-                            return Err(pending("waiting for the old VMM and private writer heads to exit"));
+                            return Err(self.wait_migration_exit(&execution.incarnation_id));
                         }
                         self.finalize_scoped_execution(execution)?;
                     }
                     if self.catalog.operation(&input.op())?.phase != "COMPLETED" {
                         return Err(fenced("the disk-only migration source did not retire"));
                     }
+                    self.release_source_pin(&input)?;
                     return remember(&mut self.catalog, &input, "complete", json!({}));
                 }
                 let mut record = source_point(&self.catalog, &input)?;
@@ -2957,16 +2974,18 @@ impl crate::worker::Worker {
                 }
                 if record.phase == "stop_committed" {
                     record = self.drive_statepoint_stop(record)?;
+                    if record.phase == "stop_committed" {
+                        return Err(self.wait_migration_exit(&record.point.incarnation_id));
+                    }
                 }
                 if record.phase != "hibernated" {
-                    return Err(pending(
-                        "waiting for the old VMM and private writer heads to exit",
-                    ));
+                    return Err(fenced("source StatePoint is not retired"));
                 }
                 self.catalog.db.execute("UPDATE root_refs SET state='dropped',revision=revision+1
                     WHERE owner_kind='statepoint_hibernate' AND owner_id=? AND resource_id=? AND state='active'",
                     params![record.point.capture_id,record.point.representation_id])?;
                 self.abort_source_precopy_if_any(Some(&input.ticket().id));
+                self.release_source_pin(&input)?;
                 remember(&mut self.catalog, &input, "complete", json!({}))
             }
             ("finalize_target", "active") => {

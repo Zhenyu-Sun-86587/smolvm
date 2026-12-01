@@ -56,6 +56,7 @@ pub struct Fault {
     pub code: &'static str,
     pub message: String,
     pub(crate) operation_change: Option<Value>,
+    pub(crate) exit_fd: Option<OwnedFd>,
 }
 
 impl Fault {
@@ -64,6 +65,7 @@ impl Fault {
             code,
             message: message.into(),
             operation_change: None,
+            exit_fd: None,
         }
     }
 

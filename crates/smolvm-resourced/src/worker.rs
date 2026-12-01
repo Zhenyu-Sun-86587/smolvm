@@ -124,7 +124,7 @@ pub(crate) struct Worker {
     lifecycle:crate::lifecycle_controller::Controller,
     resize: crate::resource_resize::Controller,
     bucket: crate::bucket_online::Actor,
-    backup_closures: crate::backup_closure::Actor,
+    pub(crate) backup_closures: crate::backup_closure::Actor,
     pub(crate) closure_imports: crate::disk_closure_import::Actor,
     pub(crate) precopy_target: crate::machine_migration::precopy::TargetPrecopyStore,
 }
@@ -2171,6 +2171,13 @@ impl Worker {
         self.signal_stop_vmm(source, libc::SIGTERM)
     }
 
+    pub(crate) fn wait_migration_exit(&self, incarnation: &str) -> Fault {
+        match self.executions[incarnation].try_clone() {
+            Ok(pidfd) => crate::bulk_work::wait_exit(pidfd),
+            Err(error) => broker_error(error),
+        }
+    }
+
     fn signal_stop_vmm(&mut self, source: &Execution, signal: i32) -> Result<bool> {
         if source.host_boot_id == self.boot && source.phase != "exited" {
             if let Some(pidfd) = self.executions.get(&source.incarnation_id) {
@@ -3010,11 +3017,11 @@ fn serve(
                 now + maintenance_interval
             };
         }
-        if (worker.backup_closures.active()
+        let bulk_due = (worker.backup_closures.active()
             || worker.closure_imports.active()
-            || !deferred.is_empty())
-            && (capture_notified || Instant::now() >= next_bulk_check)
-        {
+            || deferred.iter().any(|reply| reply.exit_fd.is_none()))
+            && (capture_notified || Instant::now() >= next_bulk_check);
+        if bulk_due {
             // Complete admitted work independently of the client socket.
             // A failed, disconnected or stale reply cannot hold either lane.
             worker.backup_closures.reap(&mut worker.catalog);
@@ -3024,13 +3031,6 @@ fn serve(
             {
                 worker.statepoints.remember_imported_restore(point);
             }
-            deferred.retain(|reply| match reply.progress(&mut worker) {
-                Ok(pending) => pending,
-                Err(error) => {
-                    eprintln!("resourced bulk reply: {error}");
-                    false
-                }
-            });
             next_bulk_check = Instant::now() + Duration::from_millis(50);
         }
         if Instant::now() >= next_guard_check {
@@ -3079,10 +3079,14 @@ fn serve(
         pending.extend(worker.activation.events().map(|event| libc::pollfd {
             fd: event.fd(), events: libc::POLLIN, revents: 0,
         }));
+        let first_exit_fd = pending.len();
+        pending.extend(deferred.iter().filter_map(|reply| reply.exit_fd.as_ref()).map(|fd| {
+            libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }
+        }));
         let maintenance_due = next_stop_check.min(next_capture_check).min(next_guard_check);
         let deadline = if worker.backup_closures.active()
             || worker.closure_imports.active()
-            || !deferred.is_empty()
+            || deferred.iter().any(|reply| reply.exit_fd.is_none())
         {
             maintenance_due.min(next_bulk_check)
         } else {
@@ -3092,7 +3096,7 @@ fn serve(
         let waiter_due = operation_waiters.poll(&mut pending);
         let deadline = waiter_due.map_or(deadline, |due| deadline.min(due));
         let now = Instant::now();
-        let wait = if next_capture_check <= now {
+        let wait = if next_capture_check <= now || bulk_due {
             0
         } else {
             deadline.saturating_duration_since(now).as_millis().max(1) as i32
@@ -3112,6 +3116,18 @@ fn serve(
         if waiter_due.is_some_and(|at| Instant::now() >= at) || polled_waiters.iter().any(|p| p.revents != 0) {
             operation_waiters.reap(&worker.catalog, polled_waiters);
         }
+        let mut exits = pending[first_exit_fd..first_waiter_fd].iter();
+        deferred.retain_mut(|reply| {
+            let ready = match reply.exit_fd {
+                Some(_) => exits.next().unwrap().revents & (libc::POLLIN | libc::POLLHUP) != 0,
+                None => bulk_due,
+            };
+            if !ready { return true }
+            reply.progress(&mut worker).unwrap_or_else(|error| {
+                eprintln!("resourced bulk reply: {error}");
+                false
+            })
+        });
         anchor_ready = pending[first_anchor_fd..end_anchor_fd].iter().any(|fd| fd.revents != 0);
         if pending[0].revents & libc::POLLIN == 0 {
             continue;
@@ -3140,10 +3156,11 @@ struct DeferredReply {
     request: Request,
     peer: libc::ucred,
     descriptors: Vec<OwnedFd>,
+    exit_fd: Option<OwnedFd>,
 }
 
 impl DeferredReply {
-    fn progress(&self, worker: &mut Worker) -> io::Result<bool> {
+    fn progress(&mut self, worker: &mut Worker) -> io::Result<bool> {
         // Retain the original reply so the wire contract remains synchronous
         // for callers. Actor publication advances independently of this reply.
         let descriptors = self
@@ -3152,14 +3169,16 @@ impl DeferredReply {
             .map(OwnedFd::try_clone)
             .collect::<io::Result<Vec<_>>>()?;
         let result = worker.packet(&self.request, self.peer, descriptors);
-        if result
-            .as_ref()
-            .is_err_and(|fault| fault.code == crate::bulk_work::DEFERRED)
-        {
-            return Ok(true);
+        match result {
+            Err(fault) if fault.code == crate::bulk_work::DEFERRED => {
+                self.exit_fd = fault.exit_fd;
+                Ok(true)
+            }
+            result => {
+                send_worker_reply(worker, &self.socket, &self.request.request_id, result)?;
+                Ok(false)
+            }
         }
-        send_worker_reply(worker, &self.socket, &self.request.request_id, result)?;
-        Ok(false)
     }
 }
 
@@ -3201,7 +3220,7 @@ fn serve_packet(
         request.method.as_str(),
         "ReleaseBackupClosure" | "ReleaseImmutableClosure"
     ) || request.method == "MachineMigrationStep"
-        && matches!(step, Some("abort_target" | "finalize_target"));
+        && matches!(step, Some("abort_target" | "resume_source" | "finalize_source" | "finalize_target"));
     let bulk = release
         || matches!(
             request.method.as_str(),
@@ -3219,11 +3238,12 @@ fn serve_packet(
         // A client that stops reading cannot stall the control loop when its
         // bulk result, including any descriptor, is ready to send.
         socket.set_nonblocking(true)?;
-        let reply = DeferredReply {
+        let mut reply = DeferredReply {
             socket,
             request,
             peer,
             descriptors,
+            exit_fd: None,
         };
         if reply.progress(worker)? {
             deferred.push(reply);

@@ -179,15 +179,15 @@ pub(crate) fn fence(
     boot: &str,
     bundle: &str,
     preparation: &Preparation,
-) -> Result<bool> {
+) -> Result<()> {
     let host_io = |error: io::Error| Fault::new("E_HOST_IO", error.to_string());
     // A Serve that has never prepared a bootstrap may have no lock directory.
     // Any later preparer rechecks the now-aborting durable intent under its lock.
     if fs::symlink_metadata(ROOT).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-        return Ok(true);
+        return Ok(());
     }
     let Some(lock) = preparation.try_lock().map_err(host_io)? else {
-        return Ok(false);
+        return Err(crate::bulk_work::deferred());
     };
     if let Some(process) = lock.process().map_err(host_io)? {
         if process.boot == boot
@@ -208,13 +208,13 @@ pub(crate) fn fence(
                         "prepared target process left its exact scope",
                     ));
                 }
-                Ok(Some((start, pidfd)))
+                Ok(Some(pidfd))
             })();
-            let (start, pidfd) = match observed {
+            let pidfd = match observed {
                 Ok(Some(verified)) => verified,
                 Ok(None) => {
                     lock.clear().map_err(host_io)?;
-                    return Ok(true);
+                    return Ok(());
                 }
                 // Serve may have closed its bootstrap after the first process
                 // probe. Re-prove exit before classifying an identity error.
@@ -223,7 +223,7 @@ pub(crate) fn fence(
                         .map_err(host_io)? =>
                 {
                     lock.clear().map_err(host_io)?;
-                    return Ok(true);
+                    return Ok(());
                 }
                 Err(error) => return Err(error),
             };
@@ -239,11 +239,11 @@ pub(crate) fn fence(
             if status < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 return Err(host_io(io::Error::last_os_error()));
             }
-            if !worker::recorded_process_exited(process.pid, start).map_err(host_io)? {
-                return Ok(false);
+            if !worker::pid_exited(&pidfd).map_err(host_io)? {
+                return Err(crate::bulk_work::wait_exit(pidfd));
             }
         }
         lock.clear().map_err(host_io)?;
     }
-    Ok(true)
+    Ok(())
 }
