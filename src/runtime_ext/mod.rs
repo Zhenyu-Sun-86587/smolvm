@@ -329,48 +329,50 @@ async fn native<T: serde::Serialize + Send + 'static>(
         + Send
         + 'static,
 ) -> axum::response::Response {
-    use axum::{http::StatusCode, response::IntoResponse};
-    let handshake = match installed_capabilities().await {
-        Ok(installed) => &installed.handshake,
-        Err(e) => return e.into_response(),
-    };
-    let result = tokio::task::spawn_blocking(move || {
-        action(&smolvm_resourced::native_client::Client {
-            socket: &socket,
-            bundle: &handshake.bundle_digest,
-        })
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(err)) => {
-            let status = match err.code.as_str() {
-                "E_INVALID_REQUEST" => StatusCode::BAD_REQUEST,
-                "E_NOT_FOUND" => StatusCode::NOT_FOUND,
-                "E_PERMISSION_DENIED" => StatusCode::FORBIDDEN,
-                "E_CAPABILITY_UNSUPPORTED" | "E_NATIVE_UNBOUND" => StatusCode::UNPROCESSABLE_ENTITY,
-                "E_IDEMPOTENCY_CONFLICT"
-                | "E_STALE_EXECUTION"
-                | "E_OPERATION_IN_PROGRESS"
-                | "E_STATE_CONFLICT"
-                | "E_CAPTURE_LOST"
-                | "E_VOLUME_BUSY"
-                | "E_VOLUME_CONFLICT"
-                | "E_VOLUME_REQUIRES_STOPPED"
-                | "E_VOLUME_GENERATION_MISMATCH"
-                | "E_ALREADY_COMMITTED"
-                | "E_STALE_REVISION" => StatusCode::CONFLICT,
-                _ => StatusCode::SERVICE_UNAVAILABLE,
-            };
-            (
-                status,
-                Json(serde_json::json!({"code":err.code,"error":err.message})),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::internal(error).into_response(),
-    }
+    use axum::response::IntoResponse;
+    native_call(socket, action).await.map(Json).into_response()
 }
+
+#[cfg(feature = "deep-runtime")]
+async fn native_call<T: Send + 'static>(
+    socket: std::path::PathBuf,
+    action: impl FnOnce(&smolvm_resourced::native_client::Client) -> Result<T, smolvm_resourced::client::QueryError> + Send + 'static,
+) -> Result<T, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let handshake = &installed_capabilities().await.map_err(IntoResponse::into_response)?.handshake;
+    tokio::task::spawn_blocking(move || {
+        action(&smolvm_resourced::native_client::Client { socket: &socket, bundle: &handshake.bundle_digest })
+    }).await.map_err(|e| ApiError::internal(e).into_response())?.map_err(native_error)
+}
+
+#[cfg(feature = "deep-runtime")]
+fn native_error(err: smolvm_resourced::client::QueryError) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+    let status = match err.code.as_str() {
+        "E_INVALID_REQUEST" => StatusCode::BAD_REQUEST,
+        "E_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "E_PERMISSION_DENIED" => StatusCode::FORBIDDEN,
+        "E_CAPABILITY_UNSUPPORTED" | "E_NATIVE_UNBOUND" => StatusCode::UNPROCESSABLE_ENTITY,
+        "E_IDEMPOTENCY_CONFLICT"
+        | "E_STALE_EXECUTION"
+        | "E_OPERATION_IN_PROGRESS"
+        | "E_STATE_CONFLICT"
+        | "E_CAPTURE_LOST"
+        | "E_VOLUME_BUSY"
+        | "E_VOLUME_CONFLICT"
+        | "E_VOLUME_REQUIRES_STOPPED"
+        | "E_VOLUME_GENERATION_MISMATCH"
+        | "E_ALREADY_COMMITTED"
+        | "E_STALE_REVISION" => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    (
+        status,
+        Json(serde_json::json!({"code":err.code,"error":err.message})),
+    )
+        .into_response()
+}
+
 #[cfg(feature = "deep-runtime")]
 async fn submit(
     axum::extract::State(socket): axum::extract::State<std::path::PathBuf>,

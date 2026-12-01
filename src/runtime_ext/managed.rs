@@ -324,7 +324,7 @@ fn valid_incarnation(incarnation: &str) -> Result<()> {
 }
 
 pub(crate) const READY_BELL: &str = "r.sock";
-fn pending_path(work: &Path, execution: &ExecutionRef) -> PathBuf {
+pub(super) fn pending_path(work: &Path, execution: &ExecutionRef) -> PathBuf {
     use sha2::{Digest, Sha256};
     let key = format!("{}:{}", execution.instance_id, execution.execution_epoch);
     work.join(format!("p-{:x}", Sha256::digest(key)))
@@ -341,11 +341,12 @@ fn pending_writer(path: &Path) -> std::io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
 }
 
-fn start_guest_ready(work: &Path, execution: &ExecutionRef) -> std::io::Result<()> {
+pub(super) fn start_guest_ready(work: &Path, execution: &ExecutionRef, restored: bool) -> std::io::Result<()> {
     use std::os::unix::net::UnixListener;
     let bell_path = work.join(READY_BELL);
     let bell = UnixListener::bind(&bell_path)?;
-    let pending_path = pending_path(work, execution);
+    let mut pending_path = pending_path(work, execution);
+    if restored { pending_path.set_extension("warm"); }
     let pending = pending_writer(&pending_path)?;
     // Nothing is written. Closing the only writer broadcasts EOF to all
     // subscribers, including on VMM exit. Cancelling a reader frees it immediately.
@@ -363,23 +364,51 @@ fn start_guest_ready(work: &Path, execution: &ExecutionRef) -> std::io::Result<(
     Ok(())
 }
 
-pub(super) async fn wait_guest_ready(expected: &ExecutionRef) -> Result<()> {
-    let Some(incarnation) = expected.incarnation_id.as_deref() else { return Ok(()) };
+pub(super) fn guest_pending(expected: &ExecutionRef) -> Result<Option<PathBuf>> {
+    let Some(incarnation) = expected.incarnation_id.as_deref() else { return Ok(None) };
     valid_incarnation(incarnation)?;
-    wait_pending(&pending_path(&runtime_namespace()?.join(incarnation), expected)).await?;
-    Ok(())
+    Ok(Some(pending_path(&runtime_namespace()?.join(incarnation), expected)))
 }
 
-async fn wait_pending(path: &Path) -> std::io::Result<()> {
+fn pin_gate(path: &Path) -> std::io::Result<Option<File>> {
+    match OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) struct WarmBell(File);
+
+impl WarmBell {
+    pub(super) fn open(pending: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::FileTypeExt;
+        let Some(mode) = pin_gate(&pending.with_extension("warm"))? else { return Ok(None) };
+        if !mode.metadata()?.file_type().is_fifo() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid restored Guest FIFO"));
+        }
+        // The scoped FIFO marks a restored incarnation. Keep its bell pinned
+        // across the real Ping so a later rebind cannot redirect confirmation.
+        let Some(file) = pin_gate(&pending.with_file_name(READY_BELL))? else { return Ok(None) };
+        if !file.metadata()?.file_type().is_socket() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid restored Guest bell"));
+        }
+        Ok(Some(Self(file)))
+    }
+
+    pub(super) async fn confirm(&self) -> std::io::Result<()> {
+        match tokio::net::UnixStream::connect(format!("/proc/self/fd/{}", self.0.as_raw_fd())).await {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub(super) async fn wait_pending(path: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind;
     use std::os::unix::fs::FileTypeExt;
-    // Restored and already-ready Guests have no gate. Pin the FIFO before
-    // opening it for I/O so a substituted symlink or device is never opened.
-    let pending = match OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let Some(pending) = pin_gate(path)? else { return Ok(()) };
     if !pending.metadata()?.file_type().is_fifo() {
         return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid Guest readiness FIFO"));
     }
@@ -944,9 +973,9 @@ pub fn boot() -> Result<()> {
             }
         }
         process::install_configured_seccomp_filter(false).map_err(failed)?;
-        if boot.plan.machine.boot_profile == "system-debian-v1" && boot.plan.restore.is_none() {
+        if boot.plan.machine.boot_profile == "system-debian-v1" {
             // Bind before start_enter can publish the native control socket or run Guest init.
-            start_guest_ready(work, &boot.plan.launch.execution)?;
+            start_guest_ready(work, &boot.plan.launch.execution, boot.plan.restore.is_some())?;
         }
         // A cold Guest starts with carrier. The restore path opens its TAP
         // only after the Worker records the Guest identity release.
@@ -993,7 +1022,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let mut execution = ExecutionRef { instance_id: "machine".into(), incarnation_id: Some("cold".into()), execution_epoch: 2 };
         let pending = pending_path(work.path(), &execution);
-        start_guest_ready(work.path(), &execution).unwrap();
+        start_guest_ready(work.path(), &execution, false).unwrap();
         execution.execution_epoch -= 1;
         wait_pending(&pending_path(work.path(), &execution)).await.unwrap();
         let mut first = Box::pin(wait_pending(&pending));
