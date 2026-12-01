@@ -192,6 +192,7 @@ pub(crate) fn receipt(c: &Catalog, id: &str) -> Result<Option<Value>> {
          LEFT JOIN target_activations activation ON activation.operation_id=o.operation_id
            AND activation.incarnation_id=m.incarnation_id AND activation.instance_id=ch.instance_id
            AND activation.execution_epoch=ch.prior_epoch+1 AND activation.bundle_digest=o.bundle_digest
+           AND (o.phase<>'COMPLETED' OR activation.phase='released')
          WHERE ch.batch_id=? ORDER BY ch.ordinal")?;
     let rows = stmt.query_map([id], |r| {
         let mut child = json!({
@@ -430,25 +431,23 @@ pub(crate) fn submit(
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![id,incarnation,namespace,capture,template_bytes,names,session,token,anchor,network,
                 inv.source_disposition,initial,pivot,target,mode,admission,requested.as_str(),selected,relay_hold])?;
-        let mut admitted = 0;
-        let mut last_refusal = None;
-        for (i,name) in input.children.iter().enumerate(){
-            let instance=machine_id(&namespace,name);
-            let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM instance_bindings WHERE route_id=? AND instance_id=?)",params![route,instance],|r|r.get(0))?;
-            if present || instance==expected.instance_id{return Err(conflict("fork child name is already allocated"))}
-            let refusal = match admission::reserve_fork(tx,id,&instance,capacity) {
-                Ok(()) => { admitted += 1; None }
-                Err(fault) if admission == "best_effort" && matches!(fault.code, "E_RESOURCE_LIMIT" | "E_RESOURCE_PRESSURE") => {
-                    let code = fault.code;
-                    last_refusal = Some(fault);
-                    Some(code)
+        if fork {
+            let instances: Vec<_> = input.children.iter().map(|name| machine_id(&namespace, name)).collect();
+            for instance in &instances {
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM instance_bindings WHERE route_id=? AND instance_id=?)",
+                    params![route, instance], |row| row.get(0),
+                )?;
+                if present || instance == &expected.instance_id {
+                    return Err(conflict("fork child name is already allocated"));
                 }
-                Err(fault) => return Err(fault),
-            };
-            tx.execute("INSERT INTO managed_fork_children(batch_id,ordinal,name,instance_id,operation_id,prior_epoch,admission_error) VALUES(?,?,?,?,?,0,?)",params![id,i as i64,name,instance,key(id,"fork",i),refusal])?;
-        }
-        if fork && admitted == 0 {
-            return Err(last_refusal.unwrap_or_else(|| invalid("fork has no admissible children")));
+            }
+            let refusal = admission::reserve_forks(tx, id, &instances, capacity, admission == "best_effort")?;
+            for (ordinal, (name, instance)) in input.children.iter().zip(instances).enumerate() {
+                let code = refusal.and_then(|(admitted, code)| (ordinal >= admitted).then_some(code));
+                tx.execute("INSERT INTO managed_fork_children(batch_id,ordinal,name,instance_id,operation_id,prior_epoch,admission_error) VALUES(?,?,?,?,?,0,?)",
+                    params![id, ordinal as i64, name, instance, key(id,"fork",ordinal), code])?;
+            }
         }
         Ok(())
     })?;
@@ -681,8 +680,14 @@ impl Job {
                     phase
                 }
             }
-            "waking" => {
-                let status = ep.command(&format!("STANDBY_WAKE_WAIT {}", self.scope()))?;
+            "source_return" | "waking" => {
+                let scope = self.scope();
+                let status = if self.stage == "waking" {
+                    ep.command(&format!("STANDBY_WAKE_WAIT {scope}"))?
+                } else {
+                    let disposition = if self.original == "STANDBY" { "RETURN_STANDBY" } else { "CONTINUE" };
+                    ep.command(&format!("CAPTURE_FINISH {scope} {disposition}"))?
+                };
                 let status: Value = serde_json::from_str(&status).map_err(invalid)?;
                 if status["session"] != self.session || status["hold_token"] != self.token {
                     return Err(conflict("source wake receipt differs from the reserved standby"));
@@ -697,6 +702,13 @@ impl Job {
         } else {
             Ok(phase)
         }
+    }
+    fn finishes_in_standby(&self) -> bool {
+        self.original == "STANDBY"
+    }
+
+    fn enters_standby(&self) -> bool {
+        self.credential_relay_hold.is_some() || !matches!(self.kind.as_str(), "independent_fork" | "fork_batch")
     }
     fn capture(&self, c: &Catalog, objects: &File, escrow: &mut Escrow, ep: &Endpoint,
                prepared: Option<&mut Prepared>) -> Result<()> {
@@ -795,7 +807,8 @@ impl Job {
             "HELD" => {
                 crate::kernel_mm_anchor::quiesce_unpublished(c, &self.id, &self.resource)?;
                 ep.command(&format!("CAPTURE_KERNEL_ABANDON {scope}"))?;
-                ep.command(&format!("CAPTURE_FINISH {scope} RETURN_STANDBY"))?;
+                let disposition = if self.finishes_in_standby() { "RETURN_STANDBY" } else { "CONTINUE" };
+                ep.command(&format!("CAPTURE_FINISH {scope} {disposition}"))?;
             }
             "STANDBY" | "WAKING" if self.original == "RUNNING" => {
                 ep.command(&format!("STANDBY_WAKE {scope}"))?;
@@ -1223,11 +1236,14 @@ impl Actor {
                             }
                             ("parking", "parked") => {
                                 job.capture_timing("guest_gate_parked", started);
-                                job.advance(c, "standby")?;
+                                job.advance(c, if job.enters_standby() { "standby" } else { "holding" })?;
                                 true
                             }
-                            ("waking", "RUNNING") => {
-                                job.capture_timing("source_returned_to_running", started);
+                            ("source_return", "STANDBY" | "RUNNING") | ("waking", "RUNNING")
+                                if status == job.original => {
+                                let phase = if status == "RUNNING" { "source_returned_to_running" }
+                                    else { "source_returned_to_standby" };
+                                job.capture_timing(phase, started);
                                 release(c, &job)?;
                                 true
                             }
@@ -1338,7 +1354,7 @@ impl Actor {
             if !uses_prepared_anchor(&next) {
                 self.anchors.remove(&job.id);
             }
-            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "arming" | "parking" | "waking") {
+            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "arming" | "parking" | "source_return" | "waking") {
                 self.pivot_backoff.remove(&job.id);
             }
         }
@@ -1354,7 +1370,7 @@ impl Actor {
             return dispatch_children(c, j);
         }
         if j.stage=="cancel_preflight" {return finish_abort(c,&j.id,None)}
-        if matches!(j.stage.as_str(), "arming" | "parking" | "waking") &&
+        if matches!(j.stage.as_str(), "arming" | "parking" | "source_return" | "waking") &&
             (self.active.contains(&j.id)
                 || self.pivot_backoff.get(&j.id).is_some_and(|(due, _)| Instant::now() < *due))
         {
@@ -1418,7 +1434,7 @@ impl Actor {
                     finish_abort(c, &j.id, reason.as_deref())?;
                 }
             }
-            "arming" | "parking" | "waking" => {
+            "arming" | "parking" | "source_return" | "waking" => {
                 if j.stage == "arming" && matches!(j.kind.as_str(), "vm_snapshot" | "hibernate")
                     && !crate::machine_migration::cold_source_operation(c, &j.id)? {
                     crate::saved_files::record_mounts(c, &ep, &j.id)?;
@@ -1461,7 +1477,7 @@ impl Actor {
                     ep.command(&format!("STANDBY_WAKE {scope}"))?;
                     return Ok(());
                 }
-                if inv.source_disposition == "GUEST_HELD" && j.credential_relay_hold.is_some() {
+                if inv.source_disposition == "GUEST_HELD" {
                     j.gate(&ep, "ABORT", "")?;
                     return Ok(());
                 }
@@ -1486,6 +1502,9 @@ impl Actor {
                     if j.kernel_cow || j.session != session {
                         command.push_str(&format!(" {session} {token}"));
                     }
+                }
+                if !j.finishes_in_standby() && !j.enters_standby() {
+                    j.capture_timing("source_parked", started);
                 }
                 let status = match ep.command(&command) {
                     Err(fault) if fault.code == "E_NATIVE_REFUSED" && (j.credential_relay_hold.is_some()
@@ -1543,20 +1562,6 @@ impl Actor {
             "exporting" | "kernel_confirming" if j.kernel_cow => j.kernel_export(c, objects, escrow, &ep, self.prepared(&j.id))?,
             "kernel_abandon" => j.kernel_abandon(c, &ep)?,
             "exporting" => j.capture(c, objects, escrow, &ep, None)?,
-            "source_return" => {
-                let started = Instant::now();
-                let status = ep.command(&format!("CAPTURE_FINISH {scope} RETURN_STANDBY"))?;
-                if serde_json::from_str::<Value>(&status).map_err(invalid)?["source_disposition"]
-                    == "STANDBY"
-                {
-                    j.capture_timing("source_returned_to_standby", started);
-                    if j.original == "STANDBY" {
-                        release(c, j)?
-                    } else {
-                        j.advance(c, "waking")?
-                    }
-                }
-            }
             _ => return Err(conflict("unknown source capture stage")),
         }
         Ok(())
@@ -1783,7 +1788,7 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
     Ok(())
 }
 
-fn sealed_file(bytes: &[u8]) -> Result<std::os::fd::OwnedFd> {
+pub(crate) fn sealed_file(bytes: &[u8]) -> Result<std::os::fd::OwnedFd> {
     use std::{
         fs::File,
         io::{Seek, Write},

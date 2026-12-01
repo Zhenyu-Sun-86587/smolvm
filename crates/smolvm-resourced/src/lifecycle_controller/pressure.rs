@@ -411,32 +411,33 @@ pub(crate) fn budget_pressure(db: &Connection) -> Result<Value> {
 }
 
 pub(crate) fn check_admission(tx: &Transaction<'_>, requested_mib: u64) -> Result<()> {
+    let (_, refusal) = admit_startups(tx, 0, requested_mib, 1)?;
+    refusal.map_or(Ok(()), Err)
+}
+
+pub(crate) fn admit_startups(tx: &Transaction<'_>, pending_mib: u64, per_vm_mib: u64, count: u64) -> Result<(u64, Option<Fault>)> {
     let (sample, physical) = measure()?;
     let (previous, _, _, _) = previous(tx, monotonic()?)?;
     let settings = Settings::load(physical)?;
-    let level = if settings.tiered {
-        settings.level(&sample, previous)
+    let level = if settings.tiered { settings.level(&sample, previous) } else { previous };
+    let reserve = configure("SMOLVM_WORKER_CONTROL_RESERVE_MIB", if settings.tiered { 256 } else { 64 })?;
+    let base = reserve.saturating_add(pending_mib).saturating_mul(MIB);
+    let per_vm = per_vm_mib.saturating_mul(MIB);
+    let allowed = if level == Level::Normal && sample.headroom_bytes >= base {
+        (sample.headroom_bytes - base).checked_div(per_vm).map_or(count, |n| n.min(count))
     } else {
-        previous
+        0
     };
-    let reserve = configure(
-        "SMOLVM_WORKER_CONTROL_RESERVE_MIB",
-        if settings.tiered { 256 } else { 64 },
-    )?;
-    let required = reserve.saturating_add(requested_mib).saturating_mul(MIB);
-    if level == Level::Normal && sample.headroom_bytes >= required {
-        return Ok(());
-    }
-    if settings.tiered {
-        return Err(Fault::new("E_RESOURCE_PRESSURE", format!(
+    let refusal = (allowed < count).then(|| if settings.tiered {
+        let required = base.saturating_add(per_vm.saturating_mul(count));
+        Fault::new("E_RESOURCE_PRESSURE", format!(
             "Worker resource pressure {level:?}: physical memory headroom {} bytes, startup and control reserve {required} bytes; retry after pressure recedes",
             sample.headroom_bytes
-        )));
-    }
-    Err(Fault::new(
-        "E_RESOURCE_LIMIT",
-        "Worker memory admission is throttled",
-    ))
+        ))
+    } else {
+        Fault::new("E_RESOURCE_LIMIT", "Worker memory admission is throttled")
+    });
+    Ok((allowed, refusal))
 }
 
 pub(super) fn wait_ms() -> Result<i64> {

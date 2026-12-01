@@ -1,7 +1,7 @@
 //! Receive an immutable point from the registered source's native VMM actor.
 
 use crate::catalog::{Catalog, Execution, Operation};
-use crate::escrow::{check_backing, Descriptor};
+use crate::escrow::{check_backing, Backing, Descriptor};
 use crate::ipc::{self, valid_id, Fault, Result};
 use crate::native_control::Endpoint;
 use crate::worker::pid_exited;
@@ -152,7 +152,7 @@ pub(crate) struct Capture {
     pub checkpoint: Vec<u8>,
     pub descriptor: Descriptor,
     pub descriptor_json: Value,
-    pub backings: BTreeMap<String, File>,
+    pub backings: BTreeMap<String, Backing>,
     pub devices: Vec<Device>,
     pub anchor: String,
     pub helper_digest: String,
@@ -320,7 +320,7 @@ pub(crate) fn acquire(endpoint: &Endpoint, export: &Export) -> Result<Capture> {
                 "native capture FD does not match its layout identity",
             ));
         }
-        backings.insert(id.clone(), backing.file);
+        backings.insert(id.clone(), backing);
     }
     if pid_exited(&pidfd).map_err(host_io)? {
         return Err(Fault::new(
@@ -604,5 +604,102 @@ mod tests {
         held.extend(checkpoint);
         assert_eq!(parked_gate(&held).unwrap().anchor, anchor);
         assert_eq!(parked_gate(&held).unwrap().helper, helper);
+    }
+
+    #[test]
+    fn capture_export_requires_scoped_original_sealed_inodes() {
+        use serde_json::json;
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let endpoint = Endpoint::test_current_process(path);
+        let export = Export {
+            capture_id: "capture".into(),
+            representation_id: "representation".into(),
+            purpose: Purpose::Checkpoint,
+            session: 7,
+            hold_token: "1".repeat(32),
+        };
+        let gate = json!({"devices": [{"ParkedGuestGate": {"anchor": vec![1; 16],
+            "helper": vec![2; 32], "writer_hold_token": export.hold_token}}]}).to_string();
+        let mut checkpoint = Vec::new();
+        for field in [0_u32, 1, 0, gate.len() as u32] {
+            checkpoint.extend_from_slice(&field.to_le_bytes());
+        }
+        checkpoint.extend(gate.bytes());
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let ram = |sealed: bool| {
+            let fd = unsafe { libc::memfd_create(c"parked-ram".as_ptr(), libc::MFD_ALLOW_SEALING) };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            let file = unsafe { File::from_raw_fd(fd) };
+            file.set_len(page).unwrap();
+            if sealed {
+                let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+                assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) }, 0);
+            }
+            file
+        };
+        let original = ram(true);
+        let meta = original.metadata().unwrap();
+        let id = format!("ram-{:x}-{:x}", meta.dev(), meta.ino());
+        let mapping = json!({"backing_sizes": {(&id): page}, "regions": [{
+            "gpa": 0, "length": page, "extents": [
+                {"offset": 0, "length": page, "backing_id": id, "backing_offset": 0}
+            ],
+        }]}).to_string();
+        for (session, file, expected) in [
+            (export.session, &original, None),
+            (export.session + 1, &original, Some("requested parked point")),
+            (export.session, &ram(true), Some("layout identity")),
+            (export.session, &ram(false), Some("sealed memfd")),
+        ] {
+            let reply = json!({"protocol": "CaptureControl/1", "export": "parked", "session": session,
+                "hold_token": export.hold_token, "checkpoint_bytes": checkpoint.len(),
+                "descriptor_bytes": mapping.len(), "fd_count": 1, "devices": [
+                    {"device_id": "net", "virtio_type": 1, "mmio_address": 1, "irq": 1,
+                        "offered_features": 0, "negotiated_features": 0, "block": null}
+                ],
+            });
+            let got = std::thread::scope(|threads| {
+                let listener = &listener;
+                let checkpoint = &checkpoint;
+                let mapping = &mapping;
+                let command = format!("CAPTURE_EXPORT {} {}\n", export.session, export.hold_token);
+                let matched_scope = session == export.session;
+                threads.spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    assert_eq!(line, command);
+                    writeln!(stream, "OK {reply}").unwrap();
+                    if matched_scope {
+                        stream.write_all(checkpoint).unwrap();
+                        stream.write_all(mapping.as_bytes()).unwrap();
+                        let socket = Socket::from(OwnedFd::from(stream));
+                        ipc::send_packet(&socket, b"F", &[file.try_clone().unwrap().into()])
+                            .unwrap();
+                    }
+                });
+                acquire(&endpoint, &export)
+            });
+            match (got, expected) {
+                (Ok(capture), None) => {
+                    let backing = &capture.backings[&id];
+                    assert_eq!(backing.identity(), (meta.dev(), meta.ino(), page));
+                    assert_eq!(unsafe { libc::fcntl(backing.file.as_raw_fd(), libc::F_GETFL) }
+                        & libc::O_ACCMODE, libc::O_RDONLY);
+                }
+                (Err(fault), Some(detail)) => {
+                    assert_eq!(fault.code, "E_INVALID_REQUEST", "{fault}");
+                    assert!(fault.message.contains(detail), "{fault}");
+                }
+                _ => panic!("unexpected result for {expected:?}"),
+            }
+        }
     }
 }

@@ -76,6 +76,18 @@ pub(crate) fn without_fds<T>((result, _, fds, _): WorkerReply<T>) -> Result<T, Q
     Ok(result)
 }
 
+pub(crate) fn document<T: DeserializeOwned>(
+    (result, table, files, _): WorkerReply<Value>, resource: &str,
+) -> Result<T, QueryError> {
+    let invalid = || fault("E_PROTOCOL_UNSUPPORTED", "invalid Worker document");
+    if files.is_empty() {
+        return serde_json::from_value(result).map_err(|e| fault("E_PROTOCOL_UNSUPPORTED", e));
+    }
+    let [file] = crate::native_client::expect_fds(&table, files, resource, ["document"], invalid)?;
+    let bytes = crate::native_client::sealed_bytes(file, &result["bytes"], ipc::MAX_DOCUMENT)?;
+    serde_json::from_slice(&bytes).map_err(|e| fault("E_PROTOCOL_UNSUPPORTED", e))
+}
+
 fn trusted_health(socket: &Path, timeout: Duration) -> Result<Value, QueryError> {
     let packet = json!({"protocol":PROTOCOL,"method":"Health","request_id":"worker-health"});
     let result: Value = exchange(socket, packet, timeout.as_secs(), true).and_then(without_fds)?;
@@ -137,7 +149,7 @@ pub fn query_operation(
         "protocol":PROTOCOL, "method":"QueryOperation", "request_id":request_id,
         "route_id":ROUTE, "bundle_digest":bundle_digest, "operation_id":operation_id,
     });
-    let receipt: OperationReceipt = exchange(socket_path, request, 20, false).and_then(without_fds).map_err(|mut error| {
+    let receipt: OperationReceipt = exchange(socket_path, request, 20, false).and_then(|reply| document(reply, operation_id)).map_err(|mut error| {
         if error.code == "E_TRANSPORT" { error.code = "E_RESOURCED_UNAVAILABLE".into(); }
         error
     })?;

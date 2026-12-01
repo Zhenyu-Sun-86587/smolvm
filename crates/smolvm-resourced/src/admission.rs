@@ -443,10 +443,11 @@ fn kernel_anchor_mib(memory_mib: u64) -> u64 {
 }
 
 pub(crate) fn check_room(db: &Transaction<'_>, request: Capacity) -> Result<()> {
-    check_startup(db, request, false)
+    let (_, refusal) = startup_slots(db, request, 1, false)?;
+    refusal.map_or(Ok(()), Err)
 }
 
-fn check_startup(db: &Transaction<'_>, request: Capacity, fork: bool) -> Result<()> {
+fn startup_slots(db: &Transaction<'_>, request: Capacity, requested: u64, fork: bool) -> Result<(u64, Option<Fault>)> {
     let ratios = Ratios::load()?;
     let disk = storage_headroom_with(db, StorageFloor::load(ratios.storage)?, "objects")?;
     if request.storage_bytes != 0 {
@@ -454,46 +455,32 @@ fn check_startup(db: &Transaction<'_>, request: Capacity, fork: bool) -> Result<
     }
     let limit = logical_capacity(physical_capacity(disk)?, disk, ratios)?;
     let allocated = used(db)?;
+    let mut logical = requested;
+    let mut refusal = None;
     for (dimension, cap, held, need) in [
         ("vcpus", limit.vcpus, allocated.vcpus, request.vcpus),
-        (
-            "memory_mib",
-            limit.memory_mib,
-            allocated.memory_mib,
-            request.memory_mib,
-        ),
-        (
-            "storage_bytes",
-            limit.storage_bytes,
-            allocated.storage_bytes,
-            request.storage_bytes,
-        ),
+        ("memory_mib", limit.memory_mib, allocated.memory_mib, request.memory_mib),
+        ("storage_bytes", limit.storage_bytes, allocated.storage_bytes, request.storage_bytes),
     ] {
-        if need > cap.saturating_sub(held) {
-            return Err(unavailable(format!(
-                "Worker logical {dimension} requires {need}, allocated {held}, capacity {cap}"
-            )));
+        if let Some(slots) = cap.saturating_sub(held).checked_div(need).filter(|slots| *slots < logical) {
+            logical = slots;
+            refusal = Some(unavailable(format!("Worker logical {dimension} requires {}, allocated {held}, capacity {cap}", need.saturating_mul(requested))));
         }
     }
-    let physical = if ratios.memory > 1.0 {
-        let fork_startup_mib = setting("SMOLVM_WORKER_STARTUP_RAM_PER_VM_MIB")?
-            .unwrap_or(DEFAULT_STARTUP_RAM_PER_VM_MIB);
-        if fork_startup_mib == 0 {
-            return Err(unavailable(
-                "SMOLVM_WORKER_STARTUP_RAM_PER_VM_MIB must be positive",
-            ));
+    if logical == 0 {
+        return Ok((0, refusal));
+    }
+    let (pending, per_vm) = if ratios.memory > 1.0 {
+        let fork_mib = setting("SMOLVM_WORKER_STARTUP_RAM_PER_VM_MIB")?.unwrap_or(DEFAULT_STARTUP_RAM_PER_VM_MIB);
+        if fork_mib == 0 {
+            return Err(unavailable("SMOLVM_WORKER_STARTUP_RAM_PER_VM_MIB must be positive"));
         }
-        let needed = if fork {
-            request.memory_mib.min(fork_startup_mib)
-        } else {
-            request.memory_mib
-        };
-        needed.saturating_add(pending_startup_ram(db, fork_startup_mib)?)
+        (pending_startup_ram(db, fork_mib)?, if fork { request.memory_mib.min(fork_mib) } else { request.memory_mib })
     } else {
-        request.memory_mib
+        (0, request.memory_mib)
     };
-    crate::lifecycle_controller::check_admission(db, physical)?;
-    Ok(())
+    let (admitted, pressure) = crate::lifecycle_controller::admit_startups(db, pending, per_vm, logical)?;
+    Ok((admitted, pressure.or(refusal)))
 }
 
 fn pending_startup_ram(db: &Connection, fork_mib: u64) -> Result<u64> {
@@ -524,36 +511,38 @@ fn pending_startup_ram(db: &Connection, fork_mib: u64) -> Result<u64> {
     Ok(pending.saturating_add(anchors))
 }
 
-/// The caller owns the immediate admission transaction, including all batch children.
-pub(crate) fn reserve(
-    db: &Transaction<'_>,
-    operation: &str,
-    instance: &str,
-    request: Capacity,
-) -> Result<()> {
-    reserve_startup(db, operation, instance, request, false)
+pub(crate) fn reserve(db: &Transaction<'_>, operation: &str, instance: &str, request: Capacity) -> Result<()> {
+    check_room(db, request)?;
+    write_hold(db, operation, instance, request)
 }
 
-pub(crate) fn reserve_fork(
-    db: &Transaction<'_>,
-    operation: &str,
-    instance: &str,
-    request: Capacity,
-) -> Result<()> {
-    reserve_startup(db, operation, instance, request, true)
+pub(crate) fn reserve_forks(
+    db: &Transaction<'_>, operation: &str, instances: &[String], request: Capacity, best_effort: bool,
+) -> Result<Option<(usize, &'static str)>> {
+    let (admitted, refusal) = startup_slots(db, request, instances.len() as u64, true)?;
+    let refusal = match refusal {
+        Some(error) if !best_effort || admitted == 0 => return Err(error),
+        Some(error) => Some((admitted as usize, error.code)),
+        None => None,
+    };
+    for instance in &instances[..admitted as usize] {
+        write_hold(db, operation, instance, request)?;
+    }
+    Ok(refusal)
 }
 
-fn reserve_startup(
-    db: &Transaction<'_>,
-    operation: &str,
-    instance: &str,
-    request: Capacity,
-    fork: bool,
-) -> Result<()> {
-    check_startup(db, request, fork)?;
+fn write_hold(db: &Transaction<'_>, operation: &str, instance: &str, request: Capacity) -> Result<()> {
     db.execute("INSERT INTO managed_budget_holds(operation_id,instance_id,vcpus,memory_mib,storage_bytes,state)VALUES(?,?,?,?,?,'reserved')",
         params![operation,instance,i64::try_from(request.vcpus).map_err(unavailable)?,i64::try_from(request.memory_mib).map_err(unavailable)?,i64::try_from(request.storage_bytes).map_err(unavailable)?])?;
     Ok(())
+}
+
+pub(crate) fn reserve_fork(db: &Transaction<'_>, operation: &str, instance: &str, request: Capacity) -> Result<()> {
+    let (_, refusal) = startup_slots(db, request, 1, true)?;
+    if let Some(error) = refusal {
+        return Err(error);
+    }
+    write_hold(db, operation, instance, request)
 }
 
 pub(crate) fn reserve_live_growth(

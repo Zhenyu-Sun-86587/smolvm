@@ -10,6 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL: &str = "WorkerResource/1";
 pub const MAX_PACKET: usize = 64 * 1024;
+pub(crate) const MAX_DOCUMENT: u64 = 8 << 20;
 pub const MAX_FDS: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

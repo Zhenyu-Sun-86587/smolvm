@@ -367,7 +367,7 @@ impl Read for RamReader<'_> {
             return Ok(0);
         };
         let count = (extent.length - self.cursor).min(output.len() as u64) as usize;
-        self.capture.backings[&extent.backing_id]
+        self.capture.backings[&extent.backing_id].file
             .read_exact_at(&mut output[..count], extent.backing_offset + self.cursor)?;
         self.cursor += count as u64;
         if self.cursor == extent.length {
@@ -415,7 +415,7 @@ impl<'a> FlatRamMap<'a> {
             }
             let within = flat_offset - start;
             let count = ((end - flat_offset) as usize).min(remaining);
-            self.capture.backings[&extent.backing_id]
+            self.capture.backings[&extent.backing_id].file
                 .read_exact_at(&mut out[dst..dst + count], extent.backing_offset + within)?;
             dst += count;
             flat_offset += count as u64;

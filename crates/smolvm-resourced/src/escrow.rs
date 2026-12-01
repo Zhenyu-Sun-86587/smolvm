@@ -1,6 +1,6 @@
 use crate::catalog::{Catalog, Execution};
-use crate::escrow_catalog::{LeaseRecord, TransferRecord};
-use crate::ipc::{valid_digest, valid_id, Fault, FdEntry, Request, Result, MAX_FDS};
+use crate::escrow_catalog::LeaseRecord;
+use crate::ipc::{valid_id, Fault, FdEntry, Request, Result, MAX_FDS};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,7 +12,6 @@ use std::os::unix::fs::MetadataExt;
 
 const MAX_BACKINGS: usize = 512;
 const MAX_EXTENTS: usize = 1024;
-const MAX_TRANSFERS: usize = 32;
 const MAX_ESCROW_FDS: usize = 1024;
 
 #[derive(Deserialize)]
@@ -37,22 +36,6 @@ pub(crate) struct Extent {
 pub(crate) struct Descriptor {
     pub(crate) regions: Vec<Region>,
     pub(crate) backing_sizes: BTreeMap<String, u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Begin {
-    transfer_id: String,
-    resource_id: String,
-    descriptor_digest: String,
-    descriptor: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
-    transfer_id: String,
-    batch_index: usize,
 }
 
 #[derive(Deserialize)]
@@ -91,13 +74,6 @@ impl Backing {
     }
 }
 
-struct Transfer {
-    descriptor: Descriptor,
-    incarnation_id: String,
-    backings: BTreeMap<String, Backing>,
-    next_batch: usize,
-}
-
 struct Generation {
     bundle_digest: String,
     backings: BTreeMap<String, Backing>,
@@ -118,7 +94,6 @@ enum ReexportKey {
 
 #[derive(Default)]
 pub struct Escrow {
-    staging: HashMap<String, Transfer>,
     generations: HashMap<String, Generation>,
     reexports: HashMap<ReexportKey, Reexport>,
 }
@@ -139,11 +114,6 @@ fn require_id(id: &str) -> Result<()> {
 
 fn unavailable(message: &str) -> Fault {
     Fault::new("E_RESOURCE_UNAVAILABLE", message)
-}
-
-fn transfer_state(record: &TransferRecord, id: &str) -> Value {
-    json!({"transfer_id":id, "resource_id":record.resource_id, "state":record.state,
-        "descriptor_digest":record.descriptor_digest})
 }
 
 impl Descriptor {
@@ -268,12 +238,7 @@ pub(crate) fn check_backing(descriptor: OwnedFd, wanted_length: u64) -> Result<B
 
 impl Escrow {
     fn parked_descriptors(&self) -> usize {
-        self.staging
-            .values()
-            .map(|transfer| transfer.backings.len())
-            .sum::<usize>()
-            + self
-                .generations
+        self.generations
                 .values()
                 .map(|generation| generation.backings.len())
                 .sum::<usize>()
@@ -297,18 +262,7 @@ impl Escrow {
         descriptor.sort_all_objects();
         let encoded = descriptor.to_string();
         let digest = format!("sha256:{:x}", Sha256::digest(encoded.as_bytes()));
-        let mut backings = BTreeMap::new();
-        for (id, file) in std::mem::take(&mut capture.backings) {
-            let length = *capture
-                .descriptor
-                .backing_sizes
-                .get(&id)
-                .ok_or_else(|| Fault::invalid("undeclared captured backing"))?;
-            backings.insert(id, check_backing(file.into(), length)?);
-        }
-        if backings.len() != capture.descriptor.backing_sizes.len() {
-            return Err(unavailable("incomplete native capture"));
-        }
+        let backings = std::mem::take(&mut capture.backings);
         if self.parked_descriptors().saturating_add(backings.len()) > MAX_ESCROW_FDS {
             return Err(Fault::new(
                 "E_RESOURCE_LIMIT",
@@ -383,225 +337,6 @@ impl Escrow {
         );
         Ok(())
     }
-    pub fn begin(
-        &mut self,
-        catalog: &Catalog,
-        request: &Request,
-        execution: &Execution,
-    ) -> Result<Value> {
-        catalog.ready()?;
-        let op = catalog.active_operation(request)?;
-        if op.kind != "generation" {
-            return Err(Fault::invalid(
-                "generation transfer requires a generation operation",
-            ));
-        }
-        let mut input: Begin = request.payload()?;
-        require_id(&input.transfer_id)?;
-        require_id(&input.resource_id)?;
-        input.descriptor.sort_all_objects();
-        let actual = format!(
-            "sha256:{:x}",
-            Sha256::digest(input.descriptor.to_string().as_bytes())
-        );
-        if !valid_digest(&input.descriptor_digest) || actual != input.descriptor_digest {
-            return Err(Fault::invalid("generation descriptor digest mismatch"));
-        }
-        let descriptor: Descriptor = serde_json::from_value(input.descriptor.clone())
-            .map_err(|e| Fault::invalid(e.to_string()))?;
-        descriptor.validate()?;
-        if let Some(record) = catalog.transfer(&input.transfer_id)? {
-            if record.resource_id == input.resource_id
-                && record.descriptor_digest == actual
-                && record.operation_id == op.operation_id
-                && record.incarnation_id == execution.incarnation_id
-            {
-                return Ok(transfer_state(&record, &input.transfer_id));
-            }
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "generation transfer does not match prior intent",
-            ));
-        }
-        if self.staging.len() >= MAX_TRANSFERS {
-            return Err(Fault::new(
-                "E_RESOURCE_LIMIT",
-                "too many staged generation transfers",
-            ));
-        }
-        let record = TransferRecord {
-            resource_id: input.resource_id,
-            operation_id: op.operation_id,
-            incarnation_id: execution.incarnation_id.clone(),
-            descriptor_digest: actual,
-            state: "staging".into(),
-        };
-        catalog.begin_transfer(&input.transfer_id, &record, &input.descriptor)?;
-        let result = transfer_state(&record, &input.transfer_id);
-        self.staging.insert(
-            input.transfer_id,
-            Transfer {
-                descriptor,
-                incarnation_id: execution.incarnation_id.clone(),
-                backings: BTreeMap::new(),
-                next_batch: 0,
-            },
-        );
-        Ok(result)
-    }
-
-    fn scoped_transfer(
-        &self,
-        catalog: &Catalog,
-        request: &Request,
-        execution: &Execution,
-        id: &str,
-    ) -> Result<TransferRecord> {
-        require_id(id)?;
-        let op = catalog.active_operation(request)?;
-        let record = catalog
-            .transfer(id)?
-            .ok_or_else(|| Fault::new("E_NOT_FOUND", "generation transfer does not exist"))?;
-        if record.operation_id != op.operation_id
-            || record.incarnation_id != execution.incarnation_id
-        {
-            return Err(Fault::new(
-                "E_PERMISSION_DENIED",
-                "generation transfer belongs to another execution",
-            ));
-        }
-        Ok(record)
-    }
-
-    pub fn batch(
-        &mut self,
-        catalog: &Catalog,
-        request: &Request,
-        execution: &Execution,
-        fds: Vec<OwnedFd>,
-    ) -> Result<Value> {
-        catalog.ready()?;
-        let input: Batch = request.payload()?;
-        let record = self.scoped_transfer(catalog, request, execution, &input.transfer_id)?;
-        if record.state != "staging" {
-            return Err(unavailable("generation transfer is not staging"));
-        }
-        if fds.is_empty()
-            || fds.len() != request.fd_table.len()
-            || input.batch_index >= MAX_BACKINGS
-        {
-            return Err(Fault::invalid(
-                "generation batch descriptor count or index is invalid",
-            ));
-        }
-        let parked = self.parked_descriptors();
-        let transfer = self
-            .staging
-            .get_mut(&input.transfer_id)
-            .ok_or_else(|| unavailable("staged descriptors did not survive broker restart"))?;
-        if input.batch_index > transfer.next_batch {
-            return Err(Fault::invalid(
-                "generation batches must be delivered in order",
-            ));
-        }
-        let mut incoming = BTreeMap::new();
-        let mut identities = HashSet::new();
-        for (item, fd) in request.fd_table.iter().zip(fds) {
-            if item.role != "immutable_backing" || incoming.contains_key(&item.resource_id) {
-                return Err(Fault::invalid("unexpected or duplicate generation backing"));
-            }
-            let length = *transfer
-                .descriptor
-                .backing_sizes
-                .get(&item.resource_id)
-                .ok_or_else(|| Fault::invalid("FD table refers to an undeclared backing"))?;
-            let backing = check_backing(fd, length)?;
-            if !identities.insert((backing.device, backing.inode)) {
-                return Err(Fault::invalid("duplicate memfd identity"));
-            }
-            incoming.insert(item.resource_id.clone(), backing);
-        }
-        let manifest = json!(incoming
-            .iter()
-            .map(|(id, backing)| (id, backing.device, backing.inode, backing.length))
-            .collect::<Vec<_>>())
-        .to_string();
-        if let Some(prior) = catalog.batch(&input.transfer_id, input.batch_index)? {
-            if manifest == prior {
-                return Ok(
-                    json!({"transfer_id":input.transfer_id,"next_batch":transfer.next_batch}),
-                );
-            }
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "generation batch is a different set of descriptors",
-            ));
-        }
-        if parked + incoming.len() > MAX_ESCROW_FDS {
-            return Err(Fault::new(
-                "E_RESOURCE_LIMIT",
-                "worker escrow descriptor budget exhausted",
-            ));
-        }
-        if transfer.backings.iter().any(|(id, fd)| {
-            incoming.contains_key(id) || identities.contains(&(fd.device, fd.inode))
-        }) {
-            return Err(Fault::invalid(
-                "generation backing is repeated across batches",
-            ));
-        }
-        catalog.add_batch(&input.transfer_id, input.batch_index, &manifest)?;
-        transfer.backings.extend(incoming);
-        transfer.next_batch += 1;
-        Ok(json!({"transfer_id":input.transfer_id,"next_batch":transfer.next_batch}))
-    }
-
-    pub fn commit(
-        &mut self,
-        catalog: &mut Catalog,
-        request: &Request,
-        execution: &Execution,
-    ) -> Result<Value> {
-        catalog.ready()?;
-        let input: TransferId = request.payload()?;
-        let record = self.scoped_transfer(catalog, request, execution, &input.transfer_id)?;
-        if record.state == "committed" && self.generations.contains_key(&record.resource_id) {
-            return Ok(transfer_state(&record, &input.transfer_id));
-        }
-        if record.state != "staging" {
-            return Err(unavailable("generation transfer cannot be committed"));
-        }
-        let transfer = self
-            .staging
-            .get(&input.transfer_id)
-            .ok_or_else(|| unavailable("staged descriptor data is missing"))?;
-        if transfer.backings.len() != transfer.descriptor.backing_sizes.len() {
-            return Err(Fault::new(
-                "E_INCOMPLETE_TRANSFER",
-                "generation has missing backing descriptors",
-            ));
-        }
-        catalog.commit_transfer(&input.transfer_id)?;
-        let transfer = self
-            .staging
-            .remove(&input.transfer_id)
-            .expect("validated staged transfer");
-        self.generations.insert(
-            record.resource_id.clone(),
-            Generation {
-                bundle_digest: execution.bundle_digest.clone(),
-                backings: transfer.backings,
-            },
-        );
-        Ok(transfer_state(
-            &TransferRecord {
-                state: "committed".into(),
-                ..record
-            },
-            &input.transfer_id,
-        ))
-    }
-
     pub fn acquire(
         &self,
         catalog: &mut Catalog,
@@ -879,8 +614,6 @@ impl Escrow {
     }
 
     pub fn forget_execution(&mut self, incarnation_id: &str) {
-        self.staging
-            .retain(|_, transfer| transfer.incarnation_id != incarnation_id);
         self.reexports
             .retain(|_, transfer| transfer.incarnation_id != incarnation_id);
     }

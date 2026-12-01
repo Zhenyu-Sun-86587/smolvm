@@ -65,6 +65,8 @@ pub struct Operation {
     pub statepoint: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_ready: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resize: Option<Value>,
     pub phase: String,
@@ -88,6 +90,7 @@ fn operation_row(row: &Row<'_>) -> rusqlite::Result<Operation> {
         launch_observation: None,
         statepoint: None,
         fork: None,
+        child_ready: Vec::new(),
         resize: None,
         phase: row.get(8)?,
         decision: row.get(9)?,

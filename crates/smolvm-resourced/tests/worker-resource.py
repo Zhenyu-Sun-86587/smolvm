@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -33,11 +34,12 @@ def rpc(path, request, fds=()):
         return json.loads(client.recv(65536))
 
 
-def receive_lease(path, packet):
+def receive_lease(path, packet, descriptors=()):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(3)
         client.connect(str(path))
-        client.send(json.dumps(packet).encode())
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors))] if descriptors else []
+        client.sendmsg([json.dumps(packet).encode()], ancillary)
         body, ancillary, flags, _ = client.recvmsg(
             65536, socket.CMSG_SPACE(array.array("i").itemsize * 64), socket.MSG_CMSG_CLOEXEC)
     fds = array.array("i")
@@ -530,7 +532,57 @@ for line in sys.stdin:
                              "E_PACKET_TRUNCATED")
         self.assertEqual(self.call("Health")["state"], "ready")
 
-    def test_sealed_generation_and_readonly_lease(self):
+    def historical_ram(self, scope, transfer, resource, backings):
+        # Model committed data written by the old Worker before restarting on the new one.
+        page = os.sysconf("SC_PAGE_SIZE")
+        descriptor = {"backing_sizes": dict.fromkeys(backings, page), "regions": [{
+            "gpa": 0, "length": page * len(backings),
+            "extents": [{"offset": n * page, "length": page, "backing_id": key, "backing_offset": 0}
+                        for n, key in enumerate(backings)],
+        }]}
+        encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
+        checksum = digest(encoded.encode())
+        identities = []
+        for key, fd in backings.items():
+            data = os.fstat(fd)
+            identities.append((key, data.st_dev, data.st_ino, data.st_size))
+        owner = scope["operation_id"]
+        self.stop(self.process)
+        with sqlite3.connect(self.state / "catalog.sqlite") as db:
+            db.execute("INSERT INTO resources VALUES(?,'descriptor','available','volatile',1,?,?,?,1)",
+                       (resource, encoded, checksum, owner))
+            db.execute("INSERT INTO fd_transfers VALUES(?,?,?,?,?,?,'committed')",
+                       (transfer, resource, owner, scope["expected"]["incarnation_id"], encoded, checksum))
+            db.execute("INSERT INTO fd_transfer_batches VALUES(?,0,?)",
+                       (transfer, json.dumps(identities, separators=(",", ":"))))
+            db.execute("INSERT INTO root_refs VALUES('operation',?,?,'active',1,?)", (owner, resource, owner))
+        self.start()
+
+    def test_retired_generation_methods_are_rejected_without_descriptors(self):
+        scope = operation(self.bundle_a, "retired-generation", fence("escrow"))
+        fd = os.memfd_create("retired-ram", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        self.addCleanup(os.close, fd)
+        os.ftruncate(fd, os.sysconf("SC_PAGE_SIZE"))
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+        begin = {"transfer_id": "retired", "resource_id": "retired-ram", "descriptor_digest": digest(b"{}"),
+                 "descriptor": {}}
+        batch = request("RegisterGenerationBatch", {"transfer_id": "retired", "batch_index": 0},
+                        fd_table=[{"index": 0, "resource_id": "base", "role": "immutable_backing"}], **scope)
+        for packet, descriptors in [
+            (request("RegisterGenerationBegin", begin, **scope), []),
+            (batch, [fd]),
+            (request("RegisterGenerationCommit", {"transfer_id": "retired"}, **scope), []),
+        ]:
+            response, received, flags = receive_lease(self.path, packet, descriptors)
+            for leaked in received:
+                os.close(leaked)
+            self.assertEqual(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC), 0)
+            self.assertFalse(received or response.get("fd_table"), response)
+            self.assertEqual(response.get("error", {}).get("code"), "E_CAPABILITY_UNSUPPORTED", response)
+        self.call("QueryResource", {"resource_id": "retired-ram"}, error="E_NOT_FOUND")
+        self.assertEqual(self.call("Health")["state"], "ready")
+
+    def test_committed_generation_and_readonly_lease(self):
         launch = operation(self.bundle_a, "launch-escrow", fence("escrow"))
         self.call("BeginOperation", {"kind": "launch"}, **launch)
         launch["expected"] = fence("escrow", 1)
@@ -541,39 +593,28 @@ for line in sys.stdin:
         scope = operation(self.bundle_a, "generation-op", fence("escrow", 1))
         self.call("BeginOperation", {"kind": "generation"}, **scope)
         page = os.sysconf("SC_PAGE_SIZE")
-        descriptor = {"backing_sizes": {"ram-a": page, "ram-b": page}, "regions": [{
-            "gpa": 0, "length": page * 2,
-            "extents": [{"offset": n * page, "length": page, "backing_id": f"ram-{name}", "backing_offset": 0}
-                        for n, name in enumerate(("a", "b"))],
-        }]}
         transfer = {"transfer_id": "transfer"}
-        start = {**transfer, "resource_id": "generation", "descriptor": descriptor,
-                 "descriptor_digest": digest(json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode())}
-        self.call("RegisterGenerationBegin", start, **scope)
-        self.call("RegisterGenerationCommit", transfer, error="E_INCOMPLETE_TRANSFER", **scope)
-        self.call("QueryResource", {"resource_id": "generation"}, error="E_NOT_FOUND")
-
         seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
-        for batch, name in enumerate(("a", "b")):
+        backings = {}
+        for name in ("a", "b"):
             fd = os.memfd_create(f"ram-{name}", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
             backing = os.fdopen(fd, "wb")
             self.addCleanup(backing.close)
             os.ftruncate(fd, page)
             os.pwrite(fd, name.encode(), 0)
-            packet = request("RegisterGenerationBatch", {**transfer, "batch_index": batch},
-                             fd_table=[{"index": 0, "resource_id": f"ram-{name}", "role": "immutable_backing"}], **scope)
-            self.assertEqual(rpc(self.path, packet, [fd])["error"]["code"], "E_INVALID_REQUEST")
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
-            receipt = rpc(self.path, packet, [fd])
-            self.assertEqual(receipt["result"]["next_batch"], batch + 1, receipt)
-            self.assertEqual(rpc(self.path, packet, [fd]), receipt)
-            backing.close()
-
-        self.assertEqual(self.call("RegisterGenerationCommit", transfer, **scope)["state"], "committed")
+            backings[f"ram-{name}"] = fd
+        self.historical_ram(scope, transfer["transfer_id"], "generation", backings)
+        self.call("ReconcileExecution", **launch)
+        table = [{"index": i, "resource_id": name, "role": "immutable_backing"} for i, name in enumerate(backings)]
+        packet = request("ReconcileExecutionExports", transfer, fd_table=table, **scope)
+        self.assertEqual(rpc(self.path, packet, list(backings.values()))["result"]["state"], "committed")
         self.assertEqual(self.call("QueryResource", {"resource_id": "generation"})["fd_state"], "committed")
         self.call("DropOwnerRef", {"owner_kind": "operation", "owner_id": "generation-op",
                                    "resource_id": "generation", "expected_revision": 1}, **scope)
         self.finish(scope)
+        session = {"broker_session_id": self.call("Health")["broker_session_id"]}
+        self.assertEqual(self.call("CompleteRecovery", session)["state"], "ready")
 
         lease_scope = operation(self.bundle_a, "lease-op", fence("escrow", 1))
         self.call("BeginOperation", {"kind": "resource_lease"}, **lease_scope)
@@ -593,7 +634,8 @@ for line in sys.stdin:
         self.assertEqual(self.call("AckAttached", {"lease_id": "lease", "expected_revision": 1},
                                    **lease_scope)["state"], "attached")
         self.finish(lease_scope)
-        self.call("MarkResourceForGC", {"resource_id": "generation", "expected_revision": 1},
+        generation = self.call("QueryResource", {"resource_id": "generation"})
+        self.call("MarkResourceForGC", {"resource_id": "generation", "expected_revision": generation["revision"]},
                   error="E_RESOURCE_PINNED")
 
         self.stop(self.process)
@@ -640,29 +682,21 @@ for line in sys.stdin:
         scope = operation(self.bundle_a, "publisher-op", fence("publisher", 1))
         self.call("BeginOperation", {"kind": "generation"}, **scope)
         page = os.sysconf("SC_PAGE_SIZE")
-        descriptor = {"backing_sizes": {"base": page}, "regions": [{
-            "gpa": 0, "length": page,
-            "extents": [{"offset": 0, "length": page, "backing_id": "base", "backing_offset": 0}],
-        }]}
         transfer = {"transfer_id": "publisher-transfer"}
         resource = {"resource_id": "publisher-generation"}
-        self.call("RegisterGenerationBegin", {**transfer, **resource, "descriptor": descriptor,
-            "descriptor_digest": digest(json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode())}, **scope)
         table = [{"index": 0, "resource_id": "base", "role": "immutable_backing"}]
         fd = os.memfd_create("publisher-ram", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         with os.fdopen(fd, "wb"):
             os.ftruncate(fd, page)
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
-            batch = request("RegisterGenerationBatch", {**transfer, "batch_index": 0}, fd_table=table, **scope)
-            self.assertEqual(rpc(self.path, batch, [fd])["result"]["next_batch"], 1)
-            self.call("RegisterGenerationCommit", transfer, **scope)
-
-            self.stop(self.process)
-            self.start()
+            self.historical_ram(scope, transfer["transfer_id"], resource["resource_id"], {"base": fd})
             self.assertEqual(self.call("QueryResource", resource)["state"], "missing")
             reconcile = request("ReconcileExecutionExports", transfer, fd_table=table, **scope)
             self.assertEqual(rpc(self.path, reconcile, [fd])["error"]["code"], "E_PERMISSION_DENIED")
             self.call("ReconcileExecution", **launch)
+            foreign = {**scope, "bundle_digest": self.bundle_b}
+            wrong_scope = request("ReconcileExecutionExports", transfer, fd_table=table, **foreign)
+            self.assertEqual(rpc(self.path, wrong_scope, [fd])["error"]["code"], "E_STALE_EXECUTION")
             receipt = rpc(self.path, reconcile, [fd])
             self.assertEqual(receipt["result"]["state"], "committed")
             self.assertEqual(rpc(self.path, reconcile, [fd]), receipt)

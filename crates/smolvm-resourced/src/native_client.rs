@@ -98,7 +98,7 @@ fn boot_environment_error(error: QueryError) -> QueryError {
     }
 }
 
-fn sealed_bytes(fd: OwnedFd, size: &Value, limit: u64) -> Result<Vec<u8>, QueryError> {
+pub(crate) fn sealed_bytes(fd: OwnedFd, size: &Value, limit: u64) -> Result<Vec<u8>, QueryError> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
 
@@ -240,14 +240,6 @@ impl Client<'_> {
         let permit: Permit = self.call_launch("IssueLaunchPermit", launch, json!({"pid":pid,"uid":uid}))?;
         Ok(permit.launch_permit)
     }
-    pub fn managed_launch_claimed(&self, launch: &Launch) -> Result<bool, QueryError> {
-        #[derive(Deserialize)]
-        struct Claim {
-            claimed: bool,
-        }
-        let claim: Claim = self.call_launch("CheckManagedLaunch", launch, empty())?;
-        Ok(claim.claimed)
-    }
     pub fn register(&self, launch: &Launch, permit: &str) -> Result<(), QueryError> {
         let r: Value = self.call_launch("RegisterExecution", launch, json!({"launch_permit":permit}))?;
         let execution = &r["execution"];
@@ -387,13 +379,8 @@ impl Client<'_> {
         }
         Ok(())
     }
-    pub fn managed_pending(&self, serve: &str) -> Result<Vec<crate::managed::Plan>, QueryError> {
-        self.call(
-            "PendingManagedLaunches",
-            None,
-            None,
-            json!({"serve_instance":serve}),
-        )
+    pub fn managed_pending(&self, serve: &str) -> Result<Vec<crate::managed::PendingLaunch>, QueryError> {
+        crate::client::document(self.exchange("PendingManagedLaunches", None, None, json!({"serve_instance":serve}))?, serve)
     }
     pub fn migration_preparations(&self, serve: &str) -> Result<Vec<crate::migration_preparation::Preparation>, QueryError> {
         self.call("PendingFencedMigrationLaunches", None, None, json!({"serve_instance":serve}))

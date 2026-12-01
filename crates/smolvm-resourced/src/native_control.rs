@@ -137,6 +137,14 @@ fn stale() -> Fault {
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub(crate) fn test_current_process(path: PathBuf) -> Self {
+        let pid = std::process::id() as i32;
+        let meta = fs::metadata("/proc/self/exe").unwrap();
+        Self { path, pid, uid: unsafe { libc::geteuid() }, start: pid_start(pid).unwrap(),
+            dev: meta.dev(), ino: meta.ino() }
+    }
+
     pub fn bind(
         catalog: &Catalog,
         execution: &Execution,

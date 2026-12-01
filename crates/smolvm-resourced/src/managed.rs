@@ -520,12 +520,22 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
         Ok(())
     })
 }
-pub(crate) fn pending(c: &Catalog, serve: &str, bundle: &str) -> Result<Vec<Plan>> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingLaunch {
+    pub plan: Plan,
+    pub current: crate::ipc::Expected,
+}
+
+pub(crate) fn pending(c: &Catalog, serve: &str, bundle: &str) -> Result<Vec<PendingLaunch>> {
     if serve.len() != 32 || !serve.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(Fault::invalid("invalid Serve identity"));
     }
     let mut q = c.db.prepare(
-        "SELECT m.operation_id FROM managed_launches m JOIN operations o USING(operation_id)
+        "SELECT m.operation_id,o.instance_id,b.incarnation_id,b.execution_epoch,m.incarnation_id
+        FROM managed_launches m JOIN operations o USING(operation_id)
+        JOIN instance_bindings b ON b.route_id=o.route_id AND b.instance_id=o.instance_id
+          AND b.active_operation_id=o.operation_id
         WHERE m.serve_instance=? AND o.bundle_digest=? AND o.phase='NEW'
           AND NOT EXISTS (SELECT 1 FROM machine_migrations mm WHERE mm.native_operation_id=o.operation_id
             AND (mm.state IN ('aborting','aborted') OR (o.kind='launch' AND mm.decision_json IS NULL)))
@@ -539,11 +549,24 @@ pub(crate) fn pending(c: &Catalog, serve: &str, bundle: &str) -> Result<Vec<Plan
                 AND e.execution_epoch=o.expected_execution_epoch+1))
         ORDER BY m.rowid",
     )?;
-    let ids = q.query_map(params![serve, bundle], |r| r.get::<_, String>(0))?;
-    ids.map(|id| {
-        plan(c, &c.operation_head(&id?)?)?.ok_or_else(|| Fault::invalid("missing managed launch"))
-    })
-    .collect()
+    let attempts = q.query_map(params![serve, bundle], |r| {
+        Ok((r.get::<_, String>(0)?, crate::ipc::Expected {
+            instance_id: r.get(1)?, incarnation_id: r.get(2)?, execution_epoch: r.get(3)?,
+        }, r.get::<_, String>(4)?))
+    })?;
+    let mut launches = Vec::new();
+    for attempt in attempts {
+        let (id, current, target) = attempt?;
+        if current.incarnation_id.is_none() && live_claim(c, &id)?.is_some() {
+            continue;
+        }
+        if current.incarnation_id.as_ref().is_some_and(|incarnation| incarnation != &target) {
+            return Err(Fault::new("E_STALE_EXECUTION", "active incarnation differs from pending launch"));
+        }
+        let plan = plan(c, &c.operation_head(&id)?)?.ok_or_else(|| Fault::invalid("missing managed launch"))?;
+        launches.push(PendingLaunch { plan, current });
+    }
+    Ok(launches)
 }
 #[derive(Deserialize, Serialize)]
 pub struct DiskSet {

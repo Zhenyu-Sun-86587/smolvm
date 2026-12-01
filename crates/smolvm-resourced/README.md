@@ -41,15 +41,11 @@ Local Linux control code can call `smolvm_resourced::client::query_operation(soc
 
 ## Sealed RAM descriptor escrow
 
-An authenticated execution can send immutable RAM backings with `SCM_RIGHTS` under an accepted `generation` operation.
-
-1. Call `RegisterGenerationBegin` with `transfer_id`, `resource_id`, `descriptor_digest`, and `descriptor`. The descriptor defines sorted, page-aligned `regions` with `gpa`, `length`, and contiguous `extents`. Each extent has `offset`, `length`, `backing_id`, and `backing_offset`. Provide an ID-to-length `backing_sizes` object. Compute the digest from compact UTF-8 JSON with object keys sorted.
-2. Call `RegisterGenerationBatch` with `transfer_id` and a zero-based `batch_index`. Each top-level `fd_table` row gives the zero-based packet `index`, the backing `resource_id`, and the `immutable_backing` role. Each packet accepts up to 64 FDs. The broker checks memfd identity, size and write/grow/shrink seals and reopens validated descriptors read-only.
-3. Call `RegisterGenerationCommit` with `transfer_id`. A complete transfer publishes the resource and its operation pin in one catalog transaction. `AbortGenerationTransfer` releases the staging FDs before publication.
+For Native Fork, the Worker reads the parked VMM's `CAPTURE_EXPORT` over the registered process's authenticated local socket. The response binds the capture to its session and hold token. The Worker validates the complete page layout, memfd size and write/grow/shrink seals, matches every backing to its recorded device and inode, and keeps read-only handles. It publishes the captured generation and its operation pin in the catalog.
 
 To receive descriptors, accept a `resource_lease` operation and have its execution call `AcquireResourceLease` with `lease_id`, `resource_id`, `access=ro`, and the zero-based `offset` into the backing list. The resource must belong to the same bundle. The broker persists the consumer root before passing FDs. Follow `next_offset` until it reaches `total`. Confirm receipt with `AckAttached` using `lease_id` and `expected_revision`, and use `ReleaseResourceLease` once the consumer has closed its references. Requests and responses with descriptors require a client that uses `sendmsg` and `recvmsg`.
 
-After a broker restart on the same boot, staged transfers are lost and a generation with a potentially live provider is missing. Existing leases remain unknown and pinned. A live provider can call `ReconcileExecution` and then send its retained handles through `ReconcileExecutionExports`, with up to 64 descriptor table entries per packet. A publisher can use its original `transfer_id` under the generation operation while its operation pin remains active. A consumer sends `lease_id` and the unknown lease's `expected_revision` under the original lease operation. The broker matches each sealed descriptor's device, inode and size against the committed capture. When the complete set arrives, one catalog transaction makes the generation available and reattaches the lease when applicable. A consumer receives the newest lease revision in that receipt.
+After a broker restart on the same boot, a generation with a potentially live provider is missing. Existing leases remain unknown and pinned. A live provider can call `ReconcileExecution` and then send its retained handles through `ReconcileExecutionExports`, with up to 64 descriptor table entries per packet. A publisher can use its original `transfer_id` under the generation operation while its operation pin remains active. A consumer sends `lease_id` and the unknown lease's `expected_revision` under the original lease operation. The broker matches each sealed descriptor's device, inode and size against the committed capture. When the complete set arrives, one catalog transaction makes the generation available and reattaches the lease when applicable. A consumer receives the newest lease revision in that receipt.
 
 A consumer that has closed its references can release the lease. The broker can also release it after confirming the execution exited. Without a remaining provider, the generation becomes lost. A changed host boot ID marks volatile descriptors lost. Catalog metadata preserves identity and layout across restart. The actual bytes must come from a live holder of the backing descriptors.
 
@@ -58,22 +54,7 @@ cargo test --locked -p smolvm-resourced
 python3 crates/smolvm-resourced/tests/worker-resource.py target/debug/smolvm-resourced -v
 ```
 
-## Diskless KVM handoff probe
-
-Run on a private Linux x86-64 KVM worker. Use the Linux `BLK=1 NET=1` libkrun build with `krun_export_snapshot_ram_v1`, `krun_set_diskless_snapshot_ram_v1` and matching firmware. The worker sees three separate host processes as the source, child and grandchild, with explicit launch permits for their actual PIDs.
-
-```sh
-cc -O2 -Wall -Wextra -Werror -static \
-  crates/smolvm-resourced/tests/kvm-generation-guest.c -o "$GUEST_TEST_BIN"
-LD_LIBRARY_PATH="$FIRMWARE_DIR" python3 -B crates/smolvm-resourced/tests/kvm-generation.py \
-  target/debug/smolvm-resourced "$LIBKRUN_SO" "$GUEST_TEST_BIN"
-```
-
-The probe snapshots a two-vCPU, 512 MiB guest and sends the sealed RAM directly from the VMM process. It restarts the broker and recovers the backing from the original VMM while the operation pin is held. It then kills the source and deletes its original capture directory. The child restores from the small checkpoint and the broker's read-only memfd lease. It advances the inherited guest counter, reads the saved sentinel and uses private mappings of the original backing. The probe restarts the broker again while the child keeps executing and confirms recovery from the child's retained lease. A grandchild resumes after its own parent exits using a generation that shares the original backings and adds private deltas.
-
-Append `broker-only` to retire the exporting VMM before terminating the broker. Append `last-provider` to stop the only exporting VMM and terminate both processes before either can return a descriptor. Each case keeps a logical capture reference, checks the original sealed inode identities, and boots a replacement broker against the original catalog. The recovered resource must be lost, its retained reference must fence collection, and a newly registered reader must receive a resource-unavailable error and zero descriptors.
-
-On the project KVM worker with Linux guest kernel 6.18.60, the source captured at tick 3 using three sealed backings. The child first ran at tick 4, read the sentinel at tick 9, and advanced to tick 11 through broker restart. The grandchild first ran at tick 12 using six sealed backings. The child and grandchild mapped those backings privately. The separate WorkerResource integration tests cover the two-bundle OFD writer-reservation conflict and restart fence. The diskless probe covers RAM and VMM continuation. Full writable block attachment, process isolation policy, guest identity, and product activation remain separate acceptance gates.
+The Platform's `tests/integration/worker_restart_kvm.py --case native-fork-restart` exercises this path on a private Linux x86-64 KVM worker with a measured Bundle and Debian system image. It checks the child's original sealed inodes and private mappings, reattaches the same lease after a broker restart, and forks again from the recovered child. The Worker socket tests cover authenticated recovery of committed historical transfers and rejection of the retired publisher wire methods.
 
 ## Managed blocks and writer grants
 

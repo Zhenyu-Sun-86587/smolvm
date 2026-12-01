@@ -3,14 +3,14 @@ use super::boot_environment;
 use crate::agent::KrunFunctions;
 use crate::{deep_state, process, systemd_scope, Error, Result};
 use smolvm_resourced::LaunchEvent;
-use smolvm_resourced::managed::Plan;
+use smolvm_resourced::managed::{PendingLaunch, Plan};
 use smolvm_resourced::migration_preparation::Preparation;
 use smolvm_resourced::native_client::{Client, ExecutionRef, ManagedLaunchWatch};
 use smolvm_resourced::network_client::WorkerNetworkScope;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -37,7 +37,6 @@ struct Boot {
     environment: Option<smolvm_resourced::boot_environment::Delivery>,
 }
 
-const MAX_MANAGED_LAUNCHES: usize = 8;
 const RETRY_UNAVAILABLE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -45,12 +44,10 @@ struct LaunchSlots {
     active: HashMap<String, bool>,
     attempted: HashSet<(String, bool)>,
     generation: u64,
-    waiting_for_slot: bool,
 }
 
 impl LaunchSlots {
     fn begin_scan(&mut self, generation: u64) {
-        self.waiting_for_slot = false;
         if self.generation != generation {
             self.generation = generation;
             self.attempted.clear();
@@ -62,10 +59,6 @@ impl LaunchSlots {
         if self.active.contains_key(id) || self.attempted.contains(&attempt) {
             return false;
         }
-        if self.active.len() >= MAX_MANAGED_LAUNCHES {
-            self.waiting_for_slot = true;
-            return false;
-        }
         self.attempted.insert(attempt);
         self.active.insert(id.to_owned(), preparing);
         true
@@ -73,7 +66,7 @@ impl LaunchSlots {
 
     fn complete(&mut self, id: &str) -> bool {
         let preparing = self.active.remove(id).expect("completed active launch");
-        self.waiting_for_slot || !self.attempted.contains(&(id.to_owned(), preparing))
+        preparing || !self.attempted.contains(&(id.to_owned(), preparing))
     }
 }
 
@@ -106,21 +99,21 @@ impl Drop for ParkedLaunch {
 type PreparedLaunches = Arc<Mutex<HashMap<String, ParkedLaunch>>>;
 
 enum LaunchWork {
-    Run(Plan),
+    Run(PendingLaunch),
     Prepare(Preparation),
 }
 
 impl LaunchWork {
     fn id(&self) -> &str {
         match self {
-            Self::Run(plan) => &plan.launch.operation_id,
+            Self::Run(pending) => &pending.plan.launch.operation_id,
             Self::Prepare(prep) => &prep.operation_id,
         }
     }
 
     fn run(self, client: &Client<'_>, host: &LaunchHost, prepared: &PreparedLaunches) -> Result<()> {
         match self {
-            Self::Run(plan) => drive(client, &plan, host, prepared),
+            Self::Run(pending) => drive(client, &pending, host, prepared),
             Self::Prepare(prep) => {
                 if prepare_launch(client, host, prep, prepared)? {
                     notify_launch_delivery();
@@ -175,8 +168,8 @@ pub(super) fn dispatch(socket: PathBuf) {
                         // promoted between the two reads is then visible in either.
                         let candidates = (preparing || parked).then(migrations).transpose()?;
                         let plans = client.managed_pending(&host.serve).map_err(failed)?;
-                        let next_expiry = plans.iter().filter_map(|plan| {
-                            let remaining = plan.boot_environment.as_ref()?.expires_ms
+                        let next_expiry = plans.iter().filter_map(|pending| {
+                            let remaining = pending.plan.boot_environment.as_ref()?.expires_ms
                                 - smolvm_resourced::boot_environment::wall_ms();
                             (remaining > 0).then(|| Instant::now() + Duration::from_millis(remaining as u64))
                         }).min();
@@ -185,15 +178,8 @@ pub(super) fn dispatch(socket: PathBuf) {
                             let id = work.id().to_owned();
                             let preparing = matches!(work, LaunchWork::Prepare(_));
                             let mut open = slots.lock().unwrap();
-                            if preparing {
-                                let parked = prepared.lock().unwrap();
-                                if parked.len() + open.active.values().filter(|v| **v).count() >= MAX_MANAGED_LAUNCHES {
-                                    open.waiting_for_slot = true;
-                                    return;
-                                }
-                                if parked.contains_key(&id) {
-                                    return;
-                                }
+                            if preparing && prepared.lock().unwrap().contains_key(&id) {
+                                return;
                             }
                             if !open.try_start(&id, preparing) {
                                 return;
@@ -219,7 +205,7 @@ pub(super) fn dispatch(socket: PathBuf) {
                             });
                         };
                         // With no parked migration, start authorized plans before the secondary scan.
-                        let live_plans: HashSet<_> = plans.iter().map(|p| p.launch.operation_id.clone()).collect();
+                        let live_plans: HashSet<_> = plans.iter().map(|p| p.plan.launch.operation_id.clone()).collect();
                         plans.into_iter().map(LaunchWork::Run).for_each(&start);
                         let candidates = candidates.map_or_else(migrations, Ok)?;
                         let live: HashSet<_> = candidates.iter().map(|p| &p.operation_id).collect();
@@ -566,39 +552,35 @@ fn discard_child(child: &mut Child, machine: &str, scope: &str) {
     }
 }
 
-fn drive(client: &Client<'_>, plan: &Plan, host: &LaunchHost, prepared: &PreparedLaunches) -> Result<()> {
+fn drive(client: &Client<'_>, pending: &PendingLaunch, host: &LaunchHost, prepared: &PreparedLaunches) -> Result<()> {
+    let PendingLaunch { plan, current: prior } = pending;
     let launch = &plan.launch;
     let machine = &plan.machine.name;
     let scope = host.scope(machine);
     let Some(_scope_lock) = launch_lock(&host.logs, &scope)? else { return Ok(()) };
-    let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
-    if binding.active_operation_id.as_deref() != Some(&launch.operation_id) {
-        return Ok(());
-    }
-    let prior = binding.expected();
     let incarnation = launch.execution.incarnation_id.as_deref().ok_or_else(|| failed("missing incarnation"))?;
     valid_incarnation(incarnation)?;
     let work = host.namespace.join(incarnation);
     let control = work.join("c.sock");
-    if binding.incarnation_id.is_some() {
-        if prior != launch.execution {
+    if prior.incarnation_id.is_some() {
+        if prior != &launch.execution {
             return Err(failed("active incarnation differs from pending launch"));
         }
-        let watch = client.watch_managed_launches().map_err(failed)?;
-        return confirm(client, plan, &scope, &control, &watch, None);
+        if control.exists() {
+            match client.publish_launch_control(launch, &control) {
+                Ok(()) => (),
+                Err(error) if matches!(error.code.as_str(), "E_OPERATION_FINALIZED" | "E_STALE_EXECUTION" | "E_NATIVE_UNAVAILABLE" | "E_HOST_IO") => (),
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        return reconcile_launch_exit(client, launch, machine, &scope);
     }
     if prior.execution_epoch == launch.execution.execution_epoch {
-        return abort_launch(client, plan, &scope, &prior);
-    }
-    match client.managed_launch_claimed(launch) {
-        Ok(true) => return Ok(()),
-        Ok(false) => (),
-        Err(error) if error.code == "E_CAPTURE_LOST" => return abort_launch(client, plan, &scope, &prior),
-        Err(error) => return Err(failed(error)),
+        return abort_launch(client, plan, &scope, prior);
     }
     if let Some(attempt) = &plan.boot_environment {
         if attempt.expired() {
-            return abort_launch(client, plan, &scope, &prior);
+            return abort_launch(client, plan, &scope, prior);
         }
         if !boot_environment::received(plan) {
             return Ok(());
@@ -638,13 +620,14 @@ fn drive(client: &Client<'_>, plan: &Plan, host: &LaunchHost, prepared: &Prepare
     }
 
     let prepare = || -> Result<_> {
-        // Subscribe before the first materialization check and keep the same
-        // subscription through control publication.
-        let watch = client.watch_managed_launches().map_err(failed)?;
-        let pending = plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some())
-            && !client.prepare_state_restore(launch, &prior).map_err(failed)?;
+        let watch = if plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some()) {
+            let watch = client.watch_managed_launches().map_err(failed)?;
+            (!client.prepare_state_restore(launch, prior).map_err(failed)?).then_some(watch)
+        } else {
+            None
+        };
         let ids = prepare_workdir(&work, &host.logs.join(incarnation))?;
-        Ok((watch, pending, ids))
+        Ok((watch, ids))
     };
     let (mut proc, assets) = if let Some(proc) = proc {
         (proc, prepare())
@@ -660,18 +643,22 @@ fn drive(client: &Client<'_>, plan: &Plan, host: &LaunchHost, prepared: &Prepare
         })?
     };
     let startup = (|| -> Result<_> {
-        let (watch, mut pending, (uid, gid)) = assets?;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while pending {
-            wait_launch_event(&watch, -1, deadline)?;
-            pending = !client.prepare_state_restore(launch, &prior).map_err(failed)?;
+        let (watch, (uid, gid)) = assets?;
+        if let Some(watch) = watch {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                wait_launch_event(&watch, deadline)?;
+                if client.prepare_state_restore(launch, prior).map_err(failed)? {
+                    break;
+                }
+            }
         }
         let permit = match client.issue_permit(launch, proc.id() as i32, uid) {
             Ok(permit) => permit,
             Err(error) => {
-                if plan.restore.is_none() && plan.network_attachment_id().is_some() && matches!(error.code.as_str(),
-                    "E_RESOURCE_LIMIT" | "E_INVALID_REQUEST" | "E_NETWORK_ATTACHMENT_CONFLICT" | "E_HOST_IO") {
-                    client.abort_managed_launch(launch, &prior).map_err(failed)?;
+                if error.code == "E_CAPTURE_LOST" || (plan.restore.is_none() && plan.network_attachment_id().is_some()
+                    && matches!(error.code.as_str(), "E_RESOURCE_LIMIT" | "E_INVALID_REQUEST" | "E_NETWORK_ATTACHMENT_CONFLICT" | "E_HOST_IO")) {
+                    client.abort_managed_launch(launch, prior).map_err(failed)?;
                 }
                 return Err(failed(error));
             }
@@ -694,65 +681,48 @@ fn drive(client: &Client<'_>, plan: &Plan, host: &LaunchHost, prepared: &Prepare
             .and_then(|mut channel| channel.write_all(&body).map_err(Into::into));
         body.fill(0);
         result?;
-        Ok(watch)
+        Ok(())
     })();
-    let watch = match startup {
-        Ok(watch) => watch,
-        Err(error) => {
-            discard_child(&mut proc, machine, &scope);
-            if let Some(lock) = &prep_lock {
-                let _ = lock.clear();
-            }
-            return Err(error);
+    if let Err(error) = startup {
+        discard_child(&mut proc, machine, &scope);
+        if let Some(lock) = &prep_lock {
+            let _ = lock.clear();
         }
-    };
+        return Err(error);
+    }
     drop(prep_lock);
-    let result = confirm(client, plan, &scope, &control, &watch, Some(&mut proc));
-    thread::spawn(move || { let _ = proc.wait(); });
-    result
-}
-
-fn confirm(
-    client: &Client<'_>, plan: &Plan, scope: &str, control: &Path,
-    watch: &ManagedLaunchWatch, mut child: Option<&mut Child>,
-) -> Result<()> {
-    let launch = &plan.launch;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let pidfd = child.as_ref().map(|c| {
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, c.id(), 0u32) };
-        if fd < 0 { return Err(std::io::Error::last_os_error()) }
-        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-    }).transpose()?;
-    let pidfd = pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-    // A surviving VMM may have listened before it could publish to its Worker.
-    if child.is_none() && control.exists() {
-        match client.publish_launch_control(launch, control) {
-            Ok(()) => (),
-            Err(error) if matches!(error.code.as_str(), "E_OPERATION_FINALIZED" | "E_STALE_EXECUTION" | "E_NATIVE_UNAVAILABLE" | "E_HOST_IO") => (),
-            Err(error) => return Err(failed(error)),
-        }
-    }
-    if child.is_some() {
-        wait_launch_event(watch, pidfd, deadline)?;
-    }
-    loop {
-        let binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
-        if binding.active_operation_id.as_deref() != Some(&launch.operation_id) { return Ok(()); }
-        let exited = child.as_mut().map(|p| p.try_wait()).transpose()?.flatten().is_some();
-        if exited || child.is_none() {
-            if binding.incarnation_id.is_none() { return abort_launch(client, plan, scope, &binding.expected()); }
-            if binding.expected() == launch.execution && client.fence_exit(&launch.execution).is_ok() {
-                let current = client.binding(&launch.execution.instance_id).map_err(failed)?;
-                return abort_launch(client, plan, scope, &current.expected());
+    let (socket, bundle) = (client.socket.to_owned(), client.bundle.to_owned());
+    let (launch, machine, logs) = (launch.clone(), machine.clone(), host.logs.clone());
+    thread::spawn(move || {
+        if proc.wait().is_ok() {
+            if let Ok(Some(_lock)) = launch_lock(&logs, &scope) {
+                let client = Client { socket: &socket, bundle: &bundle };
+                if let Err(error) = reconcile_launch_exit(&client, &launch, &machine, &scope) {
+                    tracing::warn!(operation_id=%launch.operation_id,%error,"Managed launch exit");
+                }
             }
-            if exited { return Err(failed("execution exit not yet fenced")); }
+            notify_launch_delivery();
         }
-        wait_launch_event(watch, pidfd, deadline)?;
-    }
+    });
+    Ok(())
 }
 
-fn wait_launch_event(watch: &ManagedLaunchWatch, pidfd: i32, deadline: Instant) -> Result<()> {
-    let mut poll = [poll_fd(watch.event.fd(), libc::POLLIN), poll_fd(watch.connection(), 0), poll_fd(pidfd, libc::POLLIN)];
+fn reconcile_launch_exit(client: &Client<'_>, launch: &smolvm_resourced::native_client::Launch, machine: &str, scope: &str) -> Result<()> {
+    let mut binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
+    if binding.active_operation_id.as_deref() == Some(&launch.operation_id)
+        && binding.expected() == launch.execution && client.fence_exit(&launch.execution).is_ok()
+    {
+        binding = client.binding(&launch.execution.instance_id).map_err(failed)?;
+    }
+    if binding.active_operation_id.as_deref() == Some(&launch.operation_id) && binding.incarnation_id.is_none() {
+        client.abort_managed_launch(launch, &binding.expected()).map_err(failed)?;
+        repair_empty_scope(machine, scope);
+    }
+    Ok(())
+}
+
+fn wait_launch_event(watch: &ManagedLaunchWatch, deadline: Instant) -> Result<()> {
+    let mut poll = [poll_fd(watch.event.fd(), libc::POLLIN), poll_fd(watch.connection(), 0)];
     if Instant::now() >= deadline || !poll_until(&mut poll, Some(deadline))? {
         return Err(failed("timed out waiting for managed launch"));
     }
@@ -1000,25 +970,24 @@ mod tests {
     }
 
     #[test]
-    fn completion_releases_a_slot_without_restarting_the_same_pending_launch() {
+    fn admitted_launches_start_together_and_duplicate_scans_keep_the_same_attempt() {
         let mut slots = LaunchSlots::default();
         slots.begin_scan(1);
         assert!(slots.try_start("only-launch", false));
         assert!(!slots.complete("only-launch"));
         assert!(slots.try_start("finishes", false));
-        for index in 1..MAX_MANAGED_LAUNCHES {
+        for index in 0..32 {
             assert!(slots.try_start(&format!("running-{index}"), false));
         }
 
-        assert!(!slots.try_start("queued", true));
-        assert!(slots.complete("finishes"));
+        assert!(!slots.complete("finishes"));
         slots.begin_scan(1);
         assert!(!slots.try_start("finishes", false));
         assert!(slots.try_start("queued", true));
         assert!(!slots.try_start("queued", false));
-        assert_eq!(slots.active.len(), MAX_MANAGED_LAUNCHES);
+        assert_eq!(slots.active.len(), 33);
 
-        assert!(!slots.complete("queued"));
+        assert!(slots.complete("queued"));
         assert!(slots.try_start("queued", false));
         assert!(!slots.complete("queued"));
         slots.begin_scan(2);

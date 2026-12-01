@@ -2,14 +2,12 @@ use crate::catalog::Catalog;
 use crate::ipc::{Fault, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub struct TransferRecord {
     pub resource_id: String,
     pub operation_id: String,
     pub incarnation_id: String,
-    pub descriptor_digest: String,
     pub state: String,
 }
 
@@ -102,7 +100,7 @@ impl Catalog {
         Ok(self
             .db
             .query_row(
-                "SELECT resource_id,operation_id,incarnation_id,descriptor_digest,state
+                "SELECT resource_id,operation_id,incarnation_id,state
             FROM fd_transfers WHERE transfer_id=?",
                 [id],
                 |row| {
@@ -110,74 +108,11 @@ impl Catalog {
                         resource_id: row.get(0)?,
                         operation_id: row.get(1)?,
                         incarnation_id: row.get(2)?,
-                        descriptor_digest: row.get(3)?,
-                        state: row.get(4)?,
+                        state: row.get(3)?,
                     })
                 },
             )
             .optional()?)
-    }
-
-    pub fn begin_transfer(
-        &self,
-        id: &str,
-        record: &TransferRecord,
-        descriptor: &Value,
-    ) -> Result<()> {
-        let inserted = self.db.execute(
-            "INSERT OR IGNORE INTO fd_transfers VALUES(?,?,?,?,?,?,'staging')",
-            params![
-                id,
-                record.resource_id,
-                record.operation_id,
-                record.incarnation_id,
-                descriptor.to_string(),
-                record.descriptor_digest
-            ],
-        )?;
-        if inserted != 1 {
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "generation resource or transfer identifier already exists",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn batch(&self, id: &str, index: usize) -> Result<Option<String>> {
-        Ok(self.db.query_row("SELECT identities_json FROM fd_transfer_batches WHERE transfer_id=? AND batch_index=?",
-            params![id, index as i64], |row| row.get(0)).optional()?)
-    }
-
-    pub fn add_batch(&self, id: &str, index: usize, identities: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO fd_transfer_batches VALUES(?,?,?)",
-            params![id, index as i64, identities],
-        )?;
-        Ok(())
-    }
-
-    pub fn commit_transfer(&mut self, id: &str) -> Result<()> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = tx.execute("INSERT OR IGNORE INTO resources
-            SELECT resource_id,'descriptor','available','volatile',1,descriptor_json,descriptor_digest,operation_id,1
-            FROM fd_transfers WHERE transfer_id=? AND state='staging'", [id])?;
-        if inserted != 1 {
-            return Err(Fault::new(
-                "E_IDEMPOTENCY_CONFLICT",
-                "generation resource ID already exists",
-            ));
-        }
-        tx.execute("INSERT INTO root_refs
-            SELECT 'operation',operation_id,resource_id,'active',1,operation_id FROM fd_transfers WHERE transfer_id=?", [id])?;
-        tx.execute(
-            "UPDATE fd_transfers SET state='committed' WHERE transfer_id=?",
-            [id],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn lease(&self, id: &str) -> Result<LeaseRecord> {
