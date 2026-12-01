@@ -85,15 +85,21 @@ async fn run<T: Send + 'static>(
     socket: PathBuf,
     instance: String,
     input: Scoped<T>,
+    await_system_boot: bool,
     action: impl FnOnce(&mut AgentClient, T) -> Result<Value, QueryError> + Send + 'static,
 ) -> Response {
+    let scope = if instance == input.expected.instance_id {
+        super::launch::require_own(&instance)
+    } else {
+        Err(invalid("Guest Agent execution is outside the requested instance"))
+    };
+    let scope = if scope.is_ok() && await_system_boot {
+        super::managed::wait_guest_ready(&input.expected).await.map_err(unavailable)
+    } else {
+        scope
+    };
     super::native(socket, move |worker| {
-        if instance != input.expected.instance_id {
-            return Err(invalid(
-                "Guest Agent execution is outside the requested instance",
-            ));
-        }
-        super::launch::require_own(&instance)?;
+        scope?;
         let fd = worker.open_guest_agent(&input.expected)?;
         let stream = UdsStream::from_socket(socket2::Socket::from(fd));
         let mut agent = AgentClient::over_connected(stream).map_err(unavailable)?;
@@ -111,7 +117,7 @@ async fn ping(
     Path(id): Path<String>,
     Json(input): Json<Scoped<Ping>>,
 ) -> Response {
-    run(socket, id, input, |agent, _| {
+    run(socket, id, input, true, |agent, _| {
         let (protocol, capabilities) = agent.ping_info().map_err(unavailable)?;
         Ok(json!({"protocol": protocol, "capabilities": capabilities}))
     })
@@ -123,7 +129,7 @@ async fn exec(
     Path(id): Path<String>,
     Json(input): Json<Scoped<Exec>>,
 ) -> Response {
-    run(socket, id, input, |agent, input| {
+    run(socket, id, input, false, |agent, input| {
         if input.command.first().is_none_or(|first| first.is_empty()) || !(1..=120).contains(&input.timeout_seconds) ||
             input.stdin.as_ref().is_some_and(|stdin| stdin.len() > MAX_PAYLOAD) {
             return Err(invalid("invalid Guest command, input or timeout"));
@@ -144,7 +150,7 @@ async fn upload(
     Path(id): Path<String>,
     Json(input): Json<Scoped<Upload>>,
 ) -> Response {
-    run(socket, id, input, |agent, input| {
+    run(socket, id, input, false, |agent, input| {
         if !input.path.starts_with('/')
             || input.path.contains('\0')
             || input.mode.is_some_and(|mode| mode > 0o777)

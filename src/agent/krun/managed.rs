@@ -239,8 +239,14 @@ impl KrunFunctions {
                     CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
                 check(
                     "System Guest Agent",
-                    (self.add_vsock_port2)(ctx, 6000, guest_socket.as_ptr(), true),
+                    (self.add_vsock_port2)(ctx, smolvm_protocol::ports::AGENT_CONTROL, guest_socket.as_ptr(), true),
                 )?;
+                // Preserve the port/direction geometry when rebinding a parked System Guest.
+                let bell = control.with_file_name(crate::runtime_ext::managed::READY_BELL);
+                let bell = CString::new(bell.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+                check("System Guest ready", (self.add_vsock_port2)(
+                    ctx, smolvm_protocol::ports::AGENT_READY, bell.as_ptr(), false,
+                ))?;
             }
             if let Some(path) = guest_relay.as_ref() {
                 check(

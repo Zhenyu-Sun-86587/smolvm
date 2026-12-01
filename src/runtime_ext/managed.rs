@@ -323,6 +323,65 @@ fn valid_incarnation(incarnation: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const READY_BELL: &str = "r.sock";
+fn pending_path(work: &Path, execution: &ExecutionRef) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = format!("{}:{}", execution.instance_id, execution.execution_epoch);
+    work.join(format!("p-{:x}", Sha256::digest(key)))
+}
+
+fn start_guest_ready(work: &Path, execution: &ExecutionRef) -> std::io::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let bell_path = work.join(READY_BELL);
+    let bell = UnixListener::bind(&bell_path)?;
+    let short_path = work.join("p.sock");
+    let pending = UnixListener::bind(&short_path)?;
+    // Bind within sockaddr_un's length limit, then publish the full scoped name.
+    let pending_path = pending_path(work, execution);
+    fs::rename(short_path, &pending_path)?;
+    // This VMM owns both FDs. No client is accepted on pending: dropping its
+    // listener wakes every queued stream on the doorbell or on process exit.
+    thread::Builder::new().name("guest-ready".into()).spawn(move || {
+        loop {
+            match bell.accept() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => break,
+            }
+        }
+        drop(pending);
+        let _ = fs::remove_file(pending_path);
+        let _ = fs::remove_file(bell_path);
+    })?;
+    Ok(())
+}
+
+pub(super) async fn wait_guest_ready(expected: &ExecutionRef) -> Result<()> {
+    let Some(incarnation) = expected.incarnation_id.as_deref() else { return Ok(()) };
+    valid_incarnation(incarnation)?;
+    wait_pending(&pending_path(&runtime_namespace()?.join(incarnation), expected)).await?;
+    Ok(())
+}
+
+async fn wait_pending(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    // Pin the inode in the VMM-owned leaf. Serve must never follow a substituted
+    // symlink into another namespace. Restored and already-ready Guests have no gate.
+    let pending = match OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    use std::os::unix::fs::FileTypeExt;
+    if !pending.metadata()?.file_type().is_socket() {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid Guest readiness socket"));
+    }
+    match tokio::net::UnixStream::connect(format!("/proc/self/fd/{}", pending.as_raw_fd())).await {
+        Ok(stream) => stream.readable().await,
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn runtime_namespace() -> Result<PathBuf> {
     let serve = deep_state::require_instance()?;
     // Long deployment state paths can exceed sockaddr_un. Each namespace gets
@@ -872,6 +931,10 @@ pub fn boot() -> Result<()> {
             }
         }
         process::install_configured_seccomp_filter(false).map_err(failed)?;
+        if boot.plan.machine.boot_profile == "system-debian-v1" && boot.plan.restore.is_none() {
+            // Bind before start_enter can publish the native control socket or run Guest init.
+            start_guest_ready(work, &boot.plan.launch.execution)?;
+        }
         // A cold Guest starts with carrier. The restore path opens its TAP
         // only after the Worker records the Guest identity release.
         if boot.plan.restore.is_none() {
@@ -909,6 +972,44 @@ fn create_context(k: &KrunFunctions) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_guest_doorbell_wakes_current_and_late_subscribers() {
+        use std::os::unix::net::UnixStream;
+        use std::task::Poll;
+        let work = tempfile::tempdir().unwrap();
+        let mut execution = ExecutionRef { instance_id: "machine".into(), incarnation_id: Some("cold".into()), execution_epoch: 2 };
+        let pending = pending_path(work.path(), &execution);
+        start_guest_ready(work.path(), &execution).unwrap();
+        execution.execution_epoch -= 1;
+        wait_pending(&pending_path(work.path(), &execution)).await.unwrap();
+        let mut first = Box::pin(wait_pending(&pending));
+        let mut second = Box::pin(wait_pending(&pending));
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        drop(first);
+        UnixStream::connect(work.path().join(READY_BELL)).unwrap();
+        second.await.unwrap();
+        wait_pending(&pending).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guest_ready_gate_handles_exit_hot_target_and_tamper() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let work = tempfile::tempdir().unwrap();
+        let pending = work.path().join("p.sock");
+        wait_pending(&pending).await.unwrap();
+        let bell = UnixListener::bind(&pending).unwrap();
+        drop(bell); // A killed VMM leaves its socket inode but no listening FD.
+        wait_pending(&pending).await.unwrap();
+        fs::remove_file(&pending).unwrap();
+        symlink(work.path().join(READY_BELL), &pending).unwrap();
+        assert_eq!(wait_pending(&pending).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn completion_releases_a_slot_without_restarting_the_same_pending_launch() {
