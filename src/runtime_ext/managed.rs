@@ -389,8 +389,7 @@ async fn wait_pending(path: &Path) -> std::io::Result<()> {
     // case Linux need not send a new POLLHUP to a later subscriber.
     match fifo.read(&mut [0]) {
         Err(e) if e.kind() == ErrorKind::WouldBlock => {
-            drop(tokio::io::unix::AsyncFd::new(fifo)?.readable().await?);
-            Ok(())
+            tokio::net::unix::pipe::Receiver::from_file(fifo)?.readable().await
         }
         result => result.map(|_| ()),
     }
