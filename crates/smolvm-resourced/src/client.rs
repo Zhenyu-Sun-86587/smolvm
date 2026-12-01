@@ -16,7 +16,8 @@ pub struct QueryError {
     pub message: String,
 }
 
-pub(crate) fn fault(code: &str, message: impl ToString) -> QueryError {
+/// Construct a scoped Worker protocol error for a local client or Serve.
+pub fn fault(code: &str, message: impl ToString) -> QueryError {
     QueryError { code: code.into(), message: message.to_string() }
 }
 
