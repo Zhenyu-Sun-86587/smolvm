@@ -71,7 +71,7 @@ pub(crate) struct Manifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_digests: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    precopied: Vec<String>,
+    pub(crate) precopied: Vec<String>,
 }
 
 impl Manifest {
@@ -230,7 +230,7 @@ pub(crate) struct LiveCut {
 
 impl LiveCut {
     pub(crate) fn write(
-        mut self, staging: &Path, point: &statepoint_store::Manifest, precopy: Option<&statepoint_store::PrecopyPlan>,
+        mut self, staging: &Path, point: &statepoint_store::Manifest, precopied: Vec<String>,
     ) -> io::Result<()> {
         let cancel = Cancel::without_deadline();
         let representation = &point.statepoint.representation_id;
@@ -258,11 +258,7 @@ impl LiveCut {
         });
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
-        closure.precopied = precopy.into_iter()
-            .flat_map(|plan| plan.chunks.iter().enumerate()
-                .filter(|(slot, _)| !plan.dirty_chunks.contains(slot))
-                .filter_map(|(_, hash)| hash.as_ref()))
-            .collect::<BTreeSet<_>>().into_iter().cloned().collect();
+        closure.precopied = precopied;
         closure.member_digests = digests.unwrap();
         file.write_all(closure.encode(None)?.as_bytes())?;
         file.sync_all()

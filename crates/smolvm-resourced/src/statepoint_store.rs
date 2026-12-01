@@ -480,7 +480,7 @@ fn write_portable(
     size: u64,
     mut ram: &mut dyn Read,
     precopy: Option<(&Capture, &PrecopyPlan)>,
-) -> io::Result<bool> {
+) -> io::Result<Option<Vec<String>>> {
     let mut writer = writer(directory, staging)?;
     let cpu = writer.ingest(CHECKPOINT, checkpoint.len() as u64, 0o400, &mut Cursor::new(checkpoint))?;
     let memory = match precopy {
@@ -491,7 +491,7 @@ fn write_portable(
                 |chunk, buf| map.read_at(chunk as u64 * store::CHUNK_SIZE as u64, buf),
             ) {
                 Ok(memory) => memory,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err),
             }
         }
@@ -500,8 +500,28 @@ fn write_portable(
     let index = PackManifest::new(
         "StatePoint/1".into(), required_bundle.into(), "linux/amd64".into(), "linux/amd64".into(),
     );
+    let precopied = precopy.map_or_else(Vec::new, |(_, plan)| {
+        matching_precopy_hashes(&plan.chunks, memory.hashes(), cpu.hashes())
+    });
     writer.finish(staging, index, vec![cpu, memory])?;
-    Ok(true)
+    Ok(Some(precopied))
+}
+
+fn matching_precopy_hashes(
+    previous: &[Option<String>], memory: &[Option<String>], checkpoint: &[Option<String>],
+) -> Vec<String> {
+    let mut present = BTreeMap::new();
+    for (old, current) in previous.iter().zip(memory) {
+        if let Some(hash) = current {
+            *present.entry(hash).or_insert(true) &= old == current;
+        }
+    }
+    // A checkpoint object must travel even when its hash also occurs in RAM.
+    for hash in checkpoint.iter().flatten() {
+        present.remove(hash);
+    }
+    present.into_iter().filter_map(|(hash, verified)| verified.then(|| hash.clone()))
+        .take(65_536).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -532,14 +552,14 @@ pub(crate) fn write_capture(
                 (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
             }
             MemoryOutput::Portable(precopy) | MemoryOutput::Live(precopy, _) => {
-                if write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, *precopy)? {
-                    used_precopy = precopy.map(|(_, plan)| plan);
+                if let Some(reused) = write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, *precopy)? {
+                    used_precopy = precopy.map(|(_, plan)| (plan, reused));
                 } else {
                     eprintln!("resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
                         point.capture_id);
                     staging.close()?;
                     staging = make_stage()?;
-                    write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, None)?;
+                    let _ = write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, None)?;
                 }
                 (PORTABLE, store::index_digest(staging.path())?, None)
             }
@@ -562,8 +582,9 @@ pub(crate) fn write_capture(
         commit_id,
     };
     write_manifest(staging.path(), &manifest, mountinfo)?;
+    let (used_precopy, reused) = used_precopy.unzip();
     if let MemoryOutput::Live(_, cut) = output {
-        cut.write(staging.path(), &manifest, used_precopy)?;
+        cut.write(staging.path(), &manifest, reused.unwrap_or_default())?;
     }
     publish_artifact(directory, staging.path(), &manifest)?;
     if let Some(plan) = used_precopy {
@@ -988,6 +1009,16 @@ mod tests {
     use super::*;
     use crate::{backing_identity, blocks, catalog::Catalog};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn omission_requires_the_same_verified_hash_at_every_final_offset() {
+        let chunks = |hashes: &[&str]| hashes.iter().map(|hash| {
+            (!hash.is_empty()).then(|| (*hash).to_owned())
+        }).collect::<Vec<_>>();
+        let old = chunks(&["all", "moved", "all", "", "cpu", "duplicate"]);
+        let memory = chunks(&["all", "duplicate", "all", "moved", "cpu", "duplicate"]);
+        assert_eq!(matching_precopy_hashes(&old, &memory, &chunks(&["cpu"])), vec!["all"]);
+    }
 
     #[test]
     fn local_sparse_restore_uses_same_inode_and_exports_portable_chunks() {

@@ -41,6 +41,12 @@ pub struct StoredFile {
     chunks: Vec<Option<String>>,
 }
 
+impl StoredFile {
+    pub fn hashes(&self) -> &[Option<String>] {
+        &self.chunks
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
@@ -3824,7 +3830,7 @@ impl ChunkedFile {
 
     /// Expected digests in byte-offset order, with holes represented by None.
     pub fn hashes(&self) -> &[Option<String>] {
-        &self.file.chunks
+        self.file.hashes()
     }
 
     /// Whether chunk `index` is all zeros, held by no object.
