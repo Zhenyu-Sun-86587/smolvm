@@ -89,6 +89,14 @@ pub(crate) struct VmmPrecopyRoundHeader {
     pub payload_bytes: usize,
     pub harvest_us: u64,
     pub read_us: u64,
+    #[serde(default)]
+    pub arm_ioctl_us: u64,
+    #[serde(default)]
+    pub extent_scan_us: u64,
+    #[serde(default)]
+    pub ram_copy_us: u64,
+    #[serde(default)]
+    pub arming_slots: u64,
 }
 
 #[derive(Serialize, Deserialize)]

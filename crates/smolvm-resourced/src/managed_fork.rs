@@ -633,6 +633,34 @@ impl Job {
         }
         Ok(fields[2].to_owned())
     }
+    fn await_source(&self, ep: &Endpoint) -> Result<String> {
+        let phase = match self.stage.as_str() {
+            "arming" => self.gate(ep, "PREPARE", "2500 15000")?,
+            "parking" => {
+                let phase = self.gate(ep, "QUERY", "")?;
+                if phase == "armed" {
+                    self.gate(ep, if self.network { "PARK_NETWORK" } else { "PARK" }, &self.anchor)?
+                } else {
+                    phase
+                }
+            }
+            "waking" => {
+                let status = ep.command(&format!("STANDBY_WAKE_WAIT {}", self.scope()))?;
+                let status: Value = serde_json::from_str(&status).map_err(invalid)?;
+                if status["session"] != self.session || status["hold_token"] != self.token {
+                    return Err(conflict("source wake receipt differs from the reserved standby"));
+                }
+                return status["source_disposition"].as_str().map(str::to_owned)
+                    .ok_or_else(|| conflict("missing source wake disposition"));
+            }
+            _ => return Err(conflict("source transition is not awaitable")),
+        };
+        if matches!(phase.as_str(), "preparing" | "parking") {
+            self.gate(ep, "WAIT", "")
+        } else {
+            Ok(phase)
+        }
+    }
     fn capture(&self, c: &Catalog, objects: &File, escrow: &mut Escrow, ep: &Endpoint,
                prepared: Option<&mut Prepared>) -> Result<()> {
         let started = Instant::now();
@@ -971,7 +999,7 @@ enum PivotCommand {
 enum Completion {
     Pivot(String, PivotCommand, Result<String>),
     Anchor(String, Result<Prepared>),
-    SourceWake(Job, Instant, Result<String>),
+    Source(Job, Instant, Result<String>),
 }
 
 enum Anchor {
@@ -1138,24 +1166,45 @@ impl Actor {
         let mut progress = Progress::default();
         while let Ok(completion) = self.rx.try_recv() {
             match completion {
-                Completion::SourceWake(job, started, result) => {
+                Completion::Source(job, started, result) => {
                     self.active.remove(&job.id);
-                    if current_stage(c, &job.id)? != "waking" {
+                    if current_stage(c, &job.id)? != job.stage {
                         continue;
                     }
-                    match result.and_then(|status| serde_json::from_str::<Value>(&status).map_err(invalid)) {
-                        Ok(status) if status["source_disposition"] == "RUNNING" => {
-                            job.capture_timing("source_returned_to_running", started);
-                            release(c, &job)?;
-                            self.pivot_backoff.remove(&job.id);
-                            progress.advanced = true;
-                        }
-                        Ok(_) => (),
+                    let advanced = match result {
+                        Ok(status) => match (job.stage.as_str(), status.as_str()) {
+                            ("arming", "armed") => {
+                                job.capture_timing("source_armed", started);
+                                job.advance(c, "parking")?;
+                                true
+                            }
+                            ("parking", "parked") => {
+                                job.capture_timing("guest_gate_parked", started);
+                                job.advance(c, "standby")?;
+                                true
+                            }
+                            ("waking", "RUNNING") => {
+                                job.capture_timing("source_returned_to_running", started);
+                                release(c, &job)?;
+                                true
+                            }
+                            ("arming" | "parking", "failed_thawed" | "expired_thawed" | "aborted") => {
+                                finish_abort(c, &job.id, Some(&status))?;
+                                true
+                            }
+                            _ => false,
+                        },
                         Err(error) => {
                             c.db.execute("UPDATE managed_fork_batches SET error=? WHERE operation_id=? AND error IS NOT ?",
                                 params![error.message,job.id,error.message])?;
-                            self.pivot_backoff.insert(job.id, (Instant::now() + Duration::from_millis(240), Duration::from_millis(240)));
+                            let delay = Duration::from_millis(240);
+                            self.pivot_backoff.insert(job.id.clone(), (Instant::now() + delay, delay));
+                            false
                         }
+                    };
+                    if advanced {
+                        self.pivot_backoff.remove(&job.id);
+                        progress.advanced = true;
                     }
                 }
                 Completion::Pivot(id, action, result) => {
@@ -1236,7 +1285,7 @@ impl Actor {
             if !uses_prepared_anchor(&next) {
                 self.anchors.remove(&job.id);
             }
-            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "waking") {
+            if !matches!(next.as_str(), "pivoting" | "pivot_aborting" | "arming" | "parking" | "waking") {
                 self.pivot_backoff.remove(&job.id);
             }
             if let Err(error) = result {
@@ -1260,6 +1309,12 @@ impl Actor {
             return dispatch_children(c, j);
         }
         if j.stage=="cancel_preflight" {return finish_abort(c,&j.id,None)}
+        if matches!(j.stage.as_str(), "arming" | "parking" | "waking") &&
+            (self.active.contains(&j.id)
+                || self.pivot_backoff.get(&j.id).is_some_and(|(due, _)| Instant::now() < *due))
+        {
+            return Ok(());
+        }
         let ep = Endpoint::load(&c.db, &j.inc, boot)?;
         if j.pivot.is_some() && !j.cancel_requested &&
             (j.stage == "arming" || j.stage == "holding" && j.original == "STANDBY")
@@ -1321,33 +1376,22 @@ impl Actor {
                     finish_abort(c, &j.id, reason.as_deref())?;
                 }
             }
-            "arming" => {
-                if matches!(j.kind.as_str(), "vm_snapshot" | "hibernate")
+            "arming" | "parking" | "waking" => {
+                if j.stage == "arming" && matches!(j.kind.as_str(), "vm_snapshot" | "hibernate")
                     && !crate::machine_migration::cold_source_operation(c, &j.id)? {
                     crate::saved_files::record_mounts(c, &ep, &j.id)?;
                 }
-                let state = j.gate(&ep, "PREPARE", "2500 15000")?;
-                if matches!(state.as_str(),"failed_thawed"|"expired_thawed"|"aborted") {
-                    return finish_abort(c,&j.id,Some(&state));
-                }
-                if state == "armed" {
-                    j.advance(c, "parking")?
-                }
-            }
-            "parking" => {
-                let state = j.gate(&ep, "QUERY", "")?;
-                if matches!(state.as_str(),"failed_thawed"|"expired_thawed"|"aborted") {
-                    return finish_abort(c,&j.id,Some(&state));
-                }
-                if state == "armed" {
-                    j.gate(
-                        &ep,
-                        if j.network { "PARK_NETWORK" } else { "PARK" },
-                        &j.anchor,
-                    )?;
-                } else if state == "parked" {
-                    j.advance(c, "standby")?
-                }
+                let job = j.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let started = Instant::now();
+                thread::Builder::new().name("capture-source-gate".into()).spawn(move || {
+                    let reply = job.await_source(&ep);
+                    if tx.send(Completion::Source(job, started, reply)).is_ok() {
+                        wake.notify();
+                    }
+                }).map_err(|error| Fault::new("E_RESOURCED_UNAVAILABLE", error.to_string()))?;
+                self.active.insert(j.id.clone());
             }
             "standby" => {
                 let started = Instant::now();
@@ -1482,24 +1526,6 @@ impl Actor {
                         j.advance(c, "waking")?
                     }
                 }
-            }
-            "waking" => {
-                if self.active.contains(&j.id)
-                    || self.pivot_backoff.get(&j.id).is_some_and(|(deadline, _)| Instant::now() < *deadline)
-                {
-                    return Ok(());
-                }
-                let job = j.clone();
-                let tx = self.tx.clone();
-                let wake = self.wake.clone();
-                let started = Instant::now();
-                thread::Builder::new().name("capture-source-wake".into()).spawn(move || {
-                    let reply = ep.command(&format!("STANDBY_WAKE_WAIT {scope}"));
-                    if tx.send(Completion::SourceWake(job, started, reply)).is_ok() {
-                        wake.notify();
-                    }
-                }).map_err(|error| Fault::new("E_RESOURCED_UNAVAILABLE", error.to_string()))?;
-                self.active.insert(j.id.clone());
             }
             _ => return Err(conflict("unknown source capture stage")),
         }

@@ -497,6 +497,14 @@ pub(crate) struct PrecopyStreamHeader {
     pub zero_chunks_count: usize,
     pub harvest_us: u64,
     pub read_us: u64,
+    #[serde(default)]
+    pub arm_ioctl_us: u64,
+    #[serde(default)]
+    pub extent_scan_us: u64,
+    #[serde(default)]
+    pub ram_copy_us: u64,
+    #[serde(default)]
+    pub arming_slots: u64,
     pub compress_us: u64,
     pub chunks: Vec<PrecopyStreamChunk>,
 }
@@ -794,6 +802,10 @@ impl crate::worker::Worker {
                 zero_chunks_count: vmm_hdr.zero_chunks.len(),
                 harvest_us: vmm_hdr.harvest_us,
                 read_us: vmm_hdr.read_us,
+                arm_ioctl_us: vmm_hdr.arm_ioctl_us,
+                extent_scan_us: vmm_hdr.extent_scan_us,
+                ram_copy_us: vmm_hdr.ram_copy_us,
+                arming_slots: vmm_hdr.arming_slots,
                 compress_us: 0,
                 chunks: Vec::new(),
             };
@@ -886,6 +898,10 @@ impl crate::worker::Worker {
             zero_chunks_count: vmm_hdr.zero_chunks.len(),
             harvest_us: vmm_hdr.harvest_us,
             read_us: vmm_hdr.read_us,
+            arm_ioctl_us: vmm_hdr.arm_ioctl_us,
+            extent_scan_us: vmm_hdr.extent_scan_us,
+            ram_copy_us: vmm_hdr.ram_copy_us,
+            arming_slots: vmm_hdr.arming_slots,
             compress_us,
             chunks: wire_chunks,
         };
@@ -1053,6 +1069,10 @@ impl crate::worker::Worker {
             "bytes_stored": bytes_stored,
             "harvest_us": header.harvest_us,
             "read_us": header.read_us,
+            "arm_ioctl_us": header.arm_ioctl_us,
+            "extent_scan_us": header.extent_scan_us,
+            "ram_copy_us": header.ram_copy_us,
+            "arming_slots": header.arming_slots,
             "compress_us": header.compress_us,
             "verify_us": verify_us,
         }))

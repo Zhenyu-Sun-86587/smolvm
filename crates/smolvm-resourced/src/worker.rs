@@ -652,36 +652,90 @@ impl Worker {
                 }
             }
         }
-        if !op.fork.as_ref().is_some_and(|fork| fork["children"].is_array()) {
-            return Ok(());
-        }
-        let Ok(encoded) = serde_json::to_vec(&op) else { return Ok(()); };
-        let mut available = (ipc::MAX_PACKET - 4 * 1024).saturating_sub(encoded.len());
-        let Some(children) = op.fork.as_mut().and_then(|fork| fork["children"].as_array_mut()) else {
-            return Ok(());
-        };
-        for child in children.iter_mut().filter(|child| child["phase"] == "COMPLETED") {
-            let (Some(id), Some(instance), Some(incarnation), Some(epoch)) = (
-                child["operation_id"].as_str(), child["instance_id"].as_str(),
-                child["incarnation_id"].as_str(), child["execution_epoch"].as_i64(),
-            ) else { continue };
-            let Some(witness) = self.live_launch_observation(&op.route_id, &op.bundle_digest, instance, incarnation, epoch, id)?
-                else { continue };
-            let mut value = witness.clone();
-            if child["has_product_volumes"] == true {
-                let scope = self.catalog.operation(id)?;
-                let Some(volumes) = scope.fork else { continue };
-                value["product_attachments"] = volumes["product_attachments"].clone();
-                value["volume_map"] = volumes["volume_map"].clone();
-            }
-            let size = value.to_string().len() + 32;
-            if size > available {
-                break;
-            }
-            available -= size;
-            child["launch_observation"] = value;
-        }
         Ok(())
+    }
+
+    fn fork_evidence_page(&self, request: &Request, op: &crate::catalog::Operation) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            operation_id: String,
+            revision: i64,
+            after: usize,
+        }
+        let page: Query = request.payload()?;
+        if page.operation_id != op.operation_id || page.revision != op.revision {
+            return Err(Fault::new("E_STALE_REVISION", "fork evidence journal advanced"));
+        }
+        if !matches!(op.kind.as_str(), "fork_batch" | "independent_fork") {
+            return Err(Fault::invalid("evidence requires a managed fork batch"));
+        }
+        let children = op.fork.as_ref().and_then(|fork| fork["children"].as_array())
+            .ok_or_else(|| Fault::invalid("fork has no child journal"))?;
+        if page.after >= children.len() {
+            return Err(Fault::invalid("fork evidence cursor is out of range"));
+        }
+        let mut next = page.after;
+        let mut proven = Vec::new();
+        let mut bytes = 1024;
+        for child in children.iter().skip(page.after).take(8) {
+            if child["phase"] == "COMPLETED" {
+                if let Some(witness) = self.fork_child_witness(op, child, next)? {
+                    let size = witness.to_string().len();
+                    if bytes + size >= ipc::MAX_PACKET - 1024 {
+                        if next == page.after {
+                            return Err(Fault::new("E_RESOURCE_LIMIT", "individual fork witness exceeds transport limit"));
+                        }
+                        break;
+                    }
+                    bytes += size + 1;
+                    proven.push(witness);
+                }
+            }
+            next += 1;
+        }
+        Ok(json!({"operation_id":op.operation_id,"request_digest":op.request_digest,"instance_id":op.instance_id,
+            "bundle_digest":op.bundle_digest,"revision":op.revision,"next":if next < children.len() { next } else { 0 },
+            "children":proven}))
+    }
+
+    fn fork_child_witness(&self, op: &crate::catalog::Operation, child: &Value, ordinal: usize) -> Result<Option<Value>> {
+        let (Some(id), Some(instance), Some(incarnation), Some(epoch)) = (
+            child["operation_id"].as_str(), child["instance_id"].as_str(),
+            child["incarnation_id"].as_str(), child["execution_epoch"].as_i64(),
+        ) else { return Err(Fault::invalid("completed fork child lacks an execution")); };
+        let (current_epoch, current, active) = crate::catalog::binding(&self.catalog.db, &op.route_id, instance)?;
+        if current_epoch != epoch || current.as_deref() != Some(incarnation) || active.is_some() {
+            return Ok(None);
+        }
+        let execution = self.catalog.execution(incarnation)?;
+        if execution.last_operation_id != id || execution.bundle_digest != op.bundle_digest {
+            return Err(stale_execution());
+        }
+        let mut proof = if let Some(proof) =
+            self.live_launch_observation(&op.route_id, &op.bundle_digest, instance, incarnation, epoch, id)?
+        {
+            proof.clone()
+        } else {
+            self.verify_live_execution(&execution)?;
+            let endpoint = crate::native_control::Endpoint::load(&self.catalog.db, incarnation, &self.boot)?;
+            let inventory = endpoint.inventory()?;
+            let memory_fork = crate::managed_fork::memory_fork_inventory(&self.catalog, &execution, &inventory)?;
+            json!({"execution":execution,"inventory":inventory,"memory_fork":memory_fork})
+        };
+        if proof["inventory"]["source_disposition"] != "RUNNING" {
+            return Ok(None);
+        }
+        let activation = self.catalog.activation(id)?;
+        if !activation.matches(&execution) || activation.phase != "released" || activation.decision != "commit" {
+            return Err(fence_unproven("fork publication has no committed target activation"));
+        }
+        if child["has_product_volumes"] == true {
+            let receipt = self.catalog.operation(id)?.fork.ok_or_else(stale_execution)?;
+            proof["product_attachments"] = receipt["product_attachments"].clone();
+            proof["volume_map"] = receipt["volume_map"].clone();
+        }
+        Ok(Some(json!({"ordinal":ordinal,"operation_id":id,"observation":proof})))
     }
 
     fn packet(
@@ -1648,7 +1702,7 @@ impl Worker {
                 }
                 Ok(json!(self.catalog.begin(request, &data.kind)?))
             }
-            "QueryOperation" => {
+            "QueryOperation" | "QueryForkEvidence" => {
                 let route = request
                     .route_id
                     .as_deref()
@@ -1663,6 +1717,9 @@ impl Worker {
                         "E_NOT_FOUND",
                         "operation does not exist in this runtime route and bundle",
                     ));
+                }
+                if request.method == "QueryForkEvidence" {
+                    return Ok(self.fork_evidence_page(request, &operation)?.into());
                 }
                 self.attach_launch_observations(&mut operation)?;
                 Ok(json!(operation))
@@ -3214,6 +3271,11 @@ fn serve(
                 // stages so a queued cancellation can be processed first.
                 capture_delay = capture_interval;
                 now
+            } else if advanced {
+                // Yield to queued control traffic without parking an already
+                // advancing capture for the asynchronous retry interval.
+                capture_delay = capture_interval;
+                now + Duration::from_millis(1)
             } else if forks.active || points_active {
                 capture_delay = if advanced || capture_wakeup || continued {
                     capture_interval

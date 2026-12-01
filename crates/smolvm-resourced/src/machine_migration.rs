@@ -1665,21 +1665,13 @@ fn prepare_target(
         &details.devices,
     )?;
     if live {
-        let restore = || crate::managed_state_restore::Input {
+        let restore = crate::managed_state_restore::Input {
             name: endpoint.runtime_name.clone(),
             capture_id: hold["capture_id"].as_str().unwrap().into(),
             mode: crate::managed_state_restore::RestoreMode::CloneConflicts,
             network_id: None,
         };
-        if let Err(error) = crate::managed_state_restore::submit_migration(catalog, &native, restore()) {
-            if error.code != "E_RESOURCE_LIMIT" || !points.discard_unissued_import(&input.ticket().id) {
-                return Err(error);
-            }
-            // The failed reservation rolled back. An optional raw image must
-            // not prevent the same launch from using the durable restore path.
-            eprintln!("resourced statepoint reuse skipped migration={} reason=resource_limit", input.ticket().id);
-            crate::managed_state_restore::submit_migration(catalog, &native, restore())?;
-        }
+        crate::managed_state_restore::submit_migration(catalog, &native, restore, &input.ticket().id, points)?;
         if let Some((transfer, spec)) = transfer.as_ref().zip(network_spec.as_ref()) {
             reserve_target_tap(catalog, network, input, &native, spec, transfer)?;
         }

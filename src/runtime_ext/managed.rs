@@ -44,8 +44,8 @@ const RETRY_UNAVAILABLE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct LaunchSlots {
-    active: HashSet<String>,
-    attempted: HashSet<String>,
+    active: HashMap<String, bool>,
+    attempted: HashSet<(String, bool)>,
     generation: u64,
     waiting_for_slot: bool,
 }
@@ -59,21 +59,23 @@ impl LaunchSlots {
         }
     }
 
-    fn try_start(&mut self, id: &str) -> bool {
-        if self.active.contains(id) || self.attempted.contains(id) {
+    fn try_start(&mut self, id: &str, preparing: bool) -> bool {
+        let attempt = (id.to_owned(), preparing);
+        if self.active.contains_key(id) || self.attempted.contains(&attempt) {
             return false;
         }
         if self.active.len() >= MAX_MANAGED_LAUNCHES {
             self.waiting_for_slot = true;
             return false;
         }
-        self.attempted.insert(id.to_owned());
-        self.active.insert(id.to_owned())
+        self.attempted.insert(attempt);
+        self.active.insert(id.to_owned(), preparing);
+        true
     }
 
     fn complete(&mut self, id: &str) -> bool {
-        self.active.remove(id);
-        self.waiting_for_slot || !self.attempted.contains(id)
+        let preparing = self.active.remove(id).expect("completed active launch");
+        self.waiting_for_slot || !self.attempted.contains(&(id.to_owned(), preparing))
     }
 }
 
@@ -105,6 +107,32 @@ impl Drop for ParkedLaunch {
 
 type PreparedLaunches = Arc<Mutex<HashMap<String, ParkedLaunch>>>;
 
+enum LaunchWork {
+    Run(Plan),
+    Prepare(Preparation),
+}
+
+impl LaunchWork {
+    fn id(&self) -> &str {
+        match self {
+            Self::Run(plan) => &plan.launch.operation_id,
+            Self::Prepare(prep) => &prep.operation_id,
+        }
+    }
+
+    fn run(self, client: &Client<'_>, serve: &str, prepared: &PreparedLaunches) -> Result<()> {
+        match self {
+            Self::Run(plan) => drive(client, &plan, prepared),
+            Self::Prepare(prep) => {
+                if prepare_launch(client, serve, prep, prepared)? {
+                    notify_launch_delivery();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 static DISPATCH: Once = Once::new();
 static LOCAL_WAKE: OnceLock<LaunchEvent> = OnceLock::new();
 static LOCAL_CHANGE: AtomicBool = AtomicBool::new(false);
@@ -124,7 +152,6 @@ pub(super) fn dispatch(socket: PathBuf) {
             .name("managed-launches".into())
             .spawn(move || {
                 let slots = Arc::new(Mutex::new(LaunchSlots::default()));
-                let preparing = Arc::new(Mutex::new(LaunchSlots::default()));
                 let prepared = PreparedLaunches::default();
                 let mut watch: Option<ManagedLaunchWatch> = None;
                 let mut generation = 1;
@@ -147,55 +174,25 @@ pub(super) fn dispatch(socket: PathBuf) {
                             (remaining > 0).then(|| Instant::now() + Duration::from_millis(remaining as u64))
                         }).min();
                         slots.lock().unwrap().begin_scan(generation);
-                        preparing.lock().unwrap().begin_scan(generation);
-                        let live: HashSet<_> = candidates.iter().map(|p| p.operation_id.as_str())
-                            .chain(plans.iter().map(|p| p.launch.operation_id.as_str())).collect();
+                        let work = plans.into_iter().map(LaunchWork::Run)
+                            .chain(candidates.into_iter().map(LaunchWork::Prepare)).collect::<Vec<_>>();
+                        let live = work.iter().map(LaunchWork::id).collect::<HashSet<_>>();
                         prepared.lock().unwrap().retain(|id, _| live.contains(id.as_str()));
-                        for prep in candidates {
-                            let prepared_now = prepared.lock().unwrap();
-                            let mut preparing_now = preparing.lock().unwrap();
-                            if prepared_now.len() + preparing_now.active.len() >= MAX_MANAGED_LAUNCHES {
-                                preparing_now.waiting_for_slot = true;
-                                break;
-                            }
-                            if prepared_now.contains_key(&prep.operation_id)
-                                || !preparing_now.try_start(&prep.operation_id) {
-                                continue;
-                            }
-                            drop(prepared_now);
-                            drop(preparing_now);
-                            let prepared = Arc::clone(&prepared);
-                            let preparing = Arc::clone(&preparing);
-                            let socket = socket.clone();
-                            let bundle = client.bundle.to_string();
-                            let serve = serve.clone();
-                            thread::spawn(move || {
-                                let client = Client { socket: &socket, bundle: &bundle };
-                                let id = prep.operation_id.clone();
-                                let refill = match prepare_launch(&client, &serve, prep, &prepared) {
-                                    Ok(true) => {
-                                        notify_launch_delivery();
-                                        false
-                                    }
-                                    Ok(false) => false,
-                                    Err(error) => {
-                                        tracing::debug!(operation_id=%id,%error,"Fenced migration preparation");
-                                        RETRY_NEEDED.store(true, Ordering::Release);
-                                        true
-                                    }
-                                };
-                                if preparing.lock().unwrap().complete(&id) || refill {
-                                    wake.notify();
-                                }
-                            });
-                        }
-                        for plan in plans {
-                            let id = plan.launch.operation_id.clone();
+                        for work in work {
+                            let id = work.id().to_owned();
+                            let preparing = matches!(work, LaunchWork::Prepare(_));
                             let mut open = slots.lock().unwrap();
-                            if !open.try_start(&id) {
-                                if open.waiting_for_slot {
+                            if preparing {
+                                let parked = prepared.lock().unwrap();
+                                if parked.len() + open.active.values().filter(|v| **v).count() >= MAX_MANAGED_LAUNCHES {
+                                    open.waiting_for_slot = true;
                                     break;
                                 }
+                                if parked.contains_key(&id) {
+                                    continue;
+                                }
+                            }
+                            if !open.try_start(&id, preparing) {
                                 continue;
                             }
                             drop(open);
@@ -203,9 +200,10 @@ pub(super) fn dispatch(socket: PathBuf) {
                             let prepared = Arc::clone(&prepared);
                             let socket = socket.clone();
                             let bundle = client.bundle.to_string();
+                            let serve = serve.clone();
                             thread::spawn(move || {
                                 let client = Client { socket: &socket, bundle: &bundle };
-                                let retry = if let Err(error) = drive(&client, &plan, &prepared) {
+                                let retry = if let Err(error) = work.run(&client, &serve, &prepared) {
                                     tracing::warn!(operation_id=%id,%error,"Managed launch reconciliation");
                                     RETRY_NEEDED.store(true, Ordering::Release);
                                     true
@@ -916,25 +914,28 @@ mod tests {
     fn completion_releases_a_slot_without_restarting_the_same_pending_launch() {
         let mut slots = LaunchSlots::default();
         slots.begin_scan(1);
-        assert!(slots.try_start("only-launch"));
+        assert!(slots.try_start("only-launch", false));
         assert!(!slots.complete("only-launch"));
-        assert!(slots.try_start("finishes"));
+        assert!(slots.try_start("finishes", false));
         for index in 1..MAX_MANAGED_LAUNCHES {
-            assert!(slots.try_start(&format!("running-{index}")));
+            assert!(slots.try_start(&format!("running-{index}"), false));
         }
 
-        assert!(!slots.try_start("queued"));
+        assert!(!slots.try_start("queued", true));
         assert!(slots.complete("finishes"));
         slots.begin_scan(1);
-        assert!(!slots.try_start("finishes"));
-        assert!(slots.try_start("queued"));
+        assert!(!slots.try_start("finishes", false));
+        assert!(slots.try_start("queued", true));
+        assert!(!slots.try_start("queued", false));
         assert_eq!(slots.active.len(), MAX_MANAGED_LAUNCHES);
 
         assert!(!slots.complete("queued"));
+        assert!(slots.try_start("queued", false));
+        assert!(!slots.complete("queued"));
         slots.begin_scan(2);
-        assert!(slots.try_start("finishes"));
+        assert!(slots.try_start("finishes", false));
         slots.begin_scan(3);
         assert!(slots.complete("finishes"));
-        assert!(slots.try_start("finishes"));
+        assert!(slots.try_start("finishes", false));
     }
 }

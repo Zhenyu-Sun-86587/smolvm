@@ -74,16 +74,17 @@ fn running_access(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Res
     Ok(inventory.source_disposition == "RUNNING")
 }
 
-pub(super) fn receipt(db: &Connection, instance: &str, id: &str) -> Result<Value> {
+pub(super) fn receipt(db: &Connection, instance: &str, id: &str, principal: &str) -> Result<Value> {
     let offset = wall()?.saturating_sub(monotonic()?);
-    Ok(db.query_row("SELECT p.kind,p.state,p.revision,p.reason,p.incarnation_id,p.epoch,p.semantics,p.wake_operation,
+    db.query_row("SELECT p.kind,p.state,p.revision,p.reason,p.incarnation_id,p.epoch,p.semantics,p.wake_operation,
            p.authorization_revision,p.endpoint_revision,p.expires_at,COALESCE(d.stage,'')
         FROM lifecycle_protections p LEFT JOIN lifecycle_decisions d ON d.id=p.wake_operation
-        WHERE p.instance_id=? AND p.id=?",params![instance,id],|r|
+        WHERE p.instance_id=? AND p.id=? AND p.principal=?",params![instance,id,principal],|r|
         Ok(json!({"protection_id":id,"instance_id":instance,"kind":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
             "reason":r.get::<_,String>(3)?,"incarnation_id":r.get::<_,Option<String>>(4)?,"execution_epoch":r.get::<_,i64>(5)?,
             "expires_at_unix_ms":r.get::<_,Option<i64>>(10)?.map(|d|d.saturating_add(offset)),"semantics_version":r.get::<_,i64>(6)?,"wake_operation":r.get::<_,Option<String>>(7)?,"authorization_revision":r.get::<_,Option<i64>>(8)?,
-            "endpoint_revision":r.get::<_,Option<i64>>(9)?,"wake_stage":r.get::<_,String>(11)?})))?)
+            "endpoint_revision":r.get::<_,Option<i64>>(9)?,"wake_stage":r.get::<_,String>(11)?})))
+        .optional()?.ok_or_else(|| Fault::new("E_NOT_FOUND", "protection not found"))
 }
 
 pub(crate) fn mutate(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> Result<Value> {
@@ -207,8 +208,10 @@ pub(crate) fn mutate(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> 
                 }
             }
             tx.execute("INSERT INTO lifecycle_protections(instance_id,id,kind,principal,incarnation_id,epoch,semantics,revision,state,reason,expires_at,
-                authorization_revision,endpoint_revision,token_hash,expires_boot,first_launch_json)
-                VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?,?,(SELECT host_boot_id FROM worker_state),?)",
+                authorization_revision,endpoint_revision,token_hash,expires_boot,first_launch_json,wake_operation)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,(SELECT host_boot_id FROM worker_state),?14,
+                       (SELECT id FROM lifecycle_decisions WHERE ?3='wake' AND instance_id=?1 AND incarnation_id IS ?5 AND epoch=?6
+                          AND origin='wake' AND stage IN ('queued','dispatching','running')))",
                 params![machine,id,kind,input.principal,expected.incarnation_id,expected.execution_epoch,version,if kind=="wake"{"pending"}else{"active"},
                         reason,until,input.authorization_revision,input.endpoint_revision,token,first_launch])?;
             bump(tx, machine, true)?;
@@ -295,7 +298,7 @@ pub(crate) fn mutate(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> 
         }
         _ => return Err(invalid("unknown lifecycle protection method")),
     }
-    receipt(tx, machine, id)
+    receipt(tx, machine, id, &input.principal)
 }
 fn release(tx: &Transaction<'_>, machine: &str, id: &str, reason: &str) -> Result<()> {
     tx.execute("UPDATE lifecycle_protections SET state='released',reason=?,revision=revision+1 WHERE instance_id=? AND id=?",params![reason,machine,id])?;

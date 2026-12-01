@@ -315,17 +315,7 @@ pub(crate) fn handle(c: &mut Catalog, r: &Request) -> Result<Value> {
             principal: String,
         }
         let input: Query = r.payload()?;
-        let owner: Option<String> =
-            c.db.query_row(
-                "SELECT principal FROM lifecycle_protections WHERE instance_id=? AND id=?",
-                params![actual.instance_id, input.protection_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if owner.as_ref() != Some(&input.principal) {
-            return Err(Fault::new("E_NOT_FOUND", "protection not found"));
-        }
-        return protections::receipt(&c.db, &actual.instance_id, &input.protection_id);
+        return protections::receipt(&c.db, &actual.instance_id, &input.protection_id, &input.principal);
     }
     let (id, digest) = r.operation()?;
     let scope = json!([r.method, r.route_id, bundle, expected, r.payload, digest]);
@@ -380,12 +370,12 @@ pub(crate) fn handle(c: &mut Catalog, r: &Request) -> Result<Value> {
             }
         }
     }
-    if r.method != "ApplyLifecyclePolicy" {
-        row_policy(&tx, &expected.instance_id)?;
-    }
     let reply = match r.method.as_str() {
         "ApplyLifecyclePolicy" => apply(&tx, r, &expected.instance_id, bundle)?,
-        "ReportActivity" => report(&tx, r, expected)?,
+        "ReportActivity" => {
+            row_policy(&tx, &expected.instance_id)?;
+            report(&tx, r, expected)?
+        }
         _ => protections::mutate(&tx, r, expected)?,
     };
     tx.execute(
