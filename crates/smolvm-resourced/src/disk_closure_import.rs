@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 #[path = "disk_closure_receive.rs"]
 mod receive;
 
+#[cfg(test)]
+pub(crate) use receive::check_live_ram_receive;
+
 pub(crate) const KIND: &str = "disk_closure_import";
 pub(crate) const STREAM_ROLE: &str = "migration_closure_stream";
 const PENDING_PIN: &str = "disk_closure_pending";

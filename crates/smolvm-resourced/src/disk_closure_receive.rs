@@ -92,6 +92,67 @@ impl LiveRam {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn check_live_ram_receive(
+    source: &Path, manifest: &Manifest, encoded: &serde_json::Value, expected: &[u8],
+) {
+    let dest = tempfile::tempdir().unwrap();
+    let store = TargetPrecopyStore::open(dest.path()).unwrap();
+    let memory_path = store.reserve_ram(&manifest.backup_id, expected.len() as u64).unwrap();
+    let original = fs::metadata(&memory_path).unwrap();
+    let item = &manifest.captures[0];
+    let closure = encoded["closure"].as_str().unwrap().as_bytes();
+    let native_digest = crate::ipc::sha256_digest(closure);
+    let scope = LiveScope {
+        capture: MigrationCapture {
+            migration_id: manifest.backup_id.clone(), points: dest.path().to_owned(),
+            capture_id: item.point.capture_id.clone(), operation_id: item.commit_id.clone(),
+            manifest_digest: item.manifest_digest.clone(), cut_closure_digest: Some(native_digest.clone()),
+            source: crate::ipc::Expected { instance_id: "instance".into(),
+                incarnation_id: Some(item.point.incarnation_id.clone()), execution_epoch: item.point.execution_epoch },
+        },
+        bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
+        generations: manifest.generations.clone(),
+    };
+    let ram_member = format!("statepoints/{}/objects/{}", item.point.representation_id, &crate::ipc::sha256_digest(expected)[7..]);
+    let frame = |corrupt: bool, end: u8| {
+        let (mut out, reader) = UnixStream::pair().unwrap();
+        let mut header = vec![serde_json::json!({"name":"closure.json","bytes":closure.len(),"digest":native_digest})];
+        for (name, len) in &manifest.members {
+            header.push(serde_json::json!({"name":name,"bytes":len,"digest":encoded["member_digests"][name]}));
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        out.write_all(&(header.len() as u32).to_be_bytes()).unwrap();
+        out.write_all(&header).unwrap();
+        out.write_all(closure).unwrap();
+        for name in manifest.members.keys() {
+            let mut bytes = fs::read(source.join(name.strip_prefix("statepoints/").unwrap())).unwrap();
+            if corrupt && name == &ram_member {
+                bytes[0] ^= 1;
+            }
+            out.write_all(&bytes).unwrap();
+        }
+        out.write_all(&[end]).unwrap();
+        drop(out);
+        receive_with_precopy(
+            dest.path(), reader, &native_digest, &Cancel::default(), Some((&manifest.backup_id, &store)), Some(&scope),
+        )
+    };
+    assert_eq!(frame(true, 0xa5).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+    assert_eq!(fs::read(&memory_path).unwrap(), vec![0; expected.len()]);
+    assert_eq!(frame(false, 0).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+    assert_eq!(fs::read(&memory_path).unwrap(), expected);
+    let received = frame(false, 0xa5).unwrap();
+    assert!(!received.path().join(ram_member).exists());
+    let stage = received.path().join("statepoints");
+    let point = statepoint_store::read(&stage, &item.point, &manifest.bundle_digest, &item.commit_id).unwrap();
+    let (index, _) = statepoint_store::migration_chunk_files(&stage, &point).unwrap();
+    let final_ram = dest.path().join("final-ram");
+    store.finish_ram(&manifest.backup_id, &index, &Cancel::default(), &final_ram).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(fs::metadata(final_ram).unwrap().ino(), original.ino());
+}
+
 pub(super) struct Received {
     stage: tempfile::TempDir,
     members: BTreeMap<String, (Member, Option<DiskStamp>)>,

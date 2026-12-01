@@ -1116,6 +1116,7 @@ mod tests {
         assert!(crate::backup_closure::load(&archive, &inner, &bundle, "reader:1").is_err());
         assert!(crate::backup_closure::load_with_cut(&archive, &inner, &bundle, "reader:1", Some("migration")).is_ok());
         assert!(crate::backup_closure::load_with_cut(&archive, &inner, &bundle, "reader:1", Some("other")).is_err());
+        crate::disk_closure_import::check_live_ram_receive(root.path(), &closure, &decoded, &bytes);
     }
 
     #[test]
