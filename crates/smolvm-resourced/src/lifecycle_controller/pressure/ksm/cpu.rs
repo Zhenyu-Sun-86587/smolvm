@@ -7,7 +7,9 @@ use std::{
 
 const ROOT: &str = "/sys/fs/cgroup";
 const GROUP: &str = "smolvm-ksmd";
-const LIMIT: &str = "1800 50000"; // 3.6% of one core, with a short replenishment period.
+// Voluntary-preemption hosts can charge an entire KVM MMU invalidation
+// before CFS next throttles ksmd. Reserve headroom below the 5% window guard.
+const LIMIT: &str = "1000 80000";
 
 pub(super) struct Meter {
     pub path: PathBuf,

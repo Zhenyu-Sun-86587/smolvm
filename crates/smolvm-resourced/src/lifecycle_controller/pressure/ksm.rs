@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const INITIAL_PAGES: u64 = 768;
+const INITIAL_PAGES: u64 = 512;
 const MIN_PAGES: u64 = 64;
 const MAX_PAGES: u64 = 1000;
 const SCAN_SLEEP_MS: u64 = 100;
@@ -217,16 +217,16 @@ impl Controller {
                 *start = now;
                 *before = current;
                 let mut next = self.pages;
-                // Start backing off at 3.25% of one CPU. At the floor a
+                // Back off at 2% of one CPU, leaving headroom for long KVM invalidations. A
                 // 4% reading pauses the scan and requires fresh pressure dwell.
-                if ns_per_ms >= 32_500 {
+                if ns_per_ms >= 20_000 {
                     self.low_cpu_samples = 0;
                     if self.pages == MIN_PAGES && ns_per_ms >= 40_000 {
                         self.stop(path)?;
                         return Ok("cpu_guard");
                     }
                     next = (self.pages / 2).max(MIN_PAGES);
-                } else if ns_per_ms < 15_000 {
+                } else if ns_per_ms < 7_500 {
                     self.low_cpu_samples += 1;
                     if self.low_cpu_samples >= 5 {
                         self.low_cpu_samples = 0;
@@ -609,7 +609,7 @@ mod tests {
             .unwrap();
         }
         let mut cpu = 0;
-        for (idx, expected) in [384, 192, 96, 64].into_iter().enumerate() {
+        for (idx, expected) in [256, 128, 64, 64].into_iter().enumerate() {
             cpu += 38_000_000_i64;
             fs::write(p.join("cpu"), cpu.to_string()).unwrap();
             ctl.update(
