@@ -143,7 +143,12 @@ Set `trusted_memory_merge` to `true` in the Native managed launch machine
 parameters to enroll that VM. Omission defaults to false. Setting the separate operator policy `SMOLVM_WORKER_KSM_ENROLL_SERVE` to the same ID enrolls Native launches that omit the field. An explicit false opts out. The Worker checks
 the instance binding again before issuing a launch permit. A Kernel CoW
 machine cannot enroll. The Worker reports `ksm` in Health and worker budget
-pressure, including the current scan batch size. A scan starts with 768 pages per 100 ms. One-second CPU samples above 3.25% halve the batch down to 64. Five cheap samples allow doubling up to 1000. At the floor, 4% CPU pauses the scanner. A sustained 65% utilization starts a bounded scan after 10 seconds.
+pressure, including the current scan batch size. Sustained utilization of 65%
+for ten seconds starts a scan at 512 pages per 100 ms. A one-second sample at
+or above 2% of one core halves the batch down to 64 pages. Five samples below
+0.75% allow doubling up to 1,000 pages. At the floor, a 4% reading pauses the
+scanner. The Worker also installs a 1 ms fair-scheduler quota per 80 ms with
+zero burst credit. It leaves scanning idle if it cannot bound the kernel thread.
 Utilization below 55% for 15 seconds pauses it. Acute pressure, missing
 eligible guests, stale sampling, or excessive scan CPU stop the scanner.
 Pausing retains shared pages. On hosts without usable KSM controls the VM
