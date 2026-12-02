@@ -35,7 +35,7 @@ The request envelope uses `protocol`, `method`, `request_id`, and `payload`. Sco
 | `ReconcileExecution` | An existing process reestablishes its recorded process identity after a broker restart. |
 | `CompleteRecovery` | Transitions to ready using the current `broker_session_id` after resolving unknown executions and leases, pending intents and held reservations. |
 
-Reservations report `writer_authority=false`. Managed block writer grants use the explicit FD protocol below. StatePoint publication and activation need the corresponding capture and identity protocols. Recovery retains unknown reservations and blocks new admissions and GC. The catalog uses WAL, foreign keys and FULL synchronous writes.
+Reservations report `writer_authority=false`. Managed block writer grants use the explicit FD protocol below. StatePoint publication and activation need the corresponding capture and identity protocols. Recovery retains unknown reservations and blocks new admissions and GC. The catalog uses WAL, foreign keys and NORMAL synchronous writes.
 
 Local Linux control code can call `smolvm_resourced::client::query_operation(socket_path, bundle_digest, operation_id)`. It returns a typed operation receipt in the deep route and preserves the worker's error code.
 

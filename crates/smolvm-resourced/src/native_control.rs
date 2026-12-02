@@ -427,7 +427,7 @@ pub(crate) fn actor_db(path: &Path) -> io::Result<rusqlite::Connection> {
     .map_err(io::Error::other)?;
     db.busy_timeout(Duration::from_secs(2))
         .map_err(io::Error::other)?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL")
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")
         .map_err(io::Error::other)?;
     Ok(db)
 }
