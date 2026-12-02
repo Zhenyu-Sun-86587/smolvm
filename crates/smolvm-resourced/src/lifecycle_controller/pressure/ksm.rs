@@ -1,5 +1,6 @@
 //! One controller per host KSM pool. A flock on the sysfs directory prevents
 //! competing Workers from reprogramming it. run=0 retains merged pages.
+mod cpu;
 use super::{usage, Level};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -143,7 +144,7 @@ fn runtime_ns(path: &Path) -> io::Result<u64> {
 pub(in crate::lifecycle_controller) struct Controller {
     dwell: Dwell,
     lease: Option<File>,
-    cpu: Option<(PathBuf, i64, u64)>,
+    cpu: Option<(cpu::Meter, i64, u64)>,
     run_path: Option<PathBuf>,
     pages: u64,
     low_cpu_samples: u8,
@@ -155,6 +156,9 @@ impl Controller {
             let file = File::open(path)?;
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if path == Path::new(SYS) && usage(&path.join("run")) == Some(0) {
+                cpu::release_stopped()?;
             }
             self.lease = Some(file);
             self.run_path = Some(path.join("run"));
@@ -178,7 +182,7 @@ impl Controller {
         budget: u64,
         acute: bool,
         eligible: bool,
-        cpu_path: impl FnOnce() -> io::Result<PathBuf>,
+        cpu_path: impl FnOnce() -> io::Result<cpu::Meter>,
     ) -> io::Result<&'static str> {
         self.take_control(path)?;
         let run = fs::read_to_string(path.join("run"))?;
@@ -194,13 +198,16 @@ impl Controller {
         // A restarted controller reconciles a leftover scan before rearming.
         if active && self.cpu.is_none() {
             self.stop(path)?;
+            if path == Path::new(SYS) {
+                cpu::release_stopped()?;
+            }
             return Ok("idle");
         }
         if !active {
             self.cpu = None;
         }
         if let Some((pid, start, before)) = &mut self.cpu {
-            let Ok(current) = runtime_ns(pid) else {
+            let Ok(current) = runtime_ns(&pid.path) else {
                 self.stop(path)?;
                 return Ok("cpu_guard");
             };
@@ -243,7 +250,7 @@ impl Controller {
         if desired && !active {
             // Obtain accounting before starting. Never run an unmetered scan.
             let cpu = cpu_path()?;
-            let baseline = runtime_ns(&cpu)?;
+            let baseline = runtime_ns(&cpu.path)?;
             if path.join("advisor_mode").exists() {
                 let mode = fs::read_to_string(path.join("advisor_mode"))?;
                 if mode.trim() != "none" && !mode.split_whitespace().any(|m| m == "[none]") {
@@ -346,7 +353,7 @@ impl Monitor {
                             latest.budget,
                             acute,
                             latest.eligible,
-                            find_ksmd,
+                            cpu::bounded,
                         )
                         .map_or_else(|e| e.to_string(), str::to_owned);
                     let next = Stats::read(&path, status);
@@ -468,13 +475,13 @@ mod tests {
                 start.elapsed() < Duration::from_secs(60),
                 "ksmd never shared an enrolled page"
             );
-            ctl.update(sys, now(), Some(70), 100, false, true, find_ksmd)
+            ctl.update(sys, now(), Some(70), 100, false, true, cpu::bounded)
                 .unwrap();
             thread::sleep(tick);
         }
         assert_eq!(usage(&sys.join("run")), Some(1));
         while usage(&sys.join("run")) == Some(1) {
-            ctl.update(sys, now(), Some(40), 100, false, true, find_ksmd)
+            ctl.update(sys, now(), Some(40), 100, false, true, cpu::bounded)
                 .unwrap();
             assert!(start.elapsed() < Duration::from_secs(85));
             thread::sleep(tick);
@@ -514,7 +521,7 @@ mod tests {
         for sec in 0..10 {
             assert_eq!(
                 ctrl.update(path, sec * 1000, Some(65), 100, false, true, || Ok(
-                    path.join("cpu")
+                    cpu::Meter::simulated(path.join("cpu"))
                 ))
                 .unwrap(),
                 "idle"
@@ -522,7 +529,7 @@ mod tests {
         }
         assert_eq!(
             ctrl.update(path, 10_000, Some(65), 100, false, true, || Ok(
-                path.join("cpu")
+                cpu::Meter::simulated(path.join("cpu"))
             ))
             .unwrap(),
             "scanning"
@@ -567,7 +574,7 @@ mod tests {
             fs::write(path.join("cpu"), "0").unwrap();
             for sec in 0..=10 {
                 ctrl.update(path, sec * 1000, Some(70), 100, false, true, || {
-                    Ok(path.join("cpu"))
+                    Ok(cpu::Meter::simulated(path.join("cpu")))
                 })
                 .unwrap();
             }
@@ -597,7 +604,7 @@ mod tests {
         let mut ctl = Controller::default();
         for sec in 0..=10 {
             ctl.update(p, sec * 1000, Some(70), 100, false, true, || {
-                Ok(p.join("cpu"))
+                Ok(cpu::Meter::simulated(p.join("cpu")))
             })
             .unwrap();
         }
@@ -651,19 +658,15 @@ mod tests {
         fs::remove_file(p.join("pages_to_scan")).unwrap();
         fs::create_dir(p.join("pages_to_scan")).unwrap();
         for t in 0..10 {
-            ctrl.update(
-                p,
-                t * 1000,
-                Some(80),
-                100,
-                false,
-                true,
-                || Ok(p.join("cpu")),
-            )
+            ctrl.update(p, t * 1000, Some(80), 100, false, true, || {
+                Ok(cpu::Meter::simulated(p.join("cpu")))
+            })
             .unwrap();
         }
         assert!(ctrl
-            .update(p, 10_000, Some(80), 100, false, true, || Ok(p.join("cpu")))
+            .update(p, 10_000, Some(80), 100, false, true, || Ok(
+                cpu::Meter::simulated(p.join("cpu"))
+            ))
             .is_err());
         assert_eq!(usage(&p.join("run")), Some(0));
         assert!(!Stats::read(&p.join("absent"), "unavailable".into()).ksm_active);

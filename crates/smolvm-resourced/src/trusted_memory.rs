@@ -80,7 +80,17 @@ fn bind_host(id: &str) -> io::Result<()> {
     const RING: libc::c_long = -4; // KEY_SPEC_USER_KEYRING
     let kind = c"user".as_ptr();
     let name = c"smolvm-ksm-trusted-serve-v1".as_ptr();
-    let key = unsafe { libc::syscall(libc::SYS_keyctl, 10, RING, kind, name, 0) }; // SEARCH
+    // Link only the binding into this thread's private keyring. An independent
+    // systemd session can search root's user ring without possessing its keys.
+    let thread = unsafe { libc::syscall(libc::SYS_keyctl, 0, -1_i64, 1, 0, 0) };
+    if thread < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            return pin_file(Path::new(PIN), id, 0);
+        }
+        return Err(err);
+    }
+    let key = unsafe { libc::syscall(libc::SYS_keyctl, 10, RING, kind, name, thread) };
     if key == -1 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ENOSYS) {
