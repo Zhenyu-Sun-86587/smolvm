@@ -13,6 +13,8 @@ const INITIAL_PAGES: u64 = 512;
 const MIN_PAGES: u64 = 64;
 const MAX_PAGES: u64 = 1000;
 const SCAN_SLEEP_MS: u64 = 100;
+const MIN_SLEEP_MS: u64 = 25;
+const RECOVERING_SLEEP_MS: u64 = 1000;
 const SYS: &str = "/sys/kernel/mm/ksm";
 const START_MS: i64 = 10_000;
 const STOP_MS: i64 = 15_000;
@@ -21,6 +23,7 @@ const STOP_MS: i64 = 15_000;
 pub(crate) struct Stats {
     ksm_active: bool,
     ksm_pages_to_scan: Option<u64>,
+    ksm_sleep_millisecs: Option<u64>,
     pages_sharing: Option<u64>,
     pages_shared: Option<u64>,
     pages_unshared: Option<u64>,
@@ -32,6 +35,7 @@ impl Stats {
     pub(crate) fn read(path: &Path, status: String) -> Self {
         Self {
             ksm_pages_to_scan: usage(&path.join("pages_to_scan")),
+            ksm_sleep_millisecs: usage(&path.join("sleep_millisecs")),
             ksm_active: usage(&path.join("run")) == Some(1),
             pages_sharing: usage(&path.join("pages_sharing")),
             pages_shared: usage(&path.join("pages_shared")),
@@ -147,6 +151,7 @@ pub(in crate::lifecycle_controller) struct Controller {
     cpu: Option<(cpu::Meter, i64, u64)>,
     run_path: Option<PathBuf>,
     pages: u64,
+    sleep_ms: u64,
     low_cpu_samples: u8,
     previous_sharing: u64,
 }
@@ -236,7 +241,7 @@ impl Controller {
                         return Ok("cpu_guard");
                     }
                     next = (self.pages / 2).max(MIN_PAGES);
-                } else if ns_per_ms < 7_500 {
+                } else if ns_per_ms < 7_500 && throttles == 0 {
                     self.low_cpu_samples += 1;
                     if self.low_cpu_samples >= 5 {
                         self.low_cpu_samples = 0;
@@ -245,12 +250,25 @@ impl Controller {
                 } else {
                     self.low_cpu_samples = 0;
                 }
-                if next != self.pages {
-                    if let Err(err) = fs::write(path.join("pages_to_scan"), next.to_string()) {
-                        self.stop(path)?;
-                        return Err(err);
-                    }
-                    self.pages = next;
+                let recovering = used.is_some_and(|used| {
+                    budget > 0 && u128::from(used) * 100 < u128::from(budget) * 55
+                });
+                let sleep_ms = if recovering {
+                    // Leave the kernel scan enabled through the recovery dwell.
+                    // A rebounding budget can resume on the next observation.
+                    self.low_cpu_samples = 0;
+                    next = MIN_PAGES;
+                    RECOVERING_SLEEP_MS
+                } else if ns_per_ms >= 20_000 {
+                    SCAN_SLEEP_MS
+                } else {
+                    // Small batches bound work per wakeup. Under low measured
+                    // CPU avoid waiting a full 100 ms after just 64 page visits.
+                    (next * SCAN_SLEEP_MS / INITIAL_PAGES).clamp(MIN_SLEEP_MS, SCAN_SLEEP_MS)
+                };
+                if let Err(err) = self.set_rate(path, next, sleep_ms) {
+                    self.stop(path)?;
+                    return Err(err);
                 }
             }
         }
@@ -270,6 +288,7 @@ impl Controller {
             fs::write(path.join("sleep_millisecs"), SCAN_SLEEP_MS.to_string())?;
             fs::write(path.join("pages_to_scan"), INITIAL_PAGES.to_string())?;
             self.pages = INITIAL_PAGES;
+            self.sleep_ms = SCAN_SLEEP_MS;
             self.low_cpu_samples = 0;
             self.previous_sharing = usage(&path.join("pages_sharing"))
                 .ok_or_else(|| io::Error::other("missing KSM sharing counter"))?;
@@ -290,6 +309,18 @@ impl Controller {
         } else {
             "idle"
         })
+    }
+
+    fn set_rate(&mut self, path: &Path, pages: u64, sleep_ms: u64) -> io::Result<()> {
+        if pages != self.pages {
+            fs::write(path.join("pages_to_scan"), pages.to_string())?;
+            self.pages = pages;
+        }
+        if sleep_ms != self.sleep_ms {
+            fs::write(path.join("sleep_millisecs"), sleep_ms.to_string())?;
+            self.sleep_ms = sleep_ms;
+        }
+        Ok(())
     }
 }
 
@@ -676,6 +707,53 @@ mod tests {
             "cpu_guard"
         );
         assert_eq!(usage(&path.join("run")), Some(0));
+    }
+
+    #[test]
+    fn cheap_small_batches_keep_scanning_and_recovery_rebounds_without_a_restart() {
+        let tmp = fixture();
+        let path = tmp.path();
+        let mut ctrl = Controller::default();
+        for sec in 0..=10 {
+            ctrl.update(path, sec * 1000, Some(70), 100, false, true, || {
+                Ok(cpu::Meter::simulated(path.join("cpu")))
+            })
+            .unwrap();
+        }
+        for sec in 11..=13 {
+            fs::write(
+                path.join("cpu.stat"),
+                format!("nr_throttled {}", (sec - 10) * 3),
+            )
+            .unwrap();
+            fs::write(path.join("pages_sharing"), sec.to_string()).unwrap();
+            ctrl.update(
+                path,
+                sec * 1000,
+                Some(70),
+                100,
+                false,
+                true,
+                || unreachable!(),
+            )
+            .unwrap();
+        }
+        assert_eq!(usage(&path.join("pages_to_scan")), Some(MIN_PAGES));
+        assert_eq!(usage(&path.join("sleep_millisecs")), Some(MIN_SLEEP_MS));
+        ctrl.update(path, 14_000, Some(54), 100, false, true, || unreachable!())
+            .unwrap();
+        assert_eq!(
+            usage(&path.join("sleep_millisecs")),
+            Some(RECOVERING_SLEEP_MS)
+        );
+        ctrl.update(path, 15_000, Some(70), 100, false, true, || unreachable!())
+            .unwrap();
+        assert_eq!(usage(&path.join("run")), Some(1));
+        assert_eq!(usage(&path.join("sleep_millisecs")), Some(MIN_SLEEP_MS));
+        fs::write(path.join("cpu"), "25000000").unwrap();
+        ctrl.update(path, 16_000, Some(70), 100, false, true, || unreachable!())
+            .unwrap();
+        assert_eq!(usage(&path.join("sleep_millisecs")), Some(SCAN_SLEEP_MS));
     }
 
     #[test]

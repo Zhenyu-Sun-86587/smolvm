@@ -146,11 +146,15 @@ machine cannot enroll. The Worker reports `ksm` in Health and worker budget
 pressure, including the current scan batch size. Sustained utilization of 65%
 for ten seconds starts a scan at 512 pages per 100 ms. A one-second sample at
 or above 2% of one core halves the batch down to 64 pages. Five samples below
-0.75% allow doubling up to 1,000 pages. While pages are merging, two or more
+0.75% without throttling allow doubling up to 1,000 pages. While pages are merging, two or more
 scheduler throttles per second also halve the batch. At the floor, a 4% reading pauses the
 scanner. The Worker also installs a 1 ms fair-scheduler quota per 80 ms with
 zero burst credit. It leaves scanning idle if it cannot bound the kernel thread.
-Utilization below 55% for 15 seconds pauses it. Acute pressure, missing
+With CPU below 2%, smaller batches can wake as often as every 25 ms.
+At 2% or above they wait 100 ms. Utilization below 55% reduces the scan to
+64 pages per second during the 15-second recovery dwell, then pauses it.
+If pressure rebounds during the dwell, scanning picks up at the next sample.
+The health response includes the current batch size and sleep interval. Acute pressure, missing
 eligible guests, stale sampling, or excessive scan CPU stop the scanner.
 Pausing retains shared pages. On hosts without usable KSM controls the VM
 continues, and `ksm_status` records the reason.
