@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 mod receive;
 
 #[cfg(test)]
-pub(crate) use receive::check_live_ram_receive;
+pub(crate) use receive::tests::check_live_ram_receive;
 
 pub(crate) const KIND: &str = "disk_closure_import";
 pub(crate) const STREAM_ROLE: &str = "migration_closure_stream";

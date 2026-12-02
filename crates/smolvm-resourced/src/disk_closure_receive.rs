@@ -113,97 +113,6 @@ fn apply_ram_chunks(chunks: &mut Vec<RamChunk<'_>>) -> Result<()> {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn check_live_ram_receive(
-    source: &Path, manifest: &Manifest, closure: &[u8], expected: &[u8],
-) {
-    use crate::ipc::sha256_digest as digest;
-    use std::os::unix::fs::MetadataExt;
-
-    let dest = tempfile::tempdir().unwrap();
-    let catalog = crate::catalog::Catalog::open(&dest.path().join("catalog.sqlite"), "boot", "serve").unwrap();
-    let objects = File::open(source).unwrap();
-    let store = TargetPrecopyStore::open(dest.path()).unwrap();
-    let memory_path = store.reserve_ram(&manifest.backup_id, expected.len() as u64).unwrap();
-    let original = fs::metadata(&memory_path).unwrap();
-    let item = &manifest.captures[0];
-    let decode = |raw| backup_closure::decode_live_cut(
-        raw, &manifest.bundle_digest, &manifest.state_reader_id, &manifest.backup_id,
-    ).unwrap();
-    let send = |raw: &[u8]| {
-        let mut source_stream = crate::machine_migration::stream::open(
-            &catalog, &objects, source, decode(raw), raw.to_vec(), &digest(raw), &BTreeSet::new(),
-        ).unwrap();
-        let mut wire = Vec::new();
-        source_stream.read_to_end(&mut wire).unwrap();
-        wire
-    };
-    let receive = |raw: &[u8], wire: &[u8]| {
-        let native_digest = digest(raw);
-        let capture = MigrationCapture {
-            migration_id: manifest.backup_id.clone(), points: dest.path().to_owned(),
-            capture_id: item.point.capture_id.clone(), operation_id: item.commit_id.clone(),
-            manifest_digest: item.manifest_digest.clone(), cut_digest: native_digest.clone(),
-            source: crate::ipc::Expected { instance_id: "instance".into(),
-                incarnation_id: Some(item.point.incarnation_id.clone()), execution_epoch: item.point.execution_epoch },
-        };
-        let (mut out, reader) = UnixStream::pair().unwrap();
-        out.write_all(wire).unwrap();
-        drop(out);
-        receive_with_precopy(dest.path(), reader, &native_digest, &Cancel::default(), Some(&LiveScope {
-            capture, bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
-            generations: manifest.generations.clone(), ram: store.clone(),
-        }))
-    };
-    let ram_path = |bytes: &[u8]| format!(
-        "statepoints/{}/objects/{}", item.point.representation_id, &digest(bytes)[7..],
-    );
-    let first = ram_path(&expected[..CHUNK_SIZE]);
-    let second = ram_path(&expected[CHUNK_SIZE..]);
-    let header = |wire: &[u8]| {
-        let start = 4 + u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
-        (serde_json::from_slice::<Vec<Member>>(&wire[4..start]).unwrap(), start)
-    };
-    let full = send(closure);
-    let (members, start) = header(&full);
-    let until_first: usize = members.iter().take_while(|member| member.name != first)
-        .map(|member| member.bytes as usize).sum();
-    let mut corrupt = full.clone();
-    corrupt[start + until_first] ^= 1;
-    assert_eq!(receive(closure, &corrupt).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
-    assert_eq!(&fs::read(&memory_path).unwrap()[..CHUNK_SIZE], vec![0; CHUNK_SIZE]);
-    assert_eq!(receive(closure, &full[..full.len() - 1]).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
-    assert_eq!(fs::read(&memory_path).unwrap(), expected);
-
-    let mut cut = decode(closure);
-    cut.precopied = vec![digest(&expected[..CHUNK_SIZE])[7..].into()];
-    let delta = serde_json::to_vec(&cut).unwrap();
-    let reduced = send(&delta);
-    let (members, mut cursor) = header(&reduced);
-    for member in &members {
-        if member.name == first {
-            assert_eq!(member.precopy_hash.as_ref(), cut.precopied.first());
-        } else {
-            assert!(member.precopy_hash.is_none());
-            if member.name == second {
-                let from_source = fs::read(source.join(second.strip_prefix("statepoints/").unwrap())).unwrap();
-                assert_eq!(&reduced[cursor..cursor + member.bytes as usize], from_source);
-            }
-            cursor += member.bytes as usize;
-        }
-    }
-    assert_eq!(&reduced[cursor..], &[0xa5]);
-    let received = receive(&delta, &reduced).unwrap();
-    assert!(!received.path().join(second).exists());
-    let (_, index, _) = received.live_image.as_ref().unwrap();
-    let final_ram = dest.path().join("final-ram");
-    store.finish_ram(&manifest.backup_id, index, &Cancel::default(), &final_ram).unwrap();
-    assert_eq!(fs::metadata(final_ram).unwrap().ino(), original.ino());
-    fs::remove_file(source.join(second.strip_prefix("statepoints/").unwrap())).unwrap();
-    let short = send(&delta);
-    assert!(short.len() < cursor);
-}
-
 pub(super) struct Received {
     stage: tempfile::TempDir,
     members: BTreeMap<String, (Member, Option<DiskStamp>)>,
@@ -282,16 +191,6 @@ pub(super) fn socket(descriptor: OwnedFd) -> Result<UnixStream> {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .map_err(invalid)?;
     Ok(stream)
-}
-
-#[cfg(test)]
-pub(super) fn receive(
-    root: &Path,
-    socket: UnixStream,
-    native_digest: &str,
-    cancel: &Cancel,
-) -> Result<Received> {
-    receive_with_precopy(root, socket, native_digest, cancel, None)
 }
 
 pub(super) fn receive_with_precopy(
@@ -491,10 +390,109 @@ fn create_member(target: &Path) -> Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs::File;
     use std::os::unix::fs::MetadataExt;
+
+    pub(crate) fn check_live_ram_receive(
+        source: &Path, manifest: &Manifest, closure: &[u8], expected: &[u8],
+    ) {
+        use crate::ipc::sha256_digest as digest;
+        use std::os::unix::fs::MetadataExt;
+
+        let dest = tempfile::tempdir().unwrap();
+        let catalog = crate::catalog::Catalog::open(&dest.path().join("catalog.sqlite"), "boot", "serve").unwrap();
+        let objects = File::open(source).unwrap();
+        let store = TargetPrecopyStore::open(dest.path()).unwrap();
+        let memory_path = store.reserve_ram(&manifest.backup_id, expected.len() as u64).unwrap();
+        let original = fs::metadata(&memory_path).unwrap();
+        let item = &manifest.captures[0];
+        let decode = |raw| backup_closure::decode_live_cut(
+            raw, &manifest.bundle_digest, &manifest.state_reader_id, &manifest.backup_id,
+        ).unwrap();
+        let send = |raw: &[u8]| {
+            let mut source_stream = crate::machine_migration::stream::open(
+                &catalog, &objects, source, decode(raw), raw.to_vec(), &digest(raw), &BTreeSet::new(),
+            ).unwrap();
+            let mut wire = Vec::new();
+            source_stream.read_to_end(&mut wire).unwrap();
+            wire
+        };
+        let receive = |raw: &[u8], wire: &[u8]| {
+            let native_digest = digest(raw);
+            let capture = MigrationCapture {
+                migration_id: manifest.backup_id.clone(), points: dest.path().to_owned(),
+                capture_id: item.point.capture_id.clone(), operation_id: item.commit_id.clone(),
+                manifest_digest: item.manifest_digest.clone(), cut_digest: native_digest.clone(),
+                source: crate::ipc::Expected { instance_id: "instance".into(),
+                    incarnation_id: Some(item.point.incarnation_id.clone()), execution_epoch: item.point.execution_epoch },
+            };
+            let (mut out, reader) = UnixStream::pair().unwrap();
+            out.write_all(wire).unwrap();
+            drop(out);
+            receive_with_precopy(dest.path(), reader, &native_digest, &Cancel::default(), Some(&LiveScope {
+                capture, bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
+                generations: manifest.generations.clone(), ram: store.clone(),
+            }))
+        };
+        let ram_path = |bytes: &[u8]| format!(
+            "statepoints/{}/objects/{}", item.point.representation_id, &digest(bytes)[7..],
+        );
+        let first = ram_path(&expected[..CHUNK_SIZE]);
+        let second = ram_path(&expected[CHUNK_SIZE..]);
+        let header = |wire: &[u8]| {
+            let start = 4 + u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+            (serde_json::from_slice::<Vec<Member>>(&wire[4..start]).unwrap(), start)
+        };
+        let full = send(closure);
+        let (members, start) = header(&full);
+        let until_first: usize = members.iter().take_while(|member| member.name != first)
+            .map(|member| member.bytes as usize).sum();
+        let mut corrupt = full.clone();
+        corrupt[start + until_first] ^= 1;
+        assert_eq!(receive(closure, &corrupt).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+        assert_eq!(&fs::read(&memory_path).unwrap()[..CHUNK_SIZE], vec![0; CHUNK_SIZE]);
+        assert_eq!(receive(closure, &full[..full.len() - 1]).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+        assert_eq!(fs::read(&memory_path).unwrap(), expected);
+
+        let mut cut = decode(closure);
+        cut.precopied = vec![digest(&expected[..CHUNK_SIZE])[7..].into()];
+        let delta = serde_json::to_vec(&cut).unwrap();
+        let reduced = send(&delta);
+        let (members, mut cursor) = header(&reduced);
+        for member in &members {
+            if member.name == first {
+                assert_eq!(member.precopy_hash.as_ref(), cut.precopied.first());
+            } else {
+                assert!(member.precopy_hash.is_none());
+                if member.name == second {
+                    let from_source = fs::read(source.join(second.strip_prefix("statepoints/").unwrap())).unwrap();
+                    assert_eq!(&reduced[cursor..cursor + member.bytes as usize], from_source);
+                }
+                cursor += member.bytes as usize;
+            }
+        }
+        assert_eq!(&reduced[cursor..], &[0xa5]);
+        let received = receive(&delta, &reduced).unwrap();
+        assert!(!received.path().join(second).exists());
+        let (_, index, _) = received.live_image.as_ref().unwrap();
+        let final_ram = dest.path().join("final-ram");
+        store.finish_ram(&manifest.backup_id, index, &Cancel::default(), &final_ram).unwrap();
+        assert_eq!(fs::metadata(final_ram).unwrap().ino(), original.ino());
+        fs::remove_file(source.join(second.strip_prefix("statepoints/").unwrap())).unwrap();
+        let short = send(&delta);
+        assert!(short.len() < cursor);
+    }
+
+    pub(super) fn receive(
+        root: &Path,
+        socket: UnixStream,
+        native_digest: &str,
+        cancel: &Cancel,
+    ) -> Result<Received> {
+        receive_with_precopy(root, socket, native_digest, cancel, None)
+    }
 
     fn stage(root: &Path, disk: &[u8], end: &[u8]) -> Result<Received> {
         let (mut writer, reader) = UnixStream::pair().unwrap();
