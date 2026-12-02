@@ -19,13 +19,12 @@ const CHECKPOINT: &str = "checkpoint.bin";
 const MEMORY: &str = "memory.bin";
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 const PORTABLE: &str = "smolvm-checkpoint-zstd-sha256-v1";
+const HELD: &str = "smolvm-migration-held-pages-v1";
 const LOCAL: &str = "smolvm-statepoint-sparse-ram-v1";
 pub(crate) const PORTABLE_CACHE: &str = ".portable";
 
 pub(crate) fn is_transfer_asset(name: &str) -> bool {
-    matches!(name, MANIFEST | "checkpoint.json" | crate::saved_files::SIDECAR)
-        || name.strip_prefix("objects/").is_some_and(|hash| hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    matches!(name, MANIFEST | CHECKPOINT | crate::saved_files::SIDECAR)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -176,6 +175,10 @@ struct DiskAsset {
 }
 
 impl Manifest {
+    pub(crate) fn is_held(&self) -> bool {
+        self.encoding == HELD
+    }
+
     pub fn digest(&self) -> io::Result<String> {
         Ok(digest(&serde_json::to_vec(self)?))
     }
@@ -386,33 +389,33 @@ impl Read for RamReader<'_> {
     }
 }
 
-struct FlatRamMap<'a> {
-    capture: &'a Capture,
-    extents: Vec<(u64, u64, &'a crate::escrow::Extent)>,
+pub(crate) struct FlatRamMap {
+    backings: BTreeMap<String, crate::escrow::Backing>,
+    extents: Vec<(u64, u64, crate::escrow::Extent)>,
 }
 
-impl<'a> FlatRamMap<'a> {
-    fn new(capture: &'a Capture) -> Self {
+impl FlatRamMap {
+    pub(crate) fn new(capture: Capture) -> Self {
         let mut extents = Vec::new();
         let mut offset = 0u64;
-        for region in &capture.descriptor.regions {
-            for extent in &region.extents {
+        for region in capture.descriptor.regions {
+            for extent in region.extents {
                 let end = offset + extent.length;
                 extents.push((offset, end, extent));
                 offset = end;
             }
         }
-        Self { capture, extents }
+        Self { backings: capture.backings, extents }
     }
 
-    fn read_at(&self, mut flat_offset: u64, out: &mut [u8]) -> io::Result<()> {
+    pub(crate) fn read_at(&self, mut flat_offset: u64, out: &mut [u8]) -> io::Result<()> {
         let mut remaining = out.len();
         let mut dst = 0usize;
         let mut idx = self
             .extents
             .partition_point(|&(_, end, _)| end <= flat_offset);
         while remaining > 0 {
-            let &(start, end, extent) = self.extents.get(idx).ok_or_else(|| {
+            let &(start, end, ref extent) = self.extents.get(idx).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "flat RAM offset out of range")
             })?;
             if flat_offset < start || flat_offset >= end {
@@ -423,7 +426,7 @@ impl<'a> FlatRamMap<'a> {
             }
             let within = flat_offset - start;
             let count = ((end - flat_offset) as usize).min(remaining);
-            self.capture.backings[&extent.backing_id].file
+            self.backings[&extent.backing_id].file
                 .read_exact_at(&mut out[dst..dst + count], extent.backing_offset + within)?;
             dst += count;
             flat_offset += count as u64;
@@ -434,23 +437,15 @@ impl<'a> FlatRamMap<'a> {
     }
 }
 
-pub(crate) type PrecopyPlan = crate::machine_migration::precopy::SourcePrecopyPlan;
-
-pub(crate) enum MemoryOutput<'a> {
+pub(crate) enum MemoryOutput {
     Local,
-    Portable(Option<(&'a Capture, &'a PrecopyPlan)>),
-    Live(Option<(&'a Capture, &'a PrecopyPlan)>, crate::backup_closure::LiveCut),
+    Portable,
+    Live(crate::backup_closure::LiveCut, crate::machine_migration::ram::Cut),
 }
 
-impl<'a> MemoryOutput<'a> {
-    pub(crate) fn capture(
-        local: bool, live: Option<crate::backup_closure::LiveCut>, precopy: Option<(&'a Capture, &'a PrecopyPlan)>,
-    ) -> Self {
-        match (local, live) {
-            (_, Some(cut)) => Self::Live(precopy, cut),
-            (true, None) => Self::Local,
-            (false, None) => Self::Portable(precopy),
-        }
+impl MemoryOutput {
+    pub(crate) fn capture(local: bool) -> Self {
+        if local { Self::Local } else { Self::Portable }
     }
 }
 
@@ -467,61 +462,23 @@ pub(crate) fn write(
 ) -> io::Result<Manifest> {
     let (manifest, _) = write_capture(
         directory, point, required_bundle, commit_id, checkpoint, ram,
-        disks, &BTreeMap::new(), mountinfo, MemoryOutput::Portable(None),
+        disks, &BTreeMap::new(), mountinfo, MemoryOutput::Portable,
     )?;
     Ok(manifest)
 }
 
 fn write_portable(
-    directory: &Path,
-    staging: &Path,
-    required_bundle: &str,
-    checkpoint: &[u8],
-    size: u64,
-    mut ram: &mut dyn Read,
-    precopy: Option<(&Capture, &PrecopyPlan)>,
-) -> io::Result<Option<Vec<String>>> {
+    directory: &Path, staging: &Path, required_bundle: &str,
+    checkpoint: &[u8], size: u64, mut ram: &mut dyn Read,
+) -> io::Result<()> {
     let mut writer = writer(directory, staging)?;
     let cpu = writer.ingest(CHECKPOINT, checkpoint.len() as u64, 0o400, &mut Cursor::new(checkpoint))?;
-    let memory = match precopy {
-        Some((capture, plan)) => {
-            let map = FlatRamMap::new(capture);
-            match writer.ingest_precopied(
-                MEMORY, size, 0o400, &plan.chunks, &plan.dirty_chunks,
-                |chunk, buf| map.read_at(chunk as u64 * store::CHUNK_SIZE as u64, buf),
-            ) {
-                Ok(memory) => memory,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        }
-        None => writer.ingest(MEMORY, size, 0o400, &mut ram)?,
-    };
+    let memory = writer.ingest(MEMORY, size, 0o400, &mut ram)?;
     let index = PackManifest::new(
         "StatePoint/1".into(), required_bundle.into(), "linux/amd64".into(), "linux/amd64".into(),
     );
-    let precopied = precopy.map_or_else(Vec::new, |(_, plan)| {
-        matching_precopy_hashes(&plan.chunks, memory.hashes(), cpu.hashes())
-    });
     writer.finish(staging, index, vec![cpu, memory])?;
-    Ok(Some(precopied))
-}
-
-fn matching_precopy_hashes(
-    previous: &[Option<String>], memory: &[Option<String>], checkpoint: &[Option<String>],
-) -> Vec<String> {
-    let mut present = BTreeMap::new();
-    for (old, current) in previous.iter().zip(memory) {
-        if let Some(hash) = current {
-            *present.entry(hash).or_insert(true) &= old == current;
-        }
-    }
-    // A checkpoint object must travel even when its hash also occurs in RAM.
-    for hash in checkpoint.iter().flatten() {
-        present.remove(hash);
-    }
-    present.into_iter().filter_map(|(hash, verified)| verified.then(|| hash.clone()))
-        .take(65_536).collect()
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,37 +492,33 @@ pub(crate) fn write_capture(
     disks: BTreeMap<String, File>,
     verified: &BTreeMap<String, VerifiedDigest>,
     mountinfo: Option<Vec<u8>>,
-    output: MemoryOutput<'_>,
+    output: MemoryOutput,
 ) -> io::Result<(Manifest, Vec<VerifiedDigest>)> {
-    let started = Instant::now();
     point.validate_checkpoint(checkpoint)?;
-    require_export_space(directory, &point)?;
     let size = point.memory_bytes()?;
-    let make_stage = || tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory);
-    let (staging, image, used_precopy, (disk_assets, computed)) = std::thread::scope(|tasks| {
+    if !matches!(output, MemoryOutput::Live(..)) {
+        require_export_space(directory, &point)?;
+    }
+    let (staging, image, (disk_assets, computed)) = std::thread::scope(|tasks| {
         let disk_hashes = tasks.spawn(move || disk_digests_verified(disks, true, None, verified, "export"));
-        let mut staging = make_stage()?;
-        let mut used_precopy = None;
+        let staging = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory)?;
         let image = match &output {
             MemoryOutput::Local => {
                 let stamp = write_sparse(staging.path(), checkpoint, size, ram)?;
                 (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
             }
-            MemoryOutput::Portable(precopy) | MemoryOutput::Live(precopy, _) => {
-                if let Some(reused) = write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, *precopy)? {
-                    used_precopy = precopy.map(|(_, plan)| (plan, reused));
-                } else {
-                    eprintln!("resourced statepoint precopy_fallback capture={} reason=missing_cached_chunk",
-                        point.capture_id);
-                    staging.close()?;
-                    staging = make_stage()?;
-                    let _ = write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram, None)?;
-                }
+            MemoryOutput::Portable => {
+                write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram)?;
                 (PORTABLE, store::index_digest(staging.path())?, None)
+            }
+            MemoryOutput::Live(_, cut) => {
+                cut.validate(size)?;
+                write_checkpoint(staging.path(), checkpoint)?;
+                (HELD, digest(&serde_json::to_vec(cut)?), None)
             }
         };
         let disks = disk_hashes.join().map_err(|_| io::Error::other("StatePoint disk verifier exited"))??;
-        Ok::<_, io::Error>((staging, image, used_precopy, disks))
+        Ok::<_, io::Error>((staging, image, disks))
     })?;
     let (encoding, chunk_index_digest, local_memory) = image;
     let manifest = Manifest {
@@ -582,20 +535,10 @@ pub(crate) fn write_capture(
         commit_id,
     };
     write_manifest(staging.path(), &manifest, mountinfo)?;
-    let (used_precopy, reused) = used_precopy.unzip();
-    if let MemoryOutput::Live(_, cut) = output {
-        cut.write(staging.path(), &manifest, reused.unwrap_or_default())?;
+    if let MemoryOutput::Live(cut, ram) = output {
+        cut.write(staging.path(), &manifest, ram)?;
     }
     publish_artifact(directory, staging.path(), &manifest)?;
-    if let Some(plan) = used_precopy {
-        let chunks = plan.chunks.len();
-        let dirty = plan.dirty_chunks.len();
-        eprintln!(
-            "resourced statepoint precopy_export capture={} session={} epoch={} total_chunks={chunks} dirty_chunks={dirty} reused_chunks={} duration_us={} unix_ms={}",
-            manifest.statepoint.capture_id, plan.session, plan.epoch,
-            chunks.saturating_sub(dirty), started.elapsed().as_micros(), crate::boot_environment::wall_ms(),
-        );
-    }
     Ok((manifest, computed))
 }
 
@@ -630,12 +573,18 @@ fn publish_artifact(directory: &Path, staging: &Path, manifest: &Manifest) -> io
     store::publish(staging, &directory.join(&manifest.statepoint.representation_id))
 }
 
+fn write_checkpoint(staging: &Path, checkpoint: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).mode(0o400)
+        .open(staging.join(CHECKPOINT))?;
+    check_export_write(&file, checkpoint.len() as u64)?;
+    file.write_all(checkpoint)?;
+    file.sync_all()
+}
+
 fn write_sparse(staging: &Path, checkpoint: &[u8], size: u64, ram: &mut dyn Read) -> io::Result<DiskStamp> {
     let create = |name| OpenOptions::new().create_new(true).write(true)
         .mode(0o400).open(staging.join(name));
-    let mut cpu = create(CHECKPOINT)?;
-    cpu.write_all(checkpoint)?;
-    cpu.sync_all()?;
+    write_checkpoint(staging, checkpoint)?;
     let memory = create(MEMORY)?;
     let mut buffer = vec![0; 1 << 20];
     let mut offset = 0;
@@ -775,6 +724,8 @@ pub(crate) fn read(
     let valid = match (manifest.encoding.as_str(), &manifest.local_memory) {
         (PORTABLE, None) => manifest.migration_source.is_none()
             && manifest.chunk_index_digest == store::index_digest(&artifact)?,
+        (HELD, None) => manifest.migration_source.is_none()
+            && crate::ipc::valid_digest(&manifest.chunk_index_digest),
         (LOCAL, Some(stamp)) => manifest.chunk_index_digest == digest(&serde_json::to_vec(stamp)?)
             && manifest.migration_source.as_deref().is_none_or(crate::ipc::valid_digest)
             && local_ram(directory, &manifest)?.is_some(),
@@ -848,25 +799,20 @@ pub(crate) fn local_migration_assets(directory: &Path, manifest: &Manifest) -> i
     Ok((local_checkpoint(directory, manifest)?, memory))
 }
 
-pub(crate) fn migration_chunk_files(staging: &Path, manifest: &Manifest) -> io::Result<(ChunkedFile, ChunkedFile)> {
-    let artifact = staging.join(&manifest.statepoint.representation_id);
-    let ram = ChunkedFile::open(&artifact, MEMORY)?;
-    let checkpoint = ChunkedFile::open(&artifact, CHECKPOINT)?;
-    if ram.bundle() != manifest.required_bundle || ram.size() != manifest.statepoint.memory_bytes()?
-        || checkpoint.size() != manifest.statepoint.checkpoint_bytes
-        || checkpoint.size() > MAX_CHECKPOINT_BYTES as u64
-    {
-        return Err(invalid("incoming RAM or checkpoint layout differs from StatePoint"));
+pub(crate) fn verify_held_ram(manifest: &Manifest, cut: &crate::machine_migration::ram::Cut) -> io::Result<()> {
+    let bytes = manifest.statepoint.memory_bytes()?;
+    cut.validate(bytes)?;
+    if !manifest.is_held() || manifest.chunk_index_digest != digest(&serde_json::to_vec(cut)?) {
+        return Err(invalid("held StatePoint RAM coverage differs from its receipt"));
     }
-    Ok((ram, checkpoint))
+    Ok(())
 }
 
 pub(crate) fn finish_migration_import(
     directory: &Path,
     staging: &Path,
     mut manifest: Manifest,
-    (image, data): (&ChunkedFile, &ChunkedFile),
-    apply_ram: impl FnOnce(&ChunkedFile, &Path) -> crate::ipc::Result<()>,
+    apply_ram: impl FnOnce(u64, &Path) -> crate::ipc::Result<()>,
 ) -> crate::ipc::Result<Manifest> {
     let invalid_import = |error: io::Error| crate::ipc::Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
     let origin = manifest.digest().map_err(invalid_import)?;
@@ -880,24 +826,16 @@ pub(crate) fn finish_migration_import(
         _ => return Err(invalid_import(invalid("the existing target image differs from the source capture"))),
     }
     let representation = &manifest.statepoint.representation_id;
-    let mut bytes = Vec::with_capacity(data.size() as usize);
-    for idx in 0..data.chunks() {
-        if let Some(chunk) = data.read(idx).map_err(invalid_import)? {
-            bytes.extend(chunk);
-        } else {
-            let left = data.size() - bytes.len() as u64;
-            bytes.resize(bytes.len() + left.min(ChunkedFile::chunk_size()) as usize, 0);
-        }
-    }
-    manifest.statepoint.validate_checkpoint(&bytes).map_err(invalid_import)?;
+    let mut checkpoint = local_checkpoint(staging, &manifest).map_err(invalid_import)?;
+    let mut bytes = Vec::new();
+    checkpoint.read_to_end(&mut bytes).map_err(invalid_import)?;
     let mounts = crate::saved_files::portable_mounts(staging, representation, &manifest).map_err(invalid_import)?;
     let stage = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(directory).map_err(invalid_import)?;
-    let mut checkpoint = OpenOptions::new().write(true).create_new(true).mode(0o400)
-        .open(stage.path().join(CHECKPOINT)).map_err(invalid_import)?;
-    checkpoint.write_all(&bytes).and_then(|()| checkpoint.sync_all()).map_err(invalid_import)?;
+    write_checkpoint(stage.path(), &bytes).map_err(invalid_import)?;
     let ram_path = stage.path().join(MEMORY);
-    apply_ram(image, &ram_path)?;
-    let file = open_immutable(&ram_path, image.size()).map_err(invalid_import)?;
+    let size = manifest.statepoint.memory_bytes().map_err(invalid_import)?;
+    apply_ram(size, &ram_path)?;
+    let file = open_immutable(&ram_path, size).map_err(invalid_import)?;
     let stamp = file_stamp(&file).map_err(invalid_import)?;
     manifest.chunk_index_digest = digest(&serde_json::to_vec(&stamp).map_err(|err| invalid_import(err.into()))?);
     manifest.local_memory = Some(stamp);
@@ -922,6 +860,9 @@ pub(crate) fn materialize_in(
     }
     if let Some(memory) = local_ram(directory, manifest)? {
         return Ok((local_checkpoint(directory, manifest)?, memory, computed));
+    }
+    if manifest.is_held() {
+        return Err(invalid("a transient held StatePoint has no portable reader"));
     }
     let artifact = directory.join(&manifest.statepoint.representation_id);
     let scratch = tempfile::Builder::new()
@@ -960,15 +901,15 @@ pub(crate) fn verify_replay(
     manifest: &Manifest,
     disks: BTreeMap<String, File>,
 ) -> io::Result<()> {
-    let _ = materialize_in(
-        directory,
-        manifest,
-        disks,
-        directory,
-        None,
-        &BTreeMap::new(),
-        "replay",
-    )?;
+    if manifest.is_held() {
+        local_checkpoint(directory, manifest)?;
+        let (assets, _) = disk_digests_verified(disks, false, None, &BTreeMap::new(), "replay")?;
+        if assets != manifest.disk_assets {
+            return Err(invalid("held StatePoint disk generation length or hash changed"));
+        }
+    } else {
+        let _ = materialize_in(directory, manifest, disks, directory, None, &BTreeMap::new(), "replay")?;
+    }
     fs::File::open(directory)?.sync_all()
 }
 
@@ -1009,16 +950,6 @@ mod tests {
     use super::*;
     use crate::{backing_identity, blocks, catalog::Catalog};
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn omission_requires_the_same_verified_hash_at_every_final_offset() {
-        let chunks = |hashes: &[&str]| hashes.iter().map(|hash| {
-            (!hash.is_empty()).then(|| (*hash).to_owned())
-        }).collect::<Vec<_>>();
-        let old = chunks(&["all", "moved", "all", "", "cpu", "duplicate"]);
-        let memory = chunks(&["all", "duplicate", "all", "moved", "cpu", "duplicate"]);
-        assert_eq!(matching_precopy_hashes(&old, &memory, &chunks(&["cpu"])), vec!["all"]);
-    }
 
     #[test]
     fn local_sparse_restore_uses_same_inode_and_exports_portable_chunks() {
@@ -1065,46 +996,6 @@ mod tests {
         restored.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, ram);
 
-        let target = tempfile::tempdir().unwrap();
-        let prepared = target.path().join("prepared");
-        fs::copy(&local_path, &prepared).unwrap();
-        let inode = fs::metadata(&prepared).unwrap().ino();
-        let (memory, checkpoint) = migration_chunk_files(&cached, &converted).unwrap();
-        let received = finish_migration_import(target.path(), &cached, converted.clone(), (&memory, &checkpoint), |index, destination| {
-            assert_eq!(index.size(), ram.len() as u64);
-            fs::rename(&prepared, destination).unwrap();
-            Ok(())
-        }).unwrap();
-        assert_eq!(received.migration_source, Some(converted.digest().unwrap()));
-        assert!(!target.path().join("sparse/objects").exists());
-        let (_, received_ram) = local_migration_assets(target.path(), &received).unwrap();
-        assert_eq!(received_ram.metadata().unwrap().ino(), inode);
-        let replay = finish_migration_import(target.path(), &cached, converted, (&memory, &checkpoint), |_, _| {
-            panic!("replay must reuse the prepared RAM")
-        }).unwrap();
-        assert_eq!(received, replay);
-
-        let incoming = crate::machine_migration::precopy::TargetPrecopyStore::open(target.path()).unwrap();
-        let pending = incoming.reserve_ram("migration", ram.len() as u64).unwrap();
-        let expected_inode = fs::metadata(&pending).unwrap().ino();
-        let index = ChunkedFile::open(&cached.join("sparse"), MEMORY).unwrap();
-        let hash = index.hashes()[0].as_deref().unwrap();
-        let object = cached.join("sparse/objects").join(hash);
-        let encoded = fs::read(&object).unwrap();
-        incoming.store_verified("migration", hash, &encoded, &digest(&encoded), store::CHUNK_SIZE, &[1]).unwrap();
-        let cancel = crate::bulk_work::Cancel::default();
-        let final_ram = target.path().join("final-ram");
-        assert_eq!(incoming.finish_ram("migration", &index, &cancel, &final_ram).unwrap_err().code,
-            "E_MIGRATION_PRECOPY_UNAVAILABLE");
-        for (slot, hash) in index.hashes().iter().enumerate() {
-            let hash = hash.as_deref().unwrap();
-            let encoded = fs::read(cached.join("sparse/objects").join(hash)).unwrap();
-            incoming.store_verified("migration", hash, &encoded, &digest(&encoded), store::CHUNK_SIZE, &[slot]).unwrap();
-        }
-        incoming.finish_ram("migration", &index, &cancel, &final_ram).unwrap();
-        assert_eq!(fs::metadata(&final_ram).unwrap().ino(), expected_inode);
-        assert_eq!(fs::read(final_ram).unwrap(), ram);
-
         fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(local_ram(temp.path(), &local).is_err());
     }
@@ -1113,7 +1004,8 @@ mod tests {
     fn live_cut_is_published_with_the_statepoint_and_scoped_to_its_migration() {
         let root = tempfile::tempdir().unwrap();
         let mut bytes = vec![42; store::CHUNK_SIZE];
-        bytes.extend(std::iter::repeat_n(14, 8192));
+        bytes.extend(std::iter::repeat_n(14, 4096));
+        bytes.extend(std::iter::repeat_n(0, 4096));
         let cpu = b"checkpoint";
         let bundle = digest(b"bundle");
         let point = Point {
@@ -1134,8 +1026,8 @@ mod tests {
         let (manifest, _) = write_capture(
             root.path(), point.clone(), bundle.clone(), "commit".into(), cpu,
             &mut bytes.as_slice(), BTreeMap::new(), &BTreeMap::new(), None,
-            MemoryOutput::Live(None, crate::backup_closure::LiveCut {
-                migration_id: "migration".into(), reader: "reader:1".into(), blocks: BTreeMap::new(),
+            MemoryOutput::Live(crate::backup_closure::LiveCut {
+                migration_id: "migration".into(), reader: "reader:1".into(), blocks: BTreeMap::new(), acknowledged: 1,
                 origin: serde_json::from_value(serde_json::json!({
                     "purpose": "hibernate", "instance_id": "instance", "launch_id": "launch",
                     "capture_request_digest": digest(b"capture-request"),
@@ -1144,6 +1036,12 @@ mod tests {
                         "cpus": 1, "memory_mib": 64, "disks": [], "init": "/sbin/init"},
                     "devices": [],
                 })).unwrap(),
+            }, crate::machine_migration::ram::Cut {
+                bytes: bytes.len() as u64,
+                base: Some(crate::machine_migration::ram::Round {
+                    session: 1, hold_token: "1".repeat(32), round: 1,
+                }),
+                ranges: vec![[store::CHUNK_SIZE as u64, 4096], [store::CHUNK_SIZE as u64 + 4096, 4096]],
             }),
         ).unwrap();
         let (cut_digest, closure, encoded) = crate::backup_closure::read_live_cut(
@@ -1154,7 +1052,8 @@ mod tests {
         assert_eq!(closure.captures[0].manifest_digest, manifest.digest().unwrap());
         assert!(closure.captures[0].origin.is_some());
         let source = File::open(root.path()).unwrap();
-        assert!(root.path().join("image/.capture-owner").is_file());
+        assert!(!root.path().join("image/checkpoint.json").exists());
+        assert!(!root.path().join("image/objects").exists());
         for (name, length) in &closure.members {
             let path = name.strip_prefix("statepoints/image/").unwrap();
             assert!(is_transfer_asset(path), "{name}");
@@ -1333,7 +1232,7 @@ mod tests {
             BTreeMap::from([("disk".to_string(), ro)]),
             &verified,
             None,
-            MemoryOutput::Portable(None),
+            MemoryOutput::Portable,
         )
         .unwrap();
         assert!(computed.is_empty());

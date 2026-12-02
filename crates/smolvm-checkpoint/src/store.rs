@@ -41,13 +41,6 @@ pub struct StoredFile {
     chunks: Vec<Option<String>>,
 }
 
-impl StoredFile {
-    /// Chunk hashes in byte-offset order, with holes represented by `None`.
-    pub fn hashes(&self) -> &[Option<String>] {
-        &self.chunks
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
@@ -204,61 +197,18 @@ fn verify_object_matches(path: &Path, expected: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Hash, zstd-compress (level 3), and durably store one 1 MiB chunk into
-/// `<cache_root>/objects/<uncompressed_sha256>`. Returns `Ok(None)` for
-/// all-zero chunks, or `Ok(Some((uncompressed_sha256, compressed_bytes)))`.
-pub fn cache_chunk(cache_root: &Path, bytes: &[u8]) -> io::Result<Option<(String, Vec<u8>)>> {
-    cache_chunk_with_write_check(cache_root, bytes, None)
-}
-
 /// Check the exact file and length immediately before materializing new bytes.
 pub type WriteCheck = fn(&File, u64) -> io::Result<()>;
 
-/// Cache a precopy chunk, checking the destination before a new object write.
-pub fn cache_chunk_with_write_check(
-    cache_root: &Path,
-    bytes: &[u8],
-    check: Option<WriteCheck>,
-) -> io::Result<Option<(String, Vec<u8>)>> {
+/// Encode authenticated raw RAM for an online precopy round without materializing a checkpoint.
+pub fn encode_precopy_chunk(bytes: &[u8]) -> io::Result<Option<(String, Vec<u8>)>> {
     if bytes.is_empty() || bytes.len() > CHUNK_SIZE {
         return Err(invalid("precopy chunk size out of bounds"));
     }
     if smolvm_pack::is_zero_filled(bytes) {
         return Ok(None);
     }
-    fs::create_dir_all(cache_root)?;
-    let _lock = cache_lock(cache_root, false)?;
-    let objects_dir = cache_root.join("objects");
-    fs::create_dir_all(&objects_dir)?;
-    let hash = digest(bytes);
-    let cached = objects_dir.join(&hash);
-    match verify_object_matches(&cached, bytes) {
-        Ok(()) => {
-            let compressed = fs::read(&cached)?;
-            Ok(Some((hash, compressed)))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let compressed = zstd::bulk::compress(bytes, 3)?;
-            let mut temp = tempfile::Builder::new()
-                .prefix(OBJECT_STAGING_PREFIX)
-                .tempfile_in(&objects_dir)?;
-            if let Some(check) = check {
-                check(temp.as_file(), compressed.len() as u64)?;
-            }
-            temp.write_all(&compressed)?;
-            sync_object(temp.as_file())?;
-            match temp.persist_noclobber(&cached) {
-                Ok(_) => Ok(Some((hash, compressed))),
-                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
-                    verify_object_matches(&cached, bytes)?;
-                    let existing = fs::read(&cached)?;
-                    Ok(Some((hash, existing)))
-                }
-                Err(err) => Err(err.error),
-            }
-        }
-        Err(error) => Err(error),
-    }
+    Ok(Some((digest(bytes), zstd::bulk::compress(bytes, 3)?)))
 }
 
 /// Independently verify that `compressed` decodes cleanly with zstd (bounded by
@@ -409,81 +359,6 @@ impl Writer {
             size,
             mode: mode & 0o777,
             chunks,
-        })
-    }
-
-    /// Ingest a file whose clean 1 MiB chunks are already durably cached in
-    /// `self.cache`, hashing and compressing only the chunks listed in
-    /// `dirty_chunks`. Returns `ErrorKind::NotFound` if any clean chunk object
-    /// is missing from the cache so the caller can fall back to full `ingest`.
-    pub fn ingest_precopied(
-        &mut self,
-        path: &str,
-        size: u64,
-        mode: u32,
-        precopied: &[Option<String>],
-        dirty_chunks: &std::collections::BTreeSet<usize>,
-        mut read_dirty: impl FnMut(usize, &mut Vec<u8>) -> io::Result<()>,
-    ) -> io::Result<StoredFile> {
-        if !safe_relative(path) || size > MAX_BYTES {
-            return Err(invalid("invalid checkpoint file path or size"));
-        }
-        let total_chunks = (size as usize).div_ceil(CHUNK_SIZE);
-        if precopied.len() != total_chunks {
-            return Err(invalid("precopied chunk table length differs from size"));
-        }
-        let mut final_chunks: Vec<Option<String>> = vec![None; total_chunks];
-        for (idx, maybe_hash) in precopied.iter().enumerate() {
-            if dirty_chunks.contains(&idx) {
-                continue;
-            }
-            let count = (size - (idx as u64) * (CHUNK_SIZE as u64)).min(CHUNK_SIZE as u64);
-            match maybe_hash {
-                None => {
-                    self.stats.zero_bytes += count;
-                    final_chunks[idx] = None;
-                }
-                Some(hash) => {
-                    if !self.cache.join(hash).is_file() {
-                        return Err(io::Error::new(io::ErrorKind::NotFound, "precopied chunk missing from cache"));
-                    }
-                    match fs::hard_link(self.cache.join(hash), self.objects.join(hash)) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(error),
-                    }
-                    self.stats.reused_bytes += count;
-                    final_chunks[idx] = Some(hash.clone());
-                }
-            }
-        }
-
-        let dirty_indices: Vec<usize> = dirty_chunks
-            .iter()
-            .copied()
-            .filter(|&idx| idx < total_chunks)
-            .collect();
-        let mut cursor = 0usize;
-        let dirty_hashes = self.ingest_chunks(|buffer| {
-            if cursor >= dirty_indices.len() {
-                return Ok(None);
-            }
-            let idx = dirty_indices[cursor];
-            cursor += 1;
-            let count = (size - (idx as u64) * (CHUNK_SIZE as u64)).min(CHUNK_SIZE as u64) as usize;
-            buffer.resize(count, 0);
-            read_dirty(idx, buffer)?;
-            Ok(Some(Job::Data))
-        })?;
-        for (idx, hash) in dirty_indices.into_iter().zip(dirty_hashes) {
-            final_chunks[idx] = hash;
-        }
-
-        Ok(StoredFile {
-            path: path.into(),
-            size,
-            mode: mode & 0o777,
-            chunks: final_chunks,
         })
     }
 
@@ -3797,7 +3672,6 @@ pub fn materialize_missing(
 pub struct ChunkedFile {
     objects: std::path::PathBuf,
     file: StoredFile,
-    bundle: String,
 }
 
 impl ChunkedFile {
@@ -3806,12 +3680,7 @@ impl ChunkedFile {
         let index = read_index(directory)?;
         let file = index.files.into_iter().find(|file| file.path == path)
             .ok_or_else(|| invalid("the checkpoint has no such file"))?;
-        Ok(Self { objects: directory.join("objects"), file, bundle: index.manifest.digest })
-    }
-
-    /// Bundle digest pinned by this object's verified index.
-    pub fn bundle(&self) -> &str {
-        &self.bundle
+        Ok(Self { objects: directory.join("objects"), file })
     }
 
     /// The file's size in bytes.
@@ -3827,11 +3696,6 @@ impl ChunkedFile {
     /// How many chunks the file has.
     pub fn chunks(&self) -> usize {
         self.file.chunks.len()
-    }
-
-    /// Expected digests in byte-offset order, with holes represented by None.
-    pub fn hashes(&self) -> &[Option<String>] {
-        self.file.hashes()
     }
 
     /// Whether chunk `index` is all zeros, held by no object.

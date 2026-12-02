@@ -70,8 +70,8 @@ pub(crate) struct Manifest {
     pub members: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_digests: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) precopied: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ram: Option<crate::machine_migration::ram::Cut>,
 }
 
 impl Manifest {
@@ -80,7 +80,7 @@ impl Manifest {
             schema: schema.into(), backup_id: id, bundle_digest: bundle,
             state_reader_id: reader, generations, captures: Vec::new(),
             blocks: BTreeMap::new(), block_digests: BTreeMap::new(), members: BTreeMap::new(),
-            member_digests: BTreeMap::new(), precopied: Vec::new(),
+            member_digests: BTreeMap::new(), ram: None,
         }
     }
 
@@ -234,11 +234,12 @@ pub(crate) struct LiveCut {
     pub reader: String,
     pub blocks: BTreeMap<String, BlockSpec>,
     pub origin: crate::backup_import::Origin,
+    pub acknowledged: u32,
 }
 
 impl LiveCut {
     pub(crate) fn write(
-        mut self, staging: &Path, point: &statepoint_store::Manifest, precopied: Vec<String>,
+        mut self, staging: &Path, point: &statepoint_store::Manifest, ram: crate::machine_migration::ram::Cut,
     ) -> io::Result<()> {
         let cancel = Cancel::without_deadline();
         let representation = &point.statepoint.representation_id;
@@ -266,7 +267,7 @@ impl LiveCut {
         });
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
-        closure.precopied = precopied;
+        closure.ram = Some(ram);
         closure.member_digests = digests.unwrap();
         file.write_all(closure.encode(None)?.as_bytes())?;
         file.sync_all()
@@ -369,6 +370,9 @@ impl Plan {
             .map_err(corrupt)?;
             if state.digest().map_err(corrupt)? != capture.manifest_digest {
                 return Err(invalid("StatePoint digest differs from the catalog"));
+            }
+            if state.is_held() {
+                return Err(invalid("the transient Live cut cannot be exported as a backup"));
             }
             let portable;
             let point_store = if state.is_local() {
@@ -861,6 +865,11 @@ pub(crate) fn load(
 
 pub(crate) fn decode_live_cut(raw: &[u8], bundle: &str, reader: &str, migration: &str) -> io::Result<Manifest> {
     let manifest = decode_closure(raw, bundle, reader, Some(migration))?;
+    let [capture] = manifest.captures.as_slice() else {
+        return Err(io::Error::other("Live cut must contain one StatePoint"));
+    };
+    manifest.ram.as_ref().ok_or_else(|| io::Error::other("Live cut has no final RAM coverage"))?
+        .validate(capture.point.memory_bytes()?)?;
     if !manifest.members.keys().eq(manifest.member_digests.keys())
         || !manifest.member_digests.values().all(|hash| valid_digest(hash))
     {
@@ -877,7 +886,7 @@ fn decode_closure(raw: &[u8], bundle: &str, reader: &str, migration: Option<&str
         || !valid_digest(bundle)
         || !valid_id(&manifest.backup_id)
         || migration.is_some_and(|id| manifest.backup_id != id)
-        || migration.is_none() && (!manifest.member_digests.is_empty() || !manifest.precopied.is_empty())
+        || migration.is_none() && (!manifest.member_digests.is_empty() || manifest.ram.is_some())
         // Reader contracts are opaque manifest values. Released readers use
         // colons between the family and source revisions.
         || reader.trim().is_empty()
@@ -1120,7 +1129,7 @@ mod tests {
             block_digests: BTreeMap::new(),
             members: BTreeMap::new(),
             member_digests: BTreeMap::new(),
-            precopied: Vec::new(),
+            ram: None,
         };
         let cancel = Cancel::default();
         enumerate(

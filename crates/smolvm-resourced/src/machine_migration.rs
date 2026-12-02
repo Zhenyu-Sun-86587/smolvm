@@ -25,6 +25,8 @@ use std::sync::Mutex;
 
 #[path = "machine_migration_stream.rs"]
 pub(crate) mod stream;
+#[path = "machine_migration_ram.rs"]
+pub(crate) mod ram;
 #[path = "machine_migration_prewarm.rs"]
 mod prewarm;
 #[path = "machine_migration_precopy.rs"]
@@ -86,6 +88,8 @@ struct StreamRequest {
     source: Input,
     #[serde(default)]
     roots: BTreeSet<String>,
+    #[serde(default)]
+    full_ram: bool,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +104,8 @@ struct Step {
     decision: Option<Decision>,
     network: Option<MigrationNetwork>,
     boot_environment: Option<boot_environment::Attempt>,
+    #[serde(default)]
+    precopy_acked_round: u32,
 }
 
 #[derive(Deserialize)]
@@ -175,15 +181,17 @@ struct HeldDetails {
 pub(crate) fn plan_live_cut(
     catalog: &Catalog, operation: &Operation, record: &Record,
 ) -> Result<Option<backup_closure::LiveCut>> {
-    let scope: Option<(String, String)> = catalog.db.query_row(
-        "SELECT migration_id, json_extract(ticket_json,'$.source.reader_id') FROM machine_migrations
-         WHERE native_operation_id=? AND side='source' AND json_extract(ticket_json,'$.mode')='live'",
-        [&operation.operation_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    let scope: Option<(String, String, u32)> = catalog.db.query_row(
+        "SELECT m.migration_id, json_extract(m.ticket_json,'$.source.reader_id'), coalesce(json_extract(r.result,'$'),0)
+         FROM machine_migrations m LEFT JOIN machine_migration_receipts r
+           ON r.migration_id=m.migration_id AND r.step='source_precopy_ack'
+         WHERE m.native_operation_id=? AND m.side='source' AND json_extract(m.ticket_json,'$.mode')='live'",
+        [&operation.operation_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    let Some((migration_id, reader)) = scope else { return Ok(None) };
+    let Some((migration_id, reader, acknowledged)) = scope else { return Ok(None) };
     let blocks = cut_blocks(catalog, &record.point.disk_generations)?;
     let origin = crate::backup_import::describe(catalog, record, operation)?;
-    Ok(Some(backup_closure::LiveCut { migration_id, reader, blocks, origin }))
+    Ok(Some(backup_closure::LiveCut { migration_id, reader, blocks, origin, acknowledged }))
 }
 
 fn cut_blocks(catalog: &Catalog, roots: &[String]) -> Result<std::collections::BTreeMap<String, crate::blocks::BlockSpec>> {
@@ -1002,10 +1010,18 @@ fn source_point(catalog: &Catalog, input: &Input) -> Result<Record> {
 }
 
 fn read_source_cut(points: &Path, input: &Input, record: &Record) -> Result<(String, backup_closure::Manifest, Vec<u8>)> {
-    backup_closure::read_live_cut(
+    let resolved = backup_closure::read_live_cut(
         points, &record.point.representation_id, &input.ticket().id,
         &input.endpoint().bundle_digest, &input.endpoint().reader_id,
-    )
+    )?;
+    let manifest = crate::statepoint_store::read(points, &record.point, &input.endpoint().bundle_digest, &record.operation_id)
+        .map_err(crate::statepoint_capture::host_io)?;
+    crate::statepoint_store::verify_held_ram(&manifest, resolved.1.ram.as_ref().unwrap())
+        .map_err(crate::statepoint_capture::host_io)?;
+    if Some(manifest.digest().map_err(crate::statepoint_capture::host_io)?).as_ref() != record.manifest_digest.as_ref() {
+        return Err(fenced("held RAM differs from the original source StatePoint"));
+    }
+    Ok(resolved)
 }
 
 fn check_cut_capture(cut: &backup_closure::Manifest, record: &Record) -> Result<()> {
@@ -1096,6 +1112,16 @@ fn hold_source(
     }
     let selected = product_volumes(catalog, input, &plan.devices)?;
     reserve(catalog, input)?;
+    if input.ticket().mode == "live" {
+        let acknowledged = json!(input.request.precopy_acked_round);
+        catalog.db.execute(
+            "INSERT OR IGNORE INTO machine_migration_receipts VALUES(?,'source_precopy_ack',?)",
+            params![input.ticket().id, acknowledged.to_string()],
+        )?;
+        if previous(catalog, input, "source_precopy_ack")? != Some(acknowledged) {
+            return Err(fenced("source retry changed its acknowledged target round"));
+        }
+    }
     products::reserve_source(catalog, &input.ticket().id, &selected)?;
     let request = input.native(input.endpoint().execution.clone(), json!({}));
     let capture = managed::key(&input.op(), "point", 0);
@@ -2556,12 +2582,15 @@ fn abort_target_tap(catalog: &Catalog, network: &mut NetworkRuntime, input: &Inp
 
 impl crate::worker::Worker {
     pub(crate) fn migration_stream(&mut self, wire: &Request) -> Result<(Value, std::os::unix::net::UnixStream)> {
-        let StreamRequest { source: input, roots } = wire.payload()?;
+        let StreamRequest { source: input, roots, full_ram } = wire.payload()?;
         input.validate(&self.catalog, wire)?;
-        if input.import.is_some() || roots.len() > 128 || roots.iter().any(|id| !valid_id(id)) {
+        if input.import.is_some() || roots.len() > 128 || roots.iter().any(|id| !valid_id(id))
+            || full_ram && (input.ticket().mode != "live" || input.request.step != "hold_source")
+        {
             return Err(Fault::invalid("invalid source stream selection"));
         }
         let ticket = input.ticket();
+        let mut reader = None;
         let (cut, raw) = match (input.request.step.as_str(), ticket.mode.as_str()) {
             ("inspect_source", "live") => {
                 let cut = self.migration_template(&input)?;
@@ -2588,6 +2617,7 @@ impl crate::worker::Worker {
                     if details["cut_manifest_digest"] != hash {
                         return Err(fenced("Live stream differs from held cut"));
                     }
+                    reader = Some(held_ram_reader(&self.catalog, &self.boot, &record)?);
                     (cut, raw)
                 } else {
                     let request = input.native(input.endpoint().execution.clone(), json!({
@@ -2603,8 +2633,9 @@ impl crate::worker::Worker {
             _ => return Err(Fault::invalid("invalid source stream step")),
         };
         let hash = digest(&raw);
-        let reader = stream::open(&self.catalog, &self.objects, self.statepoints.directory(), cut, raw, &hash, &roots)?;
-        Ok((json!({"migration_id":ticket.id,"manifest_digest":hash}), reader))
+        let body = stream::open(&self.catalog, &self.objects, self.statepoints.directory(), cut, raw,
+            &hash, &roots, reader, full_ram)?;
+        Ok((json!({"migration_id":ticket.id,"manifest_digest":hash}), body))
     }
 
     fn release_source_pin(&mut self, input: &Input) -> Result<()> {
@@ -3161,6 +3192,34 @@ impl crate::worker::Worker {
     }
 }
 
+fn held_ram_reader(catalog: &Catalog, boot: &str, record: &Record) -> Result<ram::ReadRam> {
+    if catalog.exists("SELECT EXISTS(SELECT 1 FROM kernel_statepoint_checkpoints WHERE capture_id=?)",
+        [&record.point.capture_id])? {
+        let (proof, mut reader) = crate::kernel_mm_anchor::open_export(catalog, &record.operation_id, &record.point.capture_id)?;
+        if proof.layout_digest != record.point.source_ram_digest {
+            return Err(fenced("held Kernel CoW RAM differs from its capture"));
+        }
+        let mut written = 0;
+        return Ok(Box::new(move |offset, bytes| {
+            use std::io::{self, Read};
+            if offset != written {
+                return Err(io::Error::other("held Kernel CoW source requires full coverage"));
+            }
+            reader.read_exact(bytes)?;
+            written += bytes.len() as u64;
+            Ok(())
+        }));
+    }
+    let endpoint = NativeEndpoint::load(&catalog.db, &record.point.incarnation_id, boot)?;
+    let capture = crate::statepoint_capture::acquire(&endpoint, &record.export)?;
+    let execution = catalog.execution(&record.point.incarnation_id)?;
+    if crate::statepoint_store::Point::new(&execution, &record.export, &capture, record.point.disk_generations.clone()) != record.point {
+        return Err(fenced("held RAM descriptors differ from the original capture"));
+    }
+    let source = crate::statepoint_store::FlatRamMap::new(capture);
+    Ok(Box::new(move |offset, bytes| source.read_at(offset, bytes)))
+}
+
 pub(crate) fn consume_prewarm_budget(
     tx: &rusqlite::Transaction<'_>,
     operation: &str,
@@ -3417,6 +3476,7 @@ mod tests {
                 decision: None,
                 network: None,
                 boot_environment: None,
+                precopy_acked_round: 0,
             },
             ticket_digest: digest(b"matching controller ticket"),
             bundle_manifest: Value::Null,

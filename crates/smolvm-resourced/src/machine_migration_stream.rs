@@ -1,5 +1,5 @@
 //! Source half of the migration stream. All file authority stays in the Worker.
-use super::{backup_closure, fenced};
+use super::{backup_closure, fenced, ram};
 use crate::catalog::Catalog;
 use crate::ipc::{Fault, Result};
 use serde::Serialize;
@@ -14,8 +14,6 @@ struct Member {
     name: String,
     bytes: u64,
     digest: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    precopy_hash: Option<String>,
 }
 
 fn sparse_disk(out: &mut impl Write, mut file: impl Read, mut length: u64) -> io::Result<()> {
@@ -32,14 +30,13 @@ fn sparse_disk(out: &mut impl Write, mut file: impl Read, mut length: u64) -> io
 
 pub(crate) fn open(
     catalog: &Catalog, objects: &File, points: &Path, cut: backup_closure::Manifest,
-    raw: Vec<u8>, hash: &str, roots: &BTreeSet<String>,
+    raw: Vec<u8>, hash: &str, roots: &BTreeSet<String>, source_ram: Option<ram::ReadRam>, full_ram: bool,
 ) -> Result<UnixStream> {
     let io_fault = |e: io::Error| Fault::new("E_HOST_IO", e.to_string());
     let mut blocks = BTreeMap::new();
     let mut members = vec![Member { name: "closure.json".into(), bytes: raw.len() as u64,
-        digest: hash.into(), precopy_hash: None }];
+        digest: hash.into() }];
     for (name, bytes) in cut.members {
-        let mut precopy_hash = None;
         let digest = if let Some(id) = name.strip_prefix("blocks/").and_then(|n| n.strip_suffix("/data")) {
             if roots.contains(id) { continue; }
             let file = backup_closure::open_block_member(catalog, objects, id, cut.blocks.get(id))?;
@@ -50,19 +47,21 @@ pub(crate) fn open(
             cut.block_digests.get(id)
         } else {
             let asset = name.strip_prefix("statepoints/").and_then(|n| n.split_once('/'));
-            let Some((_, asset)) = asset.filter(|(rep, asset)| cut.captures.iter().any(|c| c.point.representation_id == *rep)
+            let Some(_) = asset.filter(|(rep, asset)| cut.captures.iter().any(|c| c.point.representation_id == *rep)
                 && crate::statepoint_store::is_transfer_asset(asset)) else {
                 return Err(fenced("file is outside this migration's StatePoint"));
             };
-            precopy_hash = asset.strip_prefix("objects/").filter(|h| cut.precopied.binary_search_by(|s| s.as_str().cmp(h)).is_ok())
-                .map(str::to_owned);
             cut.member_digests.get(&name)
         }.ok_or_else(|| fenced("migration member has no verified digest"))?;
-        members.push(Member { name, bytes, digest: digest.clone(), precopy_hash });
+        members.push(Member { name, bytes, digest: digest.clone() });
     }
     members.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let header = serde_json::to_vec(&members).map_err(|e| Fault::invalid(e.to_string()))?;
     if header.len() > 32 << 20 { return Err(Fault::invalid("migration header exceeds transfer limit")); }
+    if cut.ram.is_some() != source_ram.is_some() {
+        return Err(fenced("Live cut lost its held RAM descriptors"));
+    }
+    let final_ram = cut.ram.zip(source_ram);
     let points = File::open(points).map_err(io_fault)?;
     let (mut out, reader) = UnixStream::pair().map_err(io_fault)?;
     out.set_write_timeout(Some(std::time::Duration::from_secs(45))).map_err(io_fault)?;
@@ -70,7 +69,6 @@ pub(crate) fn open(
         out.write_all(&(header.len() as u32).to_be_bytes())?;
         out.write_all(&header)?;
         for member in members {
-            if member.precopy_hash.is_some() { continue; }
             if member.name == "closure.json" {
                 out.write_all(&raw)?;
             } else if let Some(disk) = blocks.remove(&member.name) {
@@ -82,6 +80,9 @@ pub(crate) fn open(
                     return Err(io::Error::other("StatePoint member length changed"));
                 }
             }
+        }
+        if let Some((cut, readable)) = final_ram {
+            ram::send(&mut out, &cut, full_ram || cut.base.is_none(), readable)?;
         }
         out.write_all(&[0xa5])
     };

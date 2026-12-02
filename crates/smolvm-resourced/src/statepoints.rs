@@ -277,15 +277,17 @@ impl StatePoints {
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let bundle = operation.bundle_digest;
         let commit_id = operation.operation_id;
-        let precopy_plan = self.precopy.take_verified_for_capture(
-            &source.incarnation_id,
-            source.execution_epoch,
-            capture.precopy_final.as_ref(),
-            &point.regions,
-        );
+        let output = if let Some(cut) = live_cut {
+            let size = point.memory_bytes().map_err(host_io)?;
+            let ram = self.precopy.take_verified_for_capture(
+                &cut.migration_id, &source.incarnation_id, source.execution_epoch, cut.acknowledged,
+                capture.precopy_final.as_ref(), &point.regions,
+            ).unwrap_or_else(|| crate::machine_migration::ram::Cut::full(size));
+            MemoryOutput::Live(cut, ram)
+        } else {
+            MemoryOutput::capture(local)
+        };
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
-            let precopy = precopy_plan.as_ref().map(|plan| (&capture, plan));
-            let output = MemoryOutput::capture(local, live_cut, precopy);
             statepoint_store::write_capture(
                 &directory, point, bundle, commit_id, &capture.checkpoint,
                 &mut statepoint_store::RamReader::new(&capture), opened, &verified_disks, mounts, output,
@@ -363,7 +365,13 @@ impl StatePoints {
             &record.point.disk_generations,
             &operation.bundle_digest,
         )?;
-        let (receipt, mut ram) = kernel_mm_anchor::open_export(catalog, &operation.operation_id, &export.capture_id)?;
+        let (receipt, mut ram): (_, Box<dyn std::io::Read + Send>) = if live_cut.is_some() {
+            let (receipt, _) = kernel_mm_anchor::acquire(catalog, &operation.operation_id, &export.capture_id)?;
+            (receipt, Box::new(std::io::empty()))
+        } else {
+            let (receipt, ram) = kernel_mm_anchor::open_export(catalog, &operation.operation_id, &export.capture_id)?;
+            (receipt, Box::new(ram))
+        };
         if receipt.layout_digest != record.point.source_ram_digest {
             return Err(integrity(io::Error::other("kernel CoW StatePoint layout changed")));
         }
@@ -371,8 +379,13 @@ impl StatePoints {
         let directory = self.directory.clone();
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
+        let output = if let Some(cut) = live_cut {
+            let size = point.memory_bytes().map_err(host_io)?;
+            MemoryOutput::Live(cut, crate::machine_migration::ram::Cut::full(size))
+        } else {
+            MemoryOutput::capture(local)
+        };
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
-            let output = MemoryOutput::capture(local, live_cut, None);
             statepoint_store::write_capture(
                 &directory, point, operation.bundle_digest, operation.operation_id,
                 &checkpoint, &mut ram, opened, &verified_disks, mounts, output,

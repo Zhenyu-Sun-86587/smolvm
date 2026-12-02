@@ -381,8 +381,8 @@ impl Plan {
         let capture = if let Some(migration) = &self.migration {
             let (verified, moved) = publish_capture(
                 &self.archive, &self.manifest, &migration.points,
-                |ram, destination| self.precopy.as_ref().ok_or_else(|| invalid("target RAM store is missing"))?
-                    .finish_ram(&migration.migration_id, ram, cancel, destination),
+                |bytes, destination| self.precopy.as_ref().ok_or_else(|| invalid("target RAM store is missing"))?
+                    .finish_ram(&migration.migration_id, &migration.cut_digest, bytes, destination),
             )?;
             point_moved = moved;
             self.manifest.captures[0].manifest_digest = verified;
@@ -782,7 +782,7 @@ impl Actor {
                 digest: identity(input),
                 bundle: bundle.to_owned(),
                 state: ReceiveState::Reading(Job::start("receive-migration", Duration::from_secs(3600), self.wake.clone(), move |cancel| {
-                    receive::receive_with_precopy(
+                    receive::receive(
                         &root,
                         socket,
                         &native_digest,
@@ -949,7 +949,7 @@ fn publish_capture(
     archive: &Archive,
     manifest: &Manifest,
     points: &Path,
-    ram: impl FnOnce(&smolvm_checkpoint::store::ChunkedFile, &Path) -> Result<()>,
+    ram: impl FnOnce(u64, &Path) -> Result<()>,
 ) -> Result<(String, bool)> {
     let item = &manifest.captures[0];
     let representation = &item.point.representation_id;
@@ -957,7 +957,7 @@ fn publish_capture(
     let destination = points.join(representation);
     let existing = destination.exists();
     let arriving = received.path().join("statepoints");
-    let (stored, memory, checkpoint) = received.live_image.as_ref()
+    let stored = received.live_image.as_ref()
         .ok_or_else(|| invalid("the verified incoming StatePoint is missing"))?;
     let closure_disks = manifest.block_digests.iter().map(|(id, digest)| {
         (id.as_str(), digest.as_str(), manifest.members[&format!("blocks/{id}/data")])
@@ -967,7 +967,7 @@ fn publish_capture(
     }
     let start = Instant::now();
     let local = statepoint_store::finish_migration_import(
-        points, &arriving, stored.clone(), (memory, checkpoint), ram,
+        points, &arriving, stored.clone(), ram,
     )?;
     eprintln!(
         "resourced statepoint incoming delta capture={} stage=import duration_us={} disk_bytes={} ram_bytes={} unix_ms={}",

@@ -12,7 +12,7 @@ use socket2::Socket;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 pub(crate) const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
@@ -71,13 +71,11 @@ pub(crate) struct PrecopyFinal {
     pub taint_reason: Option<String>,
     pub regions: Vec<PrecopyFinalRegion>,
     pub total_ram_bytes: u64,
-    pub chunk_size: usize,
-    pub total_chunks: usize,
     pub kvm_dirty_pages: u64,
     pub userspace_dirty_pages: u64,
     pub combined_dirty_pages: u64,
     pub repeated_dirty_pages: u64,
-    pub dirty_chunks: Vec<usize>,
+    pub page_ranges: Vec<[u64; 2]>,
     pub harvest_us: u64,
 }
 
@@ -248,22 +246,26 @@ pub(crate) fn host_io(error: io::Error) -> Fault {
 pub(crate) fn control_reply(mut stream: &UnixStream, command: &str) -> Result<Value> {
     writeln!(stream, "{command}").map_err(host_io)?;
     let mut header = Vec::new();
-    // Do not buffer bytes past the newline. A later recvmsg must own the
-    // ancillary descriptors associated with the bytes after the metadata.
-    for _ in 0..ipc::MAX_PACKET {
-        let mut byte = [0];
-        stream.read_exact(&mut byte).map_err(host_io)?;
-        if byte[0] == b'\n' {
-            if let Some(value) = header.strip_prefix(b"OK ") {
-                return serde_json::from_slice(value)
-                    .map_err(|_| Fault::invalid("malformed native capture receipt"));
-            }
-            return Err(Fault::new(
-                "E_CAPTURE_NOT_HELD",
-                String::from_utf8_lossy(&header).into_owned(),
-            ));
+    // Peek before consuming so recvmsg retains the first byte carrying SCM_RIGHTS.
+    let mut buf = [0u8; 8192];
+    while header.len() < ipc::MAX_PACKET {
+        let limit = buf.len().min(ipc::MAX_PACKET - header.len());
+        let n = unsafe { libc::recv(stream.as_raw_fd(), buf.as_mut_ptr().cast(), limit, libc::MSG_PEEK) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted { continue }
+            return Err(host_io(err));
         }
-        header.push(byte[0]);
+        if n == 0 { return Err(Fault::invalid("incomplete native capture receipt")); }
+        let line = buf[..n as usize].iter().position(|&byte| byte == b'\n');
+        let n = line.map_or(n as usize, |end| end + 1);
+        stream.read_exact(&mut buf[..n]).map_err(host_io)?;
+        header.extend_from_slice(&buf[..line.unwrap_or(n)]);
+        if line.is_some() {
+            let value = header.strip_prefix(b"OK ").ok_or_else(||
+                Fault::new("E_CAPTURE_NOT_HELD", String::from_utf8_lossy(&header)))?;
+            return serde_json::from_slice(value).map_err(|_| Fault::invalid("malformed native capture receipt"));
+        }
     }
     Err(Fault::invalid("oversized native capture receipt"))
 }
