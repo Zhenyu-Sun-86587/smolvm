@@ -1027,12 +1027,11 @@ impl Catalog {
              OR (? AND EXISTS (SELECT 1 FROM executions WHERE last_operation_id=? AND (? OR phase<>'exited')))
              OR (? AND EXISTS (SELECT 1 FROM network_tap_leases l JOIN network_attachments a USING(attachment_id) WHERE a.operation_id=? AND l.state<>'retired'))
              OR EXISTS (SELECT 1 FROM root_refs WHERE owner_kind='operation' AND owner_id=? AND state='active')
-             OR EXISTS (SELECT 1 FROM fd_transfers WHERE operation_id=? AND state='staging')
              OR EXISTS (SELECT 1 FROM fd_leases WHERE operation_id=? AND state='pending')
              OR EXISTS (SELECT 1 FROM managed_blocks WHERE operation_id=? AND backing_identity IS NULL)
              OR EXISTS (SELECT 1 FROM root_refs WHERE owner_kind='block_seal' AND owner_id=? AND state='active')
              OR EXISTS (SELECT 1 FROM writer_pivots WHERE operation_id=? AND state NOT IN ('complete','aborted'))",
-            params![id, abort, abort, id, !matches!(operation.kind.as_str(), "launch" | "restore_target"), abort, id, id, id, id, id, id, id], |r| r.get(0))?;
+            params![id, abort, abort, id, !matches!(operation.kind.as_str(), "launch" | "restore_target"), abort, id, id, id, id, id, id], |r| r.get(0))?;
         if occupied {
             return Err(conflict(
                 "E_OPERATION_HAS_EFFECTS",
@@ -1279,7 +1278,7 @@ impl Catalog {
             CASE WHEN k.resource_id IS NOT NULL THEN 'kernel_mm_anchor' ELSE r.kind END,
             CASE WHEN f.state='missing' THEN 'missing' ELSE r.state END,
             r.durability,r.immutable,r.descriptor_json,r.descriptor_digest,r.created_by_operation,r.revision,f.state
-            FROM resources r LEFT JOIN fd_transfers f ON f.resource_id=r.resource_id AND f.state!='staging'
+            FROM resources r LEFT JOIN fd_transfers f ON f.resource_id=r.resource_id
             LEFT JOIN kernel_mm_anchors k ON k.resource_id=r.resource_id
             WHERE r.resource_id=?", [id], |r| {
             let descriptor: String = r.get(5)?;
@@ -1415,7 +1414,7 @@ impl Catalog {
                UNION SELECT e.child_resource_id FROM resource_edges e JOIN closure c ON e.owner_resource_id=c.id)
              SELECT r.resource_id,CASE WHEN f.state='missing' THEN 'missing' ELSE r.state END
              FROM closure c JOIN resources r ON r.resource_id=c.id
-             LEFT JOIN fd_transfers f ON f.resource_id=r.resource_id AND f.state!='staging'
+             LEFT JOIN fd_transfers f ON f.resource_id=r.resource_id
              ORDER BY r.resource_id LIMIT 513")?;
         let rows = statement
             .query_map([identifier(kind)?, identifier(id)?], |r| {

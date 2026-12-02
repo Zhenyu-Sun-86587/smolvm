@@ -4,7 +4,6 @@ use crate::ipc::{valid_id, Fault, FdEntry, Request, Result, MAX_FDS};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -261,7 +260,7 @@ impl Escrow {
         let mut descriptor = capture.descriptor_json.clone();
         descriptor.sort_all_objects();
         let encoded = descriptor.to_string();
-        let digest = format!("sha256:{:x}", Sha256::digest(encoded.as_bytes()));
+        let digest = crate::ipc::sha256_digest(encoded.as_bytes());
         let backings = std::mem::take(&mut capture.backings);
         if self.parked_descriptors().saturating_add(backings.len()) > MAX_ESCROW_FDS {
             return Err(Fault::new(
@@ -269,10 +268,6 @@ impl Escrow {
                 "Worker RAM FD budget exhausted",
             ));
         }
-        let identities: Vec<_> = backings
-            .iter()
-            .map(|(id, b)| (id, b.device, b.inode, b.length))
-            .collect();
         let transfer = crate::managed::key(&op.operation_id, "transfer", 0);
         let tx = catalog.db.unchecked_transaction()?;
         let stored: Option<String> = tx
@@ -290,14 +285,13 @@ impl Escrow {
                 ))
             }
             Some(_) => {
-                for (index, batch) in identities.chunks(MAX_FDS).enumerate() {
-                    let previous:String=tx.query_row("SELECT identities_json FROM fd_transfer_batches WHERE transfer_id=? AND batch_index=?",rusqlite::params![transfer,index as i64],|r|r.get(0))?;
-                    if previous != json!(batch).to_string() {
-                        return Err(unavailable("the held capture returned different inodes"));
-                    }
+                let stored = catalog.backing_identities(resource)?;
+                if stored.len() != backings.len() || stored.is_empty() || backings.iter().any(|(id, b)| {
+                    stored.get(id) != Some(&(b.device, b.inode, b.length))
+                }) {
+                    return Err(unavailable("the held capture returned different inodes"));
                 }
-                tx.execute("UPDATE fd_transfers SET state='committed' WHERE transfer_id=? AND state IN ('missing','committed')",[&transfer])?;
-                tx.execute("UPDATE resources SET state='available' WHERE resource_id=? AND state IN ('unknown','available')",[resource])?;
+                crate::escrow_catalog::restore_missing(&tx, resource)?;
             }
             None => {
                 tx.execute(
@@ -311,12 +305,9 @@ impl Escrow {
                         digest
                     ],
                 )?;
-                for (index, batch) in identities.chunks(MAX_FDS).enumerate() {
-                    tx.execute(
-                        "INSERT INTO fd_transfer_batches VALUES(?,?,?)",
-                        rusqlite::params![transfer, index as i64, json!(batch).to_string()],
-                    )?;
-                }
+                let identities: Vec<_> = backings.iter().map(|(id, b)| (id, b.device, b.inode, b.length)).collect();
+                tx.execute("INSERT INTO fd_transfer_batches VALUES(?,0,?)",
+                    rusqlite::params![transfer, json!(identities).to_string()])?;
                 tx.execute(
                     "INSERT INTO resources VALUES(?,'descriptor','available','volatile',1,?,?,?,1)",
                     rusqlite::params![resource, encoded, digest, op.operation_id],

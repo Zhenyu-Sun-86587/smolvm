@@ -79,11 +79,16 @@ pub fn lose_missing_without_provider(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn restore_missing(db: &Connection, resource: &str) -> Result<()> {
+    if db.execute("UPDATE fd_transfers SET state='committed' WHERE resource_id=? AND state='missing'", [resource])? == 1
+        && db.execute("UPDATE resources SET state='available',revision=revision+1 WHERE resource_id=? AND state='lost'", [resource])? != 1
+    {
+        return Err(Fault::new("E_CATALOG", "generation resource changed during recovery"));
+    }
+    Ok(())
+}
+
 pub fn release_execution(db: &Connection, incarnation_id: &str) -> Result<()> {
-    db.execute(
-        "UPDATE fd_transfers SET state='aborted' WHERE incarnation_id=? AND state='staging'",
-        [incarnation_id],
-    )?;
     db.execute("UPDATE root_refs SET state='dropped',revision=revision+1 WHERE owner_kind='fd_lease' AND state='active'
         AND owner_id IN (SELECT lease_id FROM fd_leases WHERE incarnation_id=?)", [incarnation_id])?;
     db.execute(
@@ -227,23 +232,7 @@ impl Catalog {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let restored = tx.execute(
-            "UPDATE fd_transfers SET state='committed' WHERE resource_id=? AND state='missing'",
-            [resource],
-        )?;
-        if restored != 0 {
-            let changed = tx.execute(
-                "UPDATE resources SET state='available',revision=revision+1
-                WHERE resource_id=? AND state='lost'",
-                [resource],
-            )?;
-            if changed != 1 {
-                return Err(Fault::new(
-                    "E_CATALOG",
-                    "generation resource changed during recovery",
-                ));
-            }
-        }
+        restore_missing(&tx, resource)?;
         if let Some(lease) = lease {
             let attached = tx.execute(
                 "UPDATE fd_leases SET state='attached',revision=revision+1,delivered=?
