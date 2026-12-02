@@ -14,6 +14,7 @@ const LIMIT: &str = "1000 80000";
 pub(super) struct Meter {
     pub path: PathBuf,
     pid: Option<String>,
+    last_throttled: u64,
 }
 
 impl Meter {
@@ -26,7 +27,8 @@ impl Meter {
             .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::other("invalid ksmd PID"))?
             .to_owned();
-        let tid = pid.parse::<libc::pid_t>()
+        let tid = pid
+            .parse::<libc::pid_t>()
             .map_err(|_| io::Error::other("invalid ksmd PID"))?;
         // Realtime and deadline threads are outside fair-class CPU bandwidth.
         // Preserve the host's scheduling policy and decline an unbounded scan.
@@ -50,7 +52,7 @@ impl Meter {
         if !fresh && fs::read_to_string(group.join("cpu.max"))?.trim() != LIMIT {
             return Err(io::Error::other("ksmd CPU cgroup is already owned"));
         }
-        let attach = || -> io::Result<()> {
+        let attach = || -> io::Result<u64> {
             let members = fs::read_to_string(group.join("cgroup.procs"))?;
             if members.split_whitespace().any(|member| member != pid) {
                 return Err(io::Error::other("ksmd CPU cgroup has foreign tasks"));
@@ -68,25 +70,49 @@ impl Meter {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
+            let throttled = throttled_periods(&group.join("cpu.stat"))?;
             fs::write(group.join("cgroup.procs"), &pid)?;
-            Ok(())
+            Ok(throttled)
         };
-        if let Err(err) = attach() {
+        let last_throttled = attach().inspect_err(|_| {
             if fresh {
-                let _ = fs::remove_dir(group);
+                let _ = fs::remove_dir(&group);
             }
-            return Err(err);
-        }
+        })?;
         Ok(Self {
             path,
             pid: Some(pid),
+            last_throttled,
         })
+    }
+
+    pub(super) fn new_throttles(&mut self) -> io::Result<u64> {
+        let stat = if self.pid.is_some() {
+            Path::new(ROOT).join(GROUP).join("cpu.stat")
+        } else {
+            self.path.with_extension("stat")
+        };
+        let current = throttled_periods(&stat)?;
+        let delta = current.saturating_sub(self.last_throttled);
+        self.last_throttled = current;
+        Ok(delta)
     }
 
     #[cfg(test)]
     pub(super) fn simulated(path: PathBuf) -> Self {
-        Self { path, pid: None }
+        Self {
+            path,
+            pid: None,
+            last_throttled: 0,
+        }
     }
+}
+
+fn throttled_periods(path: &Path) -> io::Result<u64> {
+    fs::read_to_string(path)?
+        .lines()
+        .find_map(|line| line.strip_prefix("nr_throttled ")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("missing ksmd CFS throttle accounting"))
 }
 
 pub(super) fn release_stopped() -> io::Result<()> {

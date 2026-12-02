@@ -146,7 +146,8 @@ machine cannot enroll. The Worker reports `ksm` in Health and worker budget
 pressure, including the current scan batch size. Sustained utilization of 65%
 for ten seconds starts a scan at 512 pages per 100 ms. A one-second sample at
 or above 2% of one core halves the batch down to 64 pages. Five samples below
-0.75% allow doubling up to 1,000 pages. At the floor, a 4% reading pauses the
+0.75% allow doubling up to 1,000 pages. While pages are merging, two or more
+scheduler throttles per second also halve the batch. At the floor, a 4% reading pauses the
 scanner. The Worker also installs a 1 ms fair-scheduler quota per 80 ms with
 zero burst credit. It leaves scanning idle if it cannot bound the kernel thread.
 Utilization below 55% for 15 seconds pauses it. Acute pressure, missing

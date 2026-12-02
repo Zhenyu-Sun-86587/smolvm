@@ -148,6 +148,7 @@ pub(in crate::lifecycle_controller) struct Controller {
     run_path: Option<PathBuf>,
     pages: u64,
     low_cpu_samples: u8,
+    previous_sharing: u64,
 }
 
 impl Controller {
@@ -217,9 +218,18 @@ impl Controller {
                 *start = now;
                 *before = current;
                 let mut next = self.pages;
-                // Back off at 2% of one CPU, leaving headroom for long KVM invalidations. A
-                // 4% reading pauses the scan and requires fresh pressure dwell.
-                if ns_per_ms >= 20_000 {
+                // Accounted CPU can look cheap while CFS is throttling a merge
+                // batch. Reduce work per wakeup before more KVM invalidations.
+                let (Ok(throttles), Some(sharing)) =
+                    (pid.new_throttles(), usage(&path.join("pages_sharing")))
+                else {
+                    self.stop(path)?;
+                    return Ok("cpu_guard");
+                };
+                let busy_merge = sharing > self.previous_sharing
+                    && u128::from(throttles) * 1000 >= 2 * elapsed as u128;
+                self.previous_sharing = sharing;
+                if ns_per_ms >= 20_000 || busy_merge {
                     self.low_cpu_samples = 0;
                     if self.pages == MIN_PAGES && ns_per_ms >= 40_000 {
                         self.stop(path)?;
@@ -261,6 +271,8 @@ impl Controller {
             fs::write(path.join("pages_to_scan"), INITIAL_PAGES.to_string())?;
             self.pages = INITIAL_PAGES;
             self.low_cpu_samples = 0;
+            self.previous_sharing = usage(&path.join("pages_sharing"))
+                .ok_or_else(|| io::Error::other("missing KSM sharing counter"))?;
             if path.join("smart_scan").exists() {
                 fs::write(path.join("smart_scan"), "1")?;
             }
@@ -500,6 +512,7 @@ mod tests {
             ("run", "0"),
             ("smart_scan", "0"),
             ("cpu", "0 0 0"),
+            ("cpu.stat", "nr_throttled 0"),
             ("advisor_mode", "[none] scan-time"),
             ("pages_to_scan", "100"),
             ("sleep_millisecs", "20"),
@@ -637,6 +650,32 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(usage(&p.join("run")), Some(0));
+    }
+
+    #[test]
+    fn throttled_merges_back_off_even_when_charged_cpu_is_low() {
+        let tmp = fixture();
+        let path = tmp.path();
+        let mut ctl = Controller::default();
+        for sec in 0..=10 {
+            ctl.update(path, sec * 1000, Some(70), 100, false, true, || {
+                Ok(cpu::Meter::simulated(path.join("cpu")))
+            })
+            .unwrap();
+        }
+        fs::write(path.join("cpu.stat"), "nr_throttled 3").unwrap();
+        fs::write(path.join("pages_sharing"), "15").unwrap();
+        ctl.update(path, 11_000, Some(70), 100, false, true, || unreachable!())
+            .unwrap();
+        assert_eq!(usage(&path.join("pages_to_scan")), Some(INITIAL_PAGES / 2));
+        assert_eq!(usage(&path.join("run")), Some(1));
+        fs::remove_file(path.join("cpu.stat")).unwrap();
+        assert_eq!(
+            ctl.update(path, 12_000, Some(70), 100, false, true, || unreachable!())
+                .unwrap(),
+            "cpu_guard"
+        );
+        assert_eq!(usage(&path.join("run")), Some(0));
     }
 
     #[test]
