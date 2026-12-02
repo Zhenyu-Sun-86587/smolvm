@@ -69,7 +69,7 @@ static INSTALLATION: std::sync::Mutex<Option<Installation>> = std::sync::Mutex::
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn worker_available(bundle: &str) -> bool {
-    use std::os::fd::AsRawFd;
+    use crate::kernel_mm_anchor_process::{verified_assets, with_verified_vmm};
     use std::path::Path;
     if !Path::new("/sys/kernel/smolvm_cow/abi").exists() {
         return false;
@@ -78,22 +78,12 @@ pub(crate) fn worker_available(bundle: &str) -> bool {
     if let Some(installation) = cache.as_ref() {
         return installation.bundle == bundle;
     }
-    let Ok((executable, assets)) = crate::kernel_mm_anchor_process::verified_assets(bundle, None) else {
-        return false;
-    };
-    let fd_path = |fd| format!("/proc/self/fd/{fd}");
-    // Both libraries were measured and their read-only file descriptions stay
-    // open for the lifetime of this installed Worker.
-    let supported = unsafe {
-        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
-        (|| -> Option<bool> {
-            let _firmware = Library::open(Some(fd_path(assets[0].as_raw_fd())), RTLD_GLOBAL | RTLD_LAZY).ok()?;
-            let library = Library::open(Some(fd_path(assets[1].as_raw_fd())), RTLD_LAZY).ok()?;
-            let has = |symbol: &[u8]| library.get::<*const libc::c_void>(symbol).is_ok();
-            let probe = library.get::<unsafe extern "C" fn() -> i32>(b"krun_probe_worker_kernel_cow_v1\0").ok()?;
-            Some(runtime_symbols_available(has, has) && probe() == 0)
-        })()
-    } == Some(true);
+    let Ok((executable, assets)) = verified_assets(bundle, None) else { return false };
+    let supported = with_verified_vmm(&assets, |library| unsafe {
+        let has = |symbol: &[u8]| library.get::<*const libc::c_void>(symbol).is_ok();
+        let probe = library.get::<unsafe extern "C" fn() -> i32>(b"krun_probe_worker_kernel_cow_v1\0").ok()?;
+        Some(runtime_symbols_available(has, has) && probe() == 0)
+    }) == Some(true);
     if supported {
         *cache = Some(Installation { bundle: bundle.to_owned(), executable, assets });
     }

@@ -119,6 +119,8 @@ pub(crate) struct Inventory {
     #[serde(default)]
     pub target_event_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amd_migration_cpu: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_precopy_dirty_epoch_v1: Option<PrecopyCoverage>,
     #[serde(default)]
     pub ram_regions: Vec<VmmPrecopyRegion>,
