@@ -26,6 +26,15 @@ impl Meter {
             .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::other("invalid ksmd PID"))?
             .to_owned();
+        let tid = pid.parse::<libc::pid_t>()
+            .map_err(|_| io::Error::other("invalid ksmd PID"))?;
+        // Realtime and deadline threads are outside fair-class CPU bandwidth.
+        // Preserve the host's scheduling policy and decline an unbounded scan.
+        match unsafe { libc::sched_getscheduler(tid) } {
+            libc::SCHED_OTHER | libc::SCHED_BATCH | libc::SCHED_IDLE => {}
+            -1 => return Err(io::Error::last_os_error()),
+            _ => return Err(io::Error::other("ksmd is outside the fair scheduler")),
+        }
         let parent = fs::read_to_string(task.join("cgroup"))?;
         if parent.trim() != "0::/" && parent.trim() != format!("0::/{GROUP}") {
             return Err(io::Error::other("ksmd belongs to an external cgroup"));
@@ -51,6 +60,13 @@ impl Meter {
             }
             if fs::read_to_string(group.join("cpu.max"))?.trim() != LIMIT {
                 return Err(io::Error::other("ksmd CPU limit was not installed"));
+            }
+            match fs::read_to_string(group.join("cpu.max.burst")) {
+                Ok(value) if value.trim() != "0" => {
+                    return Err(io::Error::other("ksmd CPU group allows burst credit"));
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
             }
             fs::write(group.join("cgroup.procs"), &pid)?;
             Ok(())
