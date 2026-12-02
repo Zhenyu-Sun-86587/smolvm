@@ -635,9 +635,6 @@ fn publish(
                 "capture_id":capture.point.capture_id, "manifest_digest":capture.manifest_digest, "disks":disks,
             }).to_string()],
         )?;
-        // The captured frame is a migration staging root, owned by this attempt.
-        tx.execute("DELETE FROM root_refs WHERE owner_kind='backup_import' AND owner_id=? AND resource_id=?",
-            params![manifest.backup_id,capture.point.representation_id])?;
         bulk_work::hold_immutable(
             &tx,
             KIND,

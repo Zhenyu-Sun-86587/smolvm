@@ -258,10 +258,6 @@ pub(crate) fn capture(tx: &Transaction<'_>, manifest: &Manifest, item: &Capture)
         )?;
     }
     tx.execute(
-        "INSERT INTO root_refs VALUES('backup_import',?,?,'active',1,?)",
-        params![manifest.backup_id, point.representation_id, item.commit_id],
-    )?;
-    tx.execute(
         "INSERT INTO native_backup_imports VALUES(?,?,?,?)",
         params![
             point.capture_id,
@@ -382,6 +378,10 @@ pub(crate) fn catalog(
     }
     for item in &manifest.captures {
         capture(&tx, manifest, item)?;
+        tx.execute(
+            "INSERT INTO root_refs VALUES('backup_import',?,?,'active',1,?)",
+            params![manifest.backup_id, item.point.representation_id, item.commit_id],
+        )?;
     }
     tx.commit()?;
     catalog

@@ -303,7 +303,7 @@ impl TargetPrecopyStore {
         compressed_digest: &str,
         max_uncompressed: usize,
         indices: &[usize],
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if !valid_id(migration_id) || !valid_chunk_hash(hash) || !valid_digest(compressed_digest) {
             return Err(precopy_invalid("invalid precopy chunk scope or digest"));
         }
@@ -318,7 +318,7 @@ impl TargetPrecopyStore {
         self.store_online(migration_id, indices, Some(&raw))
     }
 
-    fn store_online(&self, migration: &str, indices: &[usize], raw: Option<&[u8]>) -> Result<bool> {
+    fn store_online(&self, migration: &str, indices: &[usize], raw: Option<&[u8]>) -> Result<()> {
         self.with_ram(migration, |ram| {
             if indices.is_empty() || indices.iter().any(|&slot| ram.chunk_len(slot).is_none_or(|len|
                 raw.is_some_and(|bytes| bytes.len() != len))) {
@@ -328,7 +328,7 @@ impl TargetPrecopyStore {
                 ram.write(slot as u64 * CHUNK_SIZE as u64, ram.chunk_len(slot).unwrap(), raw)?;
                 ram.covered[slot] = true;
             }
-            Ok(true)
+            Ok(())
         })
     }
 
@@ -781,7 +781,7 @@ impl crate::worker::Worker {
             return Err(precopy_invalid("invalid precopy coverage"));
         }
         let verify_start = Instant::now();
-        let (mut wire_bytes, mut bytes_stored, mut chunks_stored) = (0u64, 0u64, 0usize);
+        let mut wire_bytes = 0;
         let mut indices = BTreeSet::new();
         for &slot in &header.zero_indices {
             if slot >= header.total_chunks || !indices.insert(slot) {
@@ -801,11 +801,8 @@ impl crate::worker::Worker {
             compressed.resize(chunk.compressed_bytes as usize, 0);
             stream.read_exact(&mut compressed).map_err(precopy_invalid)?;
             wire_bytes += chunk.compressed_bytes;
-            if !header.tainted && self.precopy_target.store_verified(&ticket.id, &chunk.hash,
-                &compressed, &chunk.compressed_digest, chunk.uncompressed_bytes, &chunk.indices)? {
-                bytes_stored += chunk.compressed_bytes;
-                chunks_stored += 1;
-            }
+            self.precopy_target.store_verified(&ticket.id, &chunk.hash, &compressed,
+                &chunk.compressed_digest, chunk.uncompressed_bytes, &chunk.indices)?;
         }
         let mut end = [0u8; 1];
         stream.read_exact(&mut end).map_err(precopy_invalid)?;
@@ -821,12 +818,11 @@ impl crate::worker::Worker {
         }
         let verify_us = verify_start.elapsed().as_micros() as u64;
         eprintln!(
-            "resourced precopy target migration={} round={} tainted={} chunks={} stored={} wire_bytes={} verify_us={}",
+            "resourced precopy target migration={} round={} tainted={} chunks={} wire_bytes={} verify_us={}",
             ticket.id,
             header.round,
             header.tainted,
             header.chunks.len(),
-            chunks_stored,
             wire_bytes,
             verify_us,
         );
@@ -846,8 +842,8 @@ impl crate::worker::Worker {
             "zero_chunks_count": header.zero_chunks_count,
             "wire_chunks": header.chunks.len(),
             "wire_bytes": wire_bytes,
-            "chunks_stored": chunks_stored,
-            "bytes_stored": bytes_stored,
+            "chunks_stored": header.chunks.len(),
+            "bytes_stored": wire_bytes,
             "harvest_us": header.harvest_us,
             "read_us": header.read_us,
             "arm_ioctl_us": header.arm_ioctl_us,
@@ -902,7 +898,7 @@ mod tests {
         assert!(store.store_verified("mig-1", &hash, &compressed, &wrong_digest, CHUNK_SIZE, &[1]).is_err());
         assert!(store.store_verified("mig-1", &"0".repeat(64), &compressed, &comp_digest, CHUNK_SIZE, &[1]).is_err());
         assert!(store.store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[2]).is_err());
-        assert!(store.store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[1]).unwrap());
+        store.store_verified("mig-1", &hash, &compressed, &comp_digest, CHUNK_SIZE, &[1]).unwrap();
         let mut received = vec![0; CHUNK_SIZE];
         File::open(&ram).unwrap().read_exact_at(&mut received, CHUNK_SIZE as u64).unwrap();
         assert_eq!(received, raw);
