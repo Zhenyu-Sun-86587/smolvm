@@ -1,0 +1,601 @@
+//! One controller per host KSM pool. A flock on the sysfs directory prevents
+//! competing Workers from reprogramming it. run=0 retains merged pages.
+use super::{usage, Level};
+use rusqlite::Connection;
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+const SYS: &str = "/sys/kernel/mm/ksm";
+const START_MS: i64 = 10_000;
+const STOP_MS: i64 = 15_000;
+
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct Stats {
+    ksm_active: bool,
+    pages_sharing: Option<u64>,
+    pages_shared: Option<u64>,
+    pages_unshared: Option<u64>,
+    full_scans: Option<u64>,
+    ksm_status: String,
+}
+
+impl Stats {
+    pub(crate) fn read(path: &Path, status: String) -> Self {
+        Self {
+            ksm_active: usage(&path.join("run")) == Some(1),
+            pages_sharing: usage(&path.join("pages_sharing")),
+            pages_shared: usage(&path.join("pages_shared")),
+            pages_unshared: usage(&path.join("pages_unshared")),
+            full_scans: usage(&path.join("full_scans")),
+            ksm_status: status,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Dwell {
+    since: Option<i64>,
+    last: Option<i64>,
+}
+
+impl Dwell {
+    fn desired(
+        &mut self,
+        now: i64,
+        active: bool,
+        used: Option<u64>,
+        budget: u64,
+        acute: bool,
+    ) -> bool {
+        // An interruption in sampling cannot count as sustained pressure.
+        if self
+            .last
+            .is_some_and(|last| !(0..=3000).contains(&(now - last)))
+        {
+            self.since = None;
+        }
+        self.last = Some(now);
+        let Some(used) = used.filter(|_| budget != 0 && !acute) else {
+            self.since = None;
+            return false;
+        };
+        let percent = u128::from(used) * 100;
+        let transition = if active {
+            percent < u128::from(budget) * 55
+        } else {
+            percent >= u128::from(budget) * 65
+        };
+        if !transition {
+            self.since = None;
+            return active;
+        }
+        let since = self.since.get_or_insert(now);
+        if now - *since >= if active { STOP_MS } else { START_MS } {
+            self.since = None;
+            return !active;
+        }
+        active
+    }
+}
+
+/// Only accept the kernel thread. A process can freely set its comm to ksmd.
+fn find_ksmd() -> io::Result<PathBuf> {
+    for entry in fs::read_dir("/proc")?.flatten() {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            continue;
+        }
+        let stat = entry.path().join("stat");
+        let Ok(text) = fs::read_to_string(&stat) else {
+            continue;
+        };
+        if let Some((_, rest)) = text.split_once(" (ksmd) ") {
+            let flags = rest
+                .split_whitespace()
+                .nth(6)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            if flags & 0x0020_0000 != 0 {
+                let schedstat = entry.path().join("schedstat");
+                return Ok(if schedstat.is_file() { schedstat } else { stat });
+            }
+        }
+    }
+    Err(io::Error::other("ksmd kernel thread is unavailable"))
+}
+
+fn runtime_ns(path: &Path) -> io::Result<u64> {
+    let text = fs::read_to_string(path)?;
+    if path.file_name().is_some_and(|name| name == "stat") {
+        let (_, fields) = text
+            .split_once(" (ksmd) ")
+            .ok_or_else(|| io::Error::other("ksmd identity changed"))?;
+        let mut ticks = fields
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .map(str::parse::<u64>);
+        if let (Some(Ok(user)), Some(Ok(system))) = (ticks.next(), ticks.next()) {
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            if hz > 0 {
+                return Ok(
+                    ((u128::from(user) + u128::from(system)) * 1_000_000_000 / hz as u128) as u64,
+                );
+            }
+        }
+        return Err(io::Error::other("invalid ksmd CPU accounting"));
+    }
+    text.split_whitespace()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::other("missing ksmd runtime"))
+}
+
+#[derive(Default)]
+pub(in crate::lifecycle_controller) struct Controller {
+    dwell: Dwell,
+    lease: Option<File>,
+    cpu: Option<(PathBuf, i64, u64)>,
+    run_path: Option<PathBuf>,
+}
+
+impl Controller {
+    fn take_control(&mut self, path: &Path) -> io::Result<()> {
+        if self.lease.is_none() {
+            let file = File::open(path)?;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.lease = Some(file);
+            self.run_path = Some(path.join("run"));
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, path: &Path) -> io::Result<()> {
+        // Clear tracking only after the kernel acknowledges our request.
+        fs::write(path.join("run"), "0")?;
+        self.cpu = None;
+        self.dwell.since = None;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        path: &Path,
+        now: i64,
+        used: Option<u64>,
+        budget: u64,
+        acute: bool,
+        eligible: bool,
+        cpu_path: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<&'static str> {
+        self.take_control(path)?;
+        let run = fs::read_to_string(path.join("run"))?;
+        let active = match run.trim() {
+            "0" => false,
+            "1" => true,
+            _ => {
+                return Err(io::Error::other(
+                    "ksmd is unmerging or has an unknown run state",
+                ))
+            }
+        };
+        // A restarted controller reconciles a leftover scan before rearming.
+        if active && self.cpu.is_none() {
+            self.stop(path)?;
+            return Ok("idle");
+        }
+        if !active {
+            self.cpu = None;
+        }
+        if let Some((pid, start, before)) = &mut self.cpu {
+            let current = runtime_ns(pid);
+            let elapsed = now.saturating_sub(*start);
+            // 40,000 ns of CPU / ms of wall time == 4% of one logical CPU.
+            // Leave a margin below the 5% target and require fresh dwell on a trip.
+            if current.is_err()
+                || (elapsed >= 1000
+                    && current
+                        .as_ref()
+                        .is_ok_and(|ns| ns.saturating_sub(*before) >= elapsed as u64 * 40_000))
+            {
+                self.stop(path)?;
+                return Ok("cpu_guard");
+            }
+            if elapsed >= 1000 {
+                *start = now;
+                *before = current?;
+            }
+        }
+        let desired = self
+            .dwell
+            .desired(now, active, used, budget, acute || !eligible);
+        if desired && !active {
+            // Obtain accounting before starting. Never run an unmetered scan.
+            let cpu = cpu_path()?;
+            let baseline = runtime_ns(&cpu)?;
+            if path.join("advisor_mode").exists() {
+                let mode = fs::read_to_string(path.join("advisor_mode"))?;
+                if mode.trim() != "none" && !mode.split_whitespace().any(|m| m == "[none]") {
+                    return Err(io::Error::other("external KSM scan advisor is enabled"));
+                }
+            }
+            fs::write(path.join("sleep_millisecs"), "250")?;
+            fs::write(path.join("pages_to_scan"), "32")?;
+            if path.join("smart_scan").exists() {
+                fs::write(path.join("smart_scan"), "1")?;
+            }
+            fs::write(path.join("run"), "1")?;
+            self.cpu = Some((cpu, now, baseline));
+        } else if !desired && active {
+            self.stop(path)?;
+        }
+        Ok(if desired {
+            "scanning"
+        } else if acute {
+            "acute_pressure"
+        } else if !eligible {
+            "no_trusted_vms"
+        } else {
+            "idle"
+        })
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if self.cpu.is_some() {
+            if let Some(path) = &self.run_path {
+                let _ = fs::write(path, "0");
+            }
+        }
+    }
+}
+
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+struct Input {
+    now: i64,
+    used: Option<u64>,
+    budget: u64,
+    acute: bool,
+    eligible: bool,
+}
+
+#[derive(Default)]
+pub(in crate::lifecycle_controller) struct Monitor {
+    sender: Option<mpsc::Sender<Input>>,
+    thread: Option<thread::JoinHandle<()>>,
+    stats: Arc<Mutex<Stats>>,
+    last: Option<(i64, bool)>,
+}
+
+impl Monitor {
+    fn start(&mut self, path: &Path) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel::<Input>();
+        let stats = self.stats.clone();
+        let path = path.to_owned();
+        let task = thread::Builder::new()
+            .name("bounded-ksm".into())
+            .spawn(move || {
+                let mut controller = Controller::default();
+                loop {
+                    let input = match rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(input) => input,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Pressure telemetry stalled. Pause even if the Worker
+                            // is busy with a long storage or lifecycle operation.
+                            controller.dwell = Dwell::default();
+                            if controller.cpu.is_some() {
+                                let stopped = controller.stop(&path);
+                                let status = stopped
+                                    .map_or_else(|e| e.to_string(), |_| "stale_pressure".into());
+                                *stats.lock().unwrap() = Stats::read(&path, status);
+                            }
+                            continue;
+                        }
+                    };
+                    let mut latest = input;
+                    // Prioritize any queued acute sample before a fresh dwell.
+                    let mut acute = input.acute;
+                    for next in rx.try_iter() {
+                        acute |= next.acute;
+                        latest = next;
+                    }
+                    let status = controller
+                        .update(
+                            &path,
+                            latest.now,
+                            latest.used,
+                            latest.budget,
+                            acute,
+                            latest.eligible,
+                            find_ksmd,
+                        )
+                        .map_or_else(|e| e.to_string(), str::to_owned);
+                    let next = Stats::read(&path, status);
+                    let mut previous = stats.lock().unwrap();
+                    if previous.ksm_status != next.ksm_status {
+                        eprintln!("Worker KSM: {}", next.ksm_status);
+                    }
+                    *previous = next;
+                }
+            })?;
+        self.thread = Some(task);
+        self.sender = Some(tx);
+        Ok(())
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        db: &Connection,
+        now: i64,
+        used: Option<u64>,
+        budget: u64,
+        level: Level,
+    ) -> Stats {
+        let acute = level >= Level::High;
+        if self
+            .last
+            .is_some_and(|(t, old)| now - t < 1000 && acute == old)
+        {
+            return self.stats.lock().unwrap().clone();
+        }
+        self.last = Some((now, acute));
+        let path = Path::new(SYS);
+        let serve = match crate::trusted_memory::domain() {
+            Ok(Some(id)) => id,
+            other => {
+                let status = other.err().unwrap_or_else(|| "disabled".into());
+                let mut stats = self.stats.lock().unwrap();
+                *stats = Stats::read(path, status);
+                return stats.clone();
+            }
+        };
+        let eligible = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN managed_launches m USING(incarnation_id)
+             WHERE e.phase='registered' AND m.serve_instance=? AND json_extract(m.spec_json,'$.trusted_memory_merge')=1
+             AND json_extract(m.spec_json,'$.memory_fork_profile') IS NULL)", [serve], |r| r.get(0));
+        if self.sender.is_none() {
+            if let Err(e) = self.start(path) {
+                return Stats::read(path, e.to_string());
+            }
+        }
+        if let Some(tx) = &self.sender {
+            let input = Input {
+                now,
+                used,
+                budget,
+                acute,
+                eligible: eligible.as_ref().copied().unwrap_or(false),
+            };
+            if tx.send(input).is_err() {
+                self.sender = None;
+            }
+        }
+        let mut stats = self.stats.lock().unwrap().clone();
+        if let Err(e) = eligible {
+            stats.ksm_status = format!("KSM enrollment query: {e}");
+        }
+        stats
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Functional gate for an isolated Linux boot. It exercises real KSM
+    /// and never changes a development host's global KSM configuration.
+    #[test]
+    #[ignore = "requires a disposable boot with smolvm.test_ksm=1"]
+    fn disposable_kernel_merges_and_stops_with_sharing_intact() {
+        assert!(fs::read_to_string("/proc/cmdline")
+            .unwrap()
+            .split_whitespace()
+            .any(|arg| arg == "smolvm.test_ksm=1"));
+        let sys = Path::new(SYS);
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let len = page * 32;
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        // Nonzero private pages distinguish sharing from the global zero page.
+        unsafe { memory.cast::<u8>().write_bytes(0x53, len) };
+        assert_eq!(
+            unsafe { libc::madvise(memory, len, libc::MADV_MERGEABLE) },
+            0
+        );
+        let mut ctl = Controller::default();
+        let start = std::time::Instant::now();
+        let now = || start.elapsed().as_millis() as i64;
+        let tick = Duration::from_millis(250);
+        while usage(&sys.join("pages_sharing")).unwrap() == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "ksmd never shared an enrolled page"
+            );
+            ctl.update(sys, now(), Some(70), 100, false, true, find_ksmd)
+                .unwrap();
+            thread::sleep(tick);
+        }
+        assert_eq!(usage(&sys.join("run")), Some(1));
+        while usage(&sys.join("run")) == Some(1) {
+            ctl.update(sys, now(), Some(40), 100, false, true, find_ksmd)
+                .unwrap();
+            assert!(start.elapsed() < Duration::from_secs(85));
+            thread::sleep(tick);
+        }
+        assert!(usage(&sys.join("pages_sharing")).unwrap() > 0);
+        unsafe {
+            memory.cast::<u8>().write_volatile(0x71);
+            assert_eq!(memory.cast::<u8>().add(page).read_volatile(), 0x53);
+            assert_eq!(libc::munmap(memory, len), 0);
+        }
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("run", "0"),
+            ("smart_scan", "0"),
+            ("cpu", "0 0 0"),
+            ("advisor_mode", "[none] scan-time"),
+            ("pages_to_scan", "100"),
+            ("sleep_millisecs", "20"),
+            ("pages_sharing", "7"),
+            ("pages_shared", "2"),
+            ("pages_unshared", "3"),
+            ("full_scans", "4"),
+        ] {
+            fs::write(tmp.path().join(name), value).unwrap();
+        }
+        tmp
+    }
+
+    #[test]
+    fn sustained_high_then_low_preserves_pages_and_uses_bounded_scan() {
+        let tmp = fixture();
+        let path = tmp.path();
+        let mut ctrl = Controller::default();
+        for sec in 0..10 {
+            assert_eq!(
+                ctrl.update(path, sec * 1000, Some(65), 100, false, true, || Ok(
+                    path.join("cpu")
+                ))
+                .unwrap(),
+                "idle"
+            );
+        }
+        assert_eq!(
+            ctrl.update(path, 10_000, Some(65), 100, false, true, || Ok(
+                path.join("cpu")
+            ))
+            .unwrap(),
+            "scanning"
+        );
+        assert_eq!(usage(&path.join("pages_to_scan")), Some(32));
+        assert_eq!(usage(&path.join("sleep_millisecs")), Some(250));
+        assert_eq!(usage(&path.join("smart_scan")), Some(1));
+        for sec in 11..=25 {
+            ctrl.update(
+                path,
+                sec * 1000,
+                Some(54),
+                100,
+                false,
+                true,
+                || unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(usage(&path.join("run")), Some(1));
+        }
+        ctrl.update(path, 26_000, Some(54), 100, false, true, || unreachable!())
+            .unwrap();
+        let stats = Stats::read(path, String::new());
+        assert!(!stats.ksm_active);
+        assert_eq!(stats.pages_sharing, Some(7));
+        assert_eq!(stats.full_scans, Some(4));
+    }
+
+    #[test]
+    fn gap_acute_or_loss_of_eligibility_resets_dwell_and_cpu_guard_trips() {
+        let mut state = Dwell::default();
+        assert!(!state.desired(0, false, Some(70), 100, false));
+        assert!(!state.desired(11_000, false, Some(70), 100, false));
+        let tmp = fixture();
+        let path = tmp.path();
+        fs::remove_file(path.join("smart_scan")).unwrap();
+        for (acute, eligible, cpu, reason) in [
+            (true, true, 0, "acute_pressure"),
+            (false, false, 0, "no_trusted_vms"),
+            (false, true, 50_000_000, "cpu_guard"),
+        ] {
+            let mut ctrl = Controller::default();
+            fs::write(path.join("cpu"), "0").unwrap();
+            for sec in 0..=10 {
+                ctrl.update(path, sec * 1000, Some(70), 100, false, true, || {
+                    Ok(path.join("cpu"))
+                })
+                .unwrap();
+            }
+            assert_eq!(usage(&path.join("run")), Some(1));
+            fs::write(path.join("cpu"), cpu.to_string()).unwrap();
+            assert_eq!(
+                ctrl.update(
+                    path,
+                    11_000,
+                    Some(70),
+                    100,
+                    acute,
+                    eligible,
+                    || unreachable!()
+                )
+                .unwrap(),
+                reason
+            );
+            assert_eq!(usage(&path.join("run")), Some(0));
+        }
+    }
+
+    #[test]
+    fn missing_or_unwritable_controls_never_enable_scan() {
+        let tmp = fixture();
+        let p = tmp.path();
+        let mut ctrl = Controller::default();
+        assert!(ctrl
+            .update(
+                &p.join("absent"),
+                0,
+                Some(80),
+                100,
+                false,
+                true,
+                || unreachable!()
+            )
+            .is_err());
+        fs::remove_file(p.join("pages_to_scan")).unwrap();
+        fs::create_dir(p.join("pages_to_scan")).unwrap();
+        for t in 0..10 {
+            ctrl.update(
+                p,
+                t * 1000,
+                Some(80),
+                100,
+                false,
+                true,
+                || Ok(p.join("cpu")),
+            )
+            .unwrap();
+        }
+        assert!(ctrl
+            .update(p, 10_000, Some(80), 100, false, true, || Ok(p.join("cpu")))
+            .is_err());
+        assert_eq!(usage(&p.join("run")), Some(0));
+        assert!(!Stats::read(&p.join("absent"), "unavailable".into()).ksm_active);
+    }
+}

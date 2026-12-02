@@ -9,6 +9,7 @@ use std::fs;
 #[derive(Default)]
 pub(crate) struct Controller {
     cache_reclaim: pressure::CacheReclaim,
+    ksm: pressure::KsmMonitor,
     last_scan: i64,
     last_level: Level,
 }
@@ -686,7 +687,7 @@ fn choose_reclaim(
 impl Controller {
     pub(crate) fn wake(&mut self, c: &mut Catalog, boot: &str, instances: std::collections::HashSet<String>) -> Result<()> {
         if !instances.is_empty() {
-            let pressure = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
+            let pressure = pressure::refresh(&c.db, &mut self.cache_reclaim, &mut self.ksm)?;
             for id in instances {
                 self.machine(c, &id, boot, &pressure, &mut Vec::new())?;
             }
@@ -695,7 +696,7 @@ impl Controller {
     }
     pub(crate) fn tick(&mut self, c: &mut Catalog, boot: &str) -> Result<()> {
         protections::expire(&c.db)?;
-        let p = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
+        let p = pressure::refresh(&c.db, &mut self.cache_reclaim, &mut self.ksm)?;
         let now = monotonic()?;
         let interval = if p.tiered && p.level >= Level::High { 400 } else { 1000 };
         if now.saturating_sub(self.last_scan) < interval && p.level <= self.last_level {

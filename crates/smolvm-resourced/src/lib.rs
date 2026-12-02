@@ -51,6 +51,8 @@ mod kernel_mm_anchor_process;
 #[cfg(target_os = "linux")]
 pub mod managed;
 #[cfg(target_os = "linux")]
+mod trusted_memory;
+#[cfg(target_os = "linux")]
 mod managed_events;
 mod machine_migration;
 #[cfg(target_os = "linux")]

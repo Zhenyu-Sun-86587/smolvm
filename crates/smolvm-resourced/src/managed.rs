@@ -71,6 +71,8 @@ pub struct Machine {
     pub live_compute_growth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_fork_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted_memory_merge: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +129,13 @@ pub(crate) fn serve_id(instance: &str, name: &str) -> Result<String> {
     Ok(id.to_string())
 }
 impl Machine {
+    pub(crate) fn authorize_memory_merge(&self, instance: &str) -> Result<()> {
+        if self.trusted_memory_merge {
+            crate::trusted_memory::authorize(true, self.kernel_cow(), &serve_id(instance, &self.name)?)?;
+        }
+        Ok(())
+    }
+
     pub fn kernel_cow(&self) -> bool {
         self.memory_fork_profile.as_deref() == Some(smolvm_runtime_protocol::kernel_cow::PROFILE)
     }
@@ -443,6 +452,7 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
         ));
     }
     let serve = serve_id(&expected.instance_id, &machine.name)?;
+    crate::trusted_memory::authorize(machine.trusted_memory_merge, machine.kernel_cow(), &serve)?;
     if environment.is_some() && machine.boot_profile != "system-debian-v1" {
         return Err(Fault::invalid("boot environment requires the managed System profile"));
     }

@@ -130,3 +130,21 @@ and offer revision. Attachment acknowledgement leaves the gate closed.
 `FenceNetworkAttachment` removes the host router link before the address can
 be released. Broker restart retains uncertain offers as `unknown`. The
 Worker retains those addresses and requires reconciliation before reuse.
+
+### Trusted guest RAM and KSM on Linux
+
+A privileged operator may dedicate the host's entire KSM pool to one Serve.
+Set `SMOLVM_WORKER_KSM_TRUSTED_SERVE` to that Serve's lowercase 32-hex ID.
+The Worker pins it in the host init namespace for the rest of this boot.
+All KSM-capable processes on this host must belong to that trust domain.
+Keep the pin for the boot lifetime, including Worker restarts.
+
+Set `trusted_memory_merge` to `true` in the Native managed launch machine
+parameters to enroll that VM. Omission defaults to false. The Worker checks
+the instance binding again before issuing a launch permit. A Kernel CoW
+machine cannot enroll. The Worker reports `ksm` in Health and worker budget
+pressure. A sustained 65% utilization starts a bounded scan after 10 seconds.
+Utilization below 55% for 15 seconds pauses it. Acute pressure, missing
+eligible guests, stale sampling, or excessive scan CPU stop the scanner.
+Pausing retains shared pages. On hosts without usable KSM controls the VM
+continues, and `ksm_status` records the reason.

@@ -1,4 +1,6 @@
 //! Worker-scoped pressure sampling, admission and bounded cache reclaim.
+mod ksm;
+pub(super) use ksm::Monitor as KsmMonitor;
 use super::*;
 use serde::Serialize;
 use std::{fs, io, path::Path, thread};
@@ -16,6 +18,8 @@ pub(super) enum Level {
 
 #[derive(Serialize)]
 pub(super) struct Sample {
+    #[serde(flatten)]
+    ksm: Option<ksm::Stats>,
     pub headroom_bytes: u64,
     slice_name: String,
     pub slice_current: Option<u64>,
@@ -127,6 +131,7 @@ fn measure() -> Result<(Sample, u64)> {
     });
     Ok((
         Sample {
+            ksm: None,
             headroom_bytes: headroom,
             slice_name: crate::worker_scope::configured_slice()
                 .map_err(invalid)?
@@ -320,7 +325,7 @@ fn reap_cache_thread(cache: &mut CacheReclaim) {
     }
 }
 
-pub(super) fn refresh(db: &Connection, cache: &mut CacheReclaim) -> Result<Pressure> {
+pub(super) fn refresh(db: &Connection, cache: &mut CacheReclaim, ksm: &mut KsmMonitor) -> Result<Pressure> {
     reap_cache_thread(cache);
     let (mut sample, physical) = measure()?;
     sample.disk_available = crate::admission::unreserved_storage(db)?;
@@ -337,6 +342,7 @@ pub(super) fn refresh(db: &Connection, cache: &mut CacheReclaim) -> Result<Press
         sample.since_headroom_bytes = old_headroom.unwrap_or(sample.headroom_bytes);
     }
     sample.level = level;
+    sample.ksm = Some(ksm.sample(db, now, sample.slice_current, physical, level));
     let throttled = level != Level::Normal;
     if level == Level::Normal || old == Level::Normal {
         reclaimed = None;
@@ -400,6 +406,17 @@ pub(super) fn refresh(db: &Connection, cache: &mut CacheReclaim) -> Result<Press
     })
 }
 
+pub(crate) fn ksm_health(db: &Connection) -> Result<Value> {
+    let saved: Option<String> = db.query_row(
+        "SELECT sample_json FROM lifecycle_pressure WHERE singleton=1", [], |r| r.get(0)).optional()?;
+    let saved = saved.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let mut out = json!({});
+    for key in ["ksm_active", "pages_sharing", "pages_shared", "pages_unshared", "full_scans", "ksm_status"] {
+        out[key] = saved.as_ref().and_then(|s| s.get(key)).cloned().unwrap_or(Value::Null);
+    }
+    Ok(out)
+}
+
 pub(crate) fn budget_pressure(db: &Connection) -> Result<Value> {
     let (sample, physical) = measure()?;
     let (previous, _, _, _) = previous(db, monotonic()?)?;
@@ -407,7 +424,7 @@ pub(crate) fn budget_pressure(db: &Connection) -> Result<Value> {
     Ok(json!({"level":level,"headroom_bytes":sample.headroom_bytes,
         "memory_psi_some_avg10":strongest(sample.memory_psi, sample.slice_memory_psi),
         "memory_psi_full_avg10":strongest(sample.memory_psi_full, sample.slice_memory_psi_full),
-        "cpu_psi_some_avg10":sample.cpu_psi}))
+        "cpu_psi_some_avg10":sample.cpu_psi,"ksm":ksm_health(db)?}))
 }
 
 pub(crate) fn check_admission(tx: &Transaction<'_>, requested_mib: u64) -> Result<()> {
@@ -476,6 +493,7 @@ mod tests {
 
     fn sample(mib: u64) -> Sample {
         Sample {
+            ksm: None,
             headroom_bytes: mib * MIB,
             since_headroom_bytes: mib * MIB,
             slice_name: String::new(),

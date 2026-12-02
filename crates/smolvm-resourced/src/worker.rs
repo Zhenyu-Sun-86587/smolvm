@@ -1679,6 +1679,9 @@ impl Worker {
             crate::migration_preparation::require_process(&self.catalog, &op.operation_id, &self.boot, target.pid, start)?;
         }
         let machine = crate::managed::machine(&self.catalog, &op.operation_id, "NEW")?;
+        if let Some(machine) = &machine {
+            machine.authorize_memory_merge(&op.instance_id)?;
+        }
         if machine.as_ref().is_some_and(crate::managed::Machine::kernel_cow) {
             if let Some(restore) = crate::managed_fork::restore(&self.catalog, &op.operation_id)? {
                 crate::kernel_mm_anchor::require_pinned(&self.catalog, &restore.batch_id, &restore.capture_id)?;
