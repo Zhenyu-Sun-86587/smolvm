@@ -280,6 +280,13 @@ impl TargetPrecopyStore {
     }
 
     pub(crate) fn end_round(&self, migration: &str, scope: Round) -> Result<()> {
+        let file = self.with_ram(migration, |ram| {
+            ram.verify()?;
+            ram.file.try_clone().map_err(precopy_invalid)
+        })?;
+        // Flush online precopy pages to real disk while the source VM is still running
+        // so finish_ram() inside the frozen cutover window only syncs the final dirty delta.
+        file.sync_data().map_err(precopy_invalid)?;
         self.with_ram(migration, |ram| {
             ram.verify()?;
             ram.round = Some(scope);

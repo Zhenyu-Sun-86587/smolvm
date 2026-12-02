@@ -182,8 +182,8 @@ pub(super) fn receive(
         if sparse {
             out.set_len(member.bytes).map_err(invalid)?;
         }
-        out.sync_all().map_err(invalid)?;
         if let Some(spec) = member.block {
+            out.sync_all().map_err(invalid)?;
             disks.insert(spec.resource_id.clone(), statepoint_store::file_stamp(&out).map_err(invalid)?);
         }
     }
