@@ -51,7 +51,8 @@ fn pin_file(path: &Path, id: &str, owner: u32) -> io::Result<()> {
 }
 
 // Root's user keyring is shared across mount and network namespaces and
-// lives until boot ends. Serialize first creation on a single host sysfs inode.
+// lives until boot ends. The initial PID namespace inode is shared across
+// mounts and exists even when this kernel has no KSM sysfs interface.
 fn bind_host(id: &str) -> io::Result<()> {
     if id.len() != 32
         || !id
@@ -73,7 +74,7 @@ fn bind_host(id: &str) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => (),
         Err(err) => return Err(err),
     }
-    let lock = fs::File::open("/sys/kernel/mm/ksm/pages_shared")?;
+    let lock = fs::File::open("/proc/self/ns/pid")?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error());
     }
