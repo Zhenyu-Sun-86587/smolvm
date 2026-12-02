@@ -408,7 +408,7 @@ pub(crate) mod tests {
         let memory_path = store.reserve_ram(&manifest.backup_id, expected.len() as u64).unwrap();
         let original = fs::metadata(&memory_path).unwrap();
         let item = &manifest.captures[0];
-        let decode = |raw| backup_closure::decode_live_cut(
+        let decode = |raw: &[u8]| backup_closure::decode_live_cut(
             raw, &manifest.bundle_digest, &manifest.state_reader_id, &manifest.backup_id,
         ).unwrap();
         let send = |raw: &[u8]| {
@@ -475,7 +475,7 @@ pub(crate) mod tests {
         }
         assert_eq!(&reduced[cursor..], &[0xa5]);
         let received = receive(&delta, &reduced).unwrap();
-        assert!(!received.path().join(second).exists());
+        assert!(!received.path().join(&second).exists());
         let (_, index, _) = received.live_image.as_ref().unwrap();
         let final_ram = dest.path().join("final-ram");
         store.finish_ram(&manifest.backup_id, index, &Cancel::default(), &final_ram).unwrap();
