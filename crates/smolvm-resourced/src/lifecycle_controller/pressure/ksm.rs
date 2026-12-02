@@ -8,6 +8,10 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+const INITIAL_PAGES: u64 = 768;
+const MIN_PAGES: u64 = 64;
+const MAX_PAGES: u64 = 1000;
+const SCAN_SLEEP_MS: u64 = 100;
 const SYS: &str = "/sys/kernel/mm/ksm";
 const START_MS: i64 = 10_000;
 const STOP_MS: i64 = 15_000;
@@ -15,6 +19,7 @@ const STOP_MS: i64 = 15_000;
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Stats {
     ksm_active: bool,
+    ksm_pages_to_scan: Option<u64>,
     pages_sharing: Option<u64>,
     pages_shared: Option<u64>,
     pages_unshared: Option<u64>,
@@ -25,6 +30,7 @@ pub(crate) struct Stats {
 impl Stats {
     pub(crate) fn read(path: &Path, status: String) -> Self {
         Self {
+            ksm_pages_to_scan: usage(&path.join("pages_to_scan")),
             ksm_active: usage(&path.join("run")) == Some(1),
             pages_sharing: usage(&path.join("pages_sharing")),
             pages_shared: usage(&path.join("pages_shared")),
@@ -139,6 +145,8 @@ pub(in crate::lifecycle_controller) struct Controller {
     lease: Option<File>,
     cpu: Option<(PathBuf, i64, u64)>,
     run_path: Option<PathBuf>,
+    pages: u64,
+    low_cpu_samples: u8,
 }
 
 impl Controller {
@@ -192,22 +200,41 @@ impl Controller {
             self.cpu = None;
         }
         if let Some((pid, start, before)) = &mut self.cpu {
-            let current = runtime_ns(pid);
-            let elapsed = now.saturating_sub(*start);
-            // 40,000 ns of CPU / ms of wall time == 4% of one logical CPU.
-            // Leave a margin below the 5% target and require fresh dwell on a trip.
-            if current.is_err()
-                || (elapsed >= 1000
-                    && current
-                        .as_ref()
-                        .is_ok_and(|ns| ns.saturating_sub(*before) >= elapsed as u64 * 40_000))
-            {
+            let Ok(current) = runtime_ns(pid) else {
                 self.stop(path)?;
                 return Ok("cpu_guard");
-            }
+            };
+            let elapsed = now.saturating_sub(*start);
             if elapsed >= 1000 {
+                let ns_per_ms = current.saturating_sub(*before) / elapsed as u64;
                 *start = now;
-                *before = current?;
+                *before = current;
+                let mut next = self.pages;
+                // Start backing off at 3.25% of one CPU. At the floor a
+                // 4% reading pauses the scan and requires fresh pressure dwell.
+                if ns_per_ms >= 32_500 {
+                    self.low_cpu_samples = 0;
+                    if self.pages == MIN_PAGES && ns_per_ms >= 40_000 {
+                        self.stop(path)?;
+                        return Ok("cpu_guard");
+                    }
+                    next = (self.pages / 2).max(MIN_PAGES);
+                } else if ns_per_ms < 15_000 {
+                    self.low_cpu_samples += 1;
+                    if self.low_cpu_samples >= 5 {
+                        self.low_cpu_samples = 0;
+                        next = (self.pages * 2).min(MAX_PAGES);
+                    }
+                } else {
+                    self.low_cpu_samples = 0;
+                }
+                if next != self.pages {
+                    if let Err(err) = fs::write(path.join("pages_to_scan"), next.to_string()) {
+                        self.stop(path)?;
+                        return Err(err);
+                    }
+                    self.pages = next;
+                }
             }
         }
         let desired = self
@@ -223,8 +250,10 @@ impl Controller {
                     return Err(io::Error::other("external KSM scan advisor is enabled"));
                 }
             }
-            fs::write(path.join("sleep_millisecs"), "250")?;
-            fs::write(path.join("pages_to_scan"), "32")?;
+            fs::write(path.join("sleep_millisecs"), SCAN_SLEEP_MS.to_string())?;
+            fs::write(path.join("pages_to_scan"), INITIAL_PAGES.to_string())?;
+            self.pages = INITIAL_PAGES;
+            self.low_cpu_samples = 0;
             if path.join("smart_scan").exists() {
                 fs::write(path.join("smart_scan"), "1")?;
             }
@@ -498,8 +527,8 @@ mod tests {
             .unwrap(),
             "scanning"
         );
-        assert_eq!(usage(&path.join("pages_to_scan")), Some(32));
-        assert_eq!(usage(&path.join("sleep_millisecs")), Some(250));
+        assert_eq!(usage(&path.join("pages_to_scan")), Some(INITIAL_PAGES));
+        assert_eq!(usage(&path.join("sleep_millisecs")), Some(SCAN_SLEEP_MS));
         assert_eq!(usage(&path.join("smart_scan")), Some(1));
         for sec in 11..=25 {
             ctrl.update(
@@ -533,7 +562,6 @@ mod tests {
         for (acute, eligible, cpu, reason) in [
             (true, true, 0, "acute_pressure"),
             (false, false, 0, "no_trusted_vms"),
-            (false, true, 50_000_000, "cpu_guard"),
         ] {
             let mut ctrl = Controller::default();
             fs::write(path.join("cpu"), "0").unwrap();
@@ -560,6 +588,48 @@ mod tests {
             );
             assert_eq!(usage(&path.join("run")), Some(0));
         }
+    }
+
+    #[test]
+    fn scan_rate_falls_before_stopping_and_recovers_under_cheap_scans() {
+        let tmp = fixture();
+        let p = tmp.path();
+        let mut ctl = Controller::default();
+        for sec in 0..=10 {
+            ctl.update(p, sec * 1000, Some(70), 100, false, true, || {
+                Ok(p.join("cpu"))
+            })
+            .unwrap();
+        }
+        let mut cpu = 0;
+        for (idx, expected) in [384, 192, 96, 64].into_iter().enumerate() {
+            cpu += 38_000_000_i64;
+            fs::write(p.join("cpu"), cpu.to_string()).unwrap();
+            ctl.update(
+                p,
+                11_000 + idx as i64 * 1000,
+                Some(70),
+                100,
+                false,
+                true,
+                || unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(usage(&p.join("pages_to_scan")), Some(expected));
+            assert_eq!(usage(&p.join("run")), Some(1));
+        }
+        for sec in 15..=19 {
+            ctl.update(p, sec * 1000, Some(70), 100, false, true, || unreachable!())
+                .unwrap();
+        }
+        assert_eq!(usage(&p.join("pages_to_scan")), Some(128));
+        for sec in 20..=21 {
+            cpu += 42_000_000;
+            fs::write(p.join("cpu"), cpu.to_string()).unwrap();
+            ctl.update(p, sec * 1000, Some(70), 100, false, true, || unreachable!())
+                .unwrap();
+        }
+        assert_eq!(usage(&p.join("run")), Some(0));
     }
 
     #[test]

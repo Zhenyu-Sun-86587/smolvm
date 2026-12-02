@@ -411,7 +411,7 @@ pub(crate) fn ksm_health(db: &Connection) -> Result<Value> {
         "SELECT sample_json FROM lifecycle_pressure WHERE singleton=1", [], |r| r.get(0)).optional()?;
     let saved = saved.and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let mut out = json!({});
-    for key in ["ksm_active", "pages_sharing", "pages_shared", "pages_unshared", "full_scans", "ksm_status"] {
+    for key in ["ksm_active", "ksm_pages_to_scan", "pages_sharing", "pages_shared", "pages_unshared", "full_scans", "ksm_status"] {
         out[key] = saved.as_ref().and_then(|s| s.get(key)).cloned().unwrap_or(Value::Null);
     }
     Ok(out)

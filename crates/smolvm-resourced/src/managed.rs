@@ -441,7 +441,7 @@ pub(crate) fn submit(c: &mut Catalog, r: &Request, machine: Machine) -> Result<O
     submit_with_environment(c, r, machine, None)
 }
 
-pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Machine, environment: Option<crate::boot_environment::Attempt>) -> Result<Operation> {
+pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, mut machine: Machine, environment: Option<crate::boot_environment::Attempt>) -> Result<Operation> {
     let (id, _) = r.operation()?;
     let (route, bundle, expected) = r.scope()?;
     if route != "deep" || expected.incarnation_id.is_some() || expected.execution_epoch == i64::MAX
@@ -452,6 +452,13 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
         ));
     }
     let serve = serve_id(&expected.instance_id, &machine.name)?;
+    // Omission can inherit an explicit operator enrollment of this entire
+    // Serve. An explicit false and all donor profiles keep their own policy.
+    let raw_machine = r.payload.get("machine").unwrap_or(&r.payload);
+    if raw_machine.get("trusted_memory_merge").is_none() && !machine.kernel_cow()
+        && std::env::var("SMOLVM_WORKER_KSM_ENROLL_SERVE").is_ok_and(|id| id == serve) {
+        machine.trusted_memory_merge = true;
+    }
     crate::trusted_memory::authorize(machine.trusted_memory_merge, machine.kernel_cow(), &serve)?;
     if environment.is_some() && machine.boot_profile != "system-debian-v1" {
         return Err(Fault::invalid("boot environment requires the managed System profile"));

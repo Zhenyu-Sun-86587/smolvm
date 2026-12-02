@@ -135,15 +135,15 @@ Worker retains those addresses and requires reconciliation before reuse.
 
 A privileged operator may dedicate the host's entire KSM pool to one Serve.
 Set `SMOLVM_WORKER_KSM_TRUSTED_SERVE` to that Serve's lowercase 32-hex ID.
-The Worker pins it in the host init namespace for the rest of this boot.
+The Worker pins it in UID 0's host user keyring for this boot. Kernels built without the keys subsystem use the host init run directory.
 All KSM-capable processes on this host must belong to that trust domain.
 Keep the pin for the boot lifetime, including Worker restarts.
 
 Set `trusted_memory_merge` to `true` in the Native managed launch machine
-parameters to enroll that VM. Omission defaults to false. The Worker checks
+parameters to enroll that VM. Omission defaults to false. Setting the separate operator policy `SMOLVM_WORKER_KSM_ENROLL_SERVE` to the same ID enrolls Native launches that omit the field. An explicit false opts out. The Worker checks
 the instance binding again before issuing a launch permit. A Kernel CoW
 machine cannot enroll. The Worker reports `ksm` in Health and worker budget
-pressure. A sustained 65% utilization starts a bounded scan after 10 seconds.
+pressure, including the current scan batch size. A scan starts with 768 pages per 100 ms. One-second CPU samples above 3.25% halve the batch down to 64. Five cheap samples allow doubling up to 1000. At the floor, 4% CPU pauses the scanner. A sustained 65% utilization starts a bounded scan after 10 seconds.
 Utilization below 55% for 15 seconds pauses it. Acute pressure, missing
 eligible guests, stale sampling, or excessive scan CPU stop the scanner.
 Pausing retains shared pages. On hosts without usable KSM controls the VM

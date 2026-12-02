@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 const PIN: &str = "/proc/1/root/run/smolvm-ksm-trusted-serve";
 const SETTING: &str = "SMOLVM_WORKER_KSM_TRUSTED_SERVE";
 
-fn pin(path: &Path, id: &str, owner: u32) -> io::Result<()> {
+fn pin_file(path: &Path, id: &str, owner: u32) -> io::Result<()> {
     if id.len() != 32
         || !id
             .bytes()
@@ -50,6 +50,74 @@ fn pin(path: &Path, id: &str, owner: u32) -> io::Result<()> {
     Ok(())
 }
 
+// Root's user keyring is shared across mount and network namespaces and
+// lives until boot ends. Serialize first creation on a single host sysfs inode.
+fn bind_host(id: &str) -> io::Result<()> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(io::Error::other("invalid KSM Serve identity"));
+    }
+    if unsafe { libc::geteuid() } != 0
+        || fs::read_link("/proc/self/ns/user")?.as_os_str() != "user:[4026531837]"
+    {
+        return Err(io::Error::other(
+            "binding the KSM pool requires the host root user",
+        ));
+    }
+    // Honor a pre-existing boot pin when upgrading a running Worker.
+    match fs::symlink_metadata(PIN) {
+        Ok(_) => pin_file(Path::new(PIN), id, 0)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err),
+    }
+    let lock = fs::File::open("/sys/kernel/mm/ksm/pages_shared")?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const RING: libc::c_long = -4; // KEY_SPEC_USER_KEYRING
+    let kind = c"user".as_ptr();
+    let name = c"smolvm-ksm-trusted-serve-v1".as_ptr();
+    let key = unsafe { libc::syscall(libc::SYS_keyctl, 10, RING, kind, name, 0) }; // SEARCH
+    if key == -1 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            return pin_file(Path::new(PIN), id, 0);
+        }
+        if err.raw_os_error() != Some(libc::ENOKEY) {
+            return Err(err);
+        }
+        let key =
+            unsafe { libc::syscall(libc::SYS_add_key, kind, name, id.as_ptr(), id.len(), RING) };
+        if key < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    } else {
+        let mut saved = [0u8; 33];
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_keyctl,
+                11,
+                key,
+                saved.as_mut_ptr(),
+                saved.len(),
+                0,
+            )
+        }; // READ
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n != 32 || &saved[..32] != id.as_bytes() {
+            return Err(io::Error::other(
+                "KSM already belongs to another Serve on this boot",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn domain() -> Result<Option<&'static str>, String> {
     static DOMAIN: OnceLock<Option<String>> = OnceLock::new();
     if let Some(bound) = DOMAIN.get() {
@@ -72,7 +140,7 @@ pub(crate) fn domain() -> Result<Option<&'static str>, String> {
     }
     // A concurrent Worker may be pinning the same Serve. Fail closed for
     // this sample and allow the next sample to retry without delaying eviction.
-    pin(Path::new(PIN), &id, 0).map_err(|e| format!("KSM domain binding: {e}"))?;
+    bind_host(&id).map_err(|e| format!("KSM domain binding: {e}"))?;
     Ok(DOMAIN.get_or_init(|| Some(id)).as_deref())
 }
 
@@ -108,9 +176,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("domain");
         let owner = unsafe { libc::geteuid() };
-        pin(&path, &a, owner).unwrap();
-        pin(&path, &a, owner).unwrap();
-        assert!(pin(&path, &b, owner).is_err());
+        pin_file(&path, &a, owner).unwrap();
+        pin_file(&path, &a, owner).unwrap();
+        assert!(pin_file(&path, &b, owner).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), a);
     }
 }
