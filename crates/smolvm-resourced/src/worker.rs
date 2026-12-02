@@ -755,26 +755,11 @@ impl Worker {
             ));
         }
         let result = match request.method.as_str() {
-            "OpenLiveMigrationCut" | "ReadLiveMigrationCutMember" => {
+            "OpenMigrationStream" => {
                 self.require_admin(peer, "migration requires the Worker administrator")?;
-                let (result, file) = self.live_cut_member(request)?;
-                let id = result["migration_id"].as_str().unwrap().to_owned();
-                let role = if request.method == "OpenLiveMigrationCut" {
-                    "migration_cut_manifest"
-                } else {
-                    "migration_cut_member"
-                };
-                return Ok(Reply::single_fd(result, id, role, file));
-            }
-            "OpenMigrationTemplateRoot" => {
-                self.require_admin(peer, "migration requires the Worker administrator")?;
-                let (id, bytes, file) = self.open_migration_root(request)?;
-                return Ok(Reply::single_fd(
-                    json!({"generation_id":id,"bytes":bytes}),
-                    id,
-                    "migration_template_root",
-                    file,
-                ));
+                let (receipt, stream) = self.migration_stream(request)?;
+                let id = receipt["migration_id"].as_str().unwrap().to_owned();
+                return Ok(Reply::single_fd(receipt, id, "migration_closure_stream", stream));
             }
             "MachineMigrationStep" => {
                 self.require_admin(peer, "migration requires the Worker administrator")?;
@@ -3218,7 +3203,7 @@ fn serve_packet(
     let bulk = release
         || matches!(
             request.method.as_str(),
-            "PrepareBackupClosure" | "ImportImmutableClosure"
+            "PrepareBackupClosure" | "ImportImmutableClosure" | "OpenMigrationStream"
         )
         || request.method == "MachineMigrationStep" && matches!(step, Some("prepare_target" | "prewarm_target"));
     if bulk && descriptors.len() <= 1 {

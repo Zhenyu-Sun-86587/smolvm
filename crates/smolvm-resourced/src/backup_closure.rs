@@ -84,6 +84,14 @@ impl Manifest {
         }
     }
 
+    pub(crate) fn template(id: String, bundle: String, reader: String, spec: BlockSpec) -> Result<Self> {
+        let hash = spec.content_sha256.clone().ok_or_else(|| invalid("template has no immutable digest"))?;
+        let mut manifest = Self::new(SCHEMA, id, bundle, reader, vec![spec.resource_id.clone()]);
+        let capacity = spec.capacity_bytes;
+        manifest.add_block(spec, hash, capacity, &mut None);
+        Ok(manifest)
+    }
+
     fn add_block(&mut self, spec: BlockSpec, digest: String, bytes: u64, digests: &mut Option<BTreeMap<String, String>>) {
         let id = spec.resource_id.clone();
         let name = format!("blocks/{id}/data");
@@ -271,7 +279,7 @@ pub(crate) fn read_live_cut(
     migration: &str,
     bundle: &str,
     reader: &str,
-) -> Result<(String, Manifest, File)> {
+) -> Result<(String, Manifest, Vec<u8>)> {
     let mut file = open_member(&File::open(points).map_err(corrupt)?,
         &format!("{representation}/{LIVE_CUT_FILE}")).map_err(corrupt)?;
     let mut raw = Vec::new();
@@ -279,9 +287,18 @@ pub(crate) fn read_live_cut(
     if raw.len() > MAX_MANIFEST {
         return Err(invalid("Live migration manifest exceeds its supported size"));
     }
-    file.rewind().map_err(corrupt)?;
     let closure = decode_live_cut(&raw, bundle, reader, migration).map_err(corrupt)?;
-    Ok((digest(&raw), closure, file))
+    Ok((digest(&raw), closure, raw))
+}
+
+pub(crate) fn disk_transfer(file: File) -> Result<(Manifest, Vec<u8>)> {
+    let transfer: TransferManifest = serde_json::from_reader(file.take(MAX_MANIFEST as u64 + 1)).map_err(corrupt)?;
+    let mut manifest: Manifest = serde_json::from_str(&transfer.closure).map_err(corrupt)?;
+    if transfer.schema != TRANSFER_SCHEMA || manifest.schema != SCHEMA || !manifest.captures.is_empty() {
+        return Err(invalid("cold migration requires a disk-only native backup"));
+    }
+    manifest.member_digests = transfer.member_digests;
+    Ok((manifest, transfer.closure.into_bytes()))
 }
 
 fn pinned_manifest(catalog: &Catalog, backup: &str, bundle: &str) -> Result<String> {

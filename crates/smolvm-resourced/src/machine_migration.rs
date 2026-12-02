@@ -23,6 +23,8 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Mutex;
 
+#[path = "machine_migration_stream.rs"]
+mod stream;
 #[path = "machine_migration_prewarm.rs"]
 mod prewarm;
 #[path = "machine_migration_precopy.rs"]
@@ -79,10 +81,11 @@ pub(crate) struct Input {
 }
 
 #[derive(Deserialize)]
-struct ReadLiveCutMember {
-    #[serde(flatten)]
-    input: Input,
-    member: String,
+#[serde(deny_unknown_fields)]
+struct StreamRequest {
+    source: Input,
+    #[serde(default)]
+    roots: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -1009,11 +1012,18 @@ fn source_network_expected(input: &Input) -> Expected {
     expected
 }
 
+fn source_pin_id(input: &Input) -> String {
+    let source = &input.ticket().source;
+    let route = digest(format!("{}\0{}", source.runtime_instance_id, source.bundle_digest).as_bytes());
+    let ticket = digest(input.ticket_digest.as_bytes());
+    format!("migration-{}-{}", &ticket[7..39], &route[7..31])
+}
+
 fn source_point(catalog: &Catalog, input: &Input) -> Result<Record> {
     catalog.require_statepoint(&managed::key(&input.op(), "point", 0))
 }
 
-fn read_source_cut(points: &Path, input: &Input, record: &Record) -> Result<(String, backup_closure::Manifest, File)> {
+fn read_source_cut(points: &Path, input: &Input, record: &Record) -> Result<(String, backup_closure::Manifest, Vec<u8>)> {
     backup_closure::read_live_cut(
         points, &record.point.representation_id, &input.ticket().id,
         &input.endpoint().bundle_digest, &input.endpoint().reader_id,
@@ -2574,60 +2584,56 @@ fn abort_target_tap(catalog: &Catalog, network: &mut NetworkRuntime, input: &Inp
 }
 
 impl crate::worker::Worker {
-    pub(crate) fn live_cut_member(&self, wire: &Request) -> Result<(Value, File)> {
-        let (input, member) = if wire.method == "ReadLiveMigrationCutMember" {
-            let parsed: ReadLiveCutMember = wire.payload()?;
-            (parsed.input, Some(parsed.member))
-        } else {
-            (wire.payload::<Input>()?, None)
-        };
-        let catalog = &self.catalog;
-        let points = self.statepoints.directory();
-        input.validate(catalog, wire)?;
-        if input.ticket().mode != "live" || input.request.step != "hold_source"
-            || input.import.is_some() || state(catalog, &input)? != Some(("held".into(), None))
-        {
-            return Err(fenced("Live cut requires the exact undecided source hold"));
+    pub(crate) fn migration_stream(&mut self, wire: &Request) -> Result<(Value, std::os::unix::net::UnixStream)> {
+        let StreamRequest { source: input, roots } = wire.payload()?;
+        input.validate(&self.catalog, wire)?;
+        if input.import.is_some() || roots.len() > 128 || roots.iter().any(|id| !valid_id(id)) {
+            return Err(Fault::invalid("invalid source stream selection"));
         }
-        verify_network_intent(catalog, &input)?;
-        require_local(catalog, &input, "hold_source", input.request.hold.as_ref())?;
-        let hold = input.request.hold.as_ref().unwrap();
-        let record = source_point(catalog, &input)?;
-        if record.phase != "durable" || !catalog.exists(
-            "SELECT EXISTS(SELECT 1 FROM root_refs WHERE owner_kind='statepoint_hibernate'
-                AND owner_id=? AND resource_id=? AND created_by_operation=? AND state='active')",
-            params![record.point.capture_id, record.point.representation_id, record.operation_id],
-        )? {
-            return Err(fenced("Live cut lost its original StatePoint root"));
-        }
-        let cut_manifest = hold["details"]["cut_manifest_digest"].as_str().filter(|d| valid_digest(d))
-            .ok_or_else(|| fenced("source hold has no Live cut"))?;
-        let id = &input.ticket().id;
-        let Some(member) = member else {
-            let (manifest, _, index) = read_source_cut(points, &input, &record)?;
-            if cut_manifest != manifest {
-                return Err(fenced("Live cut manifest differs from the source hold"));
+        let ticket = input.ticket();
+        let (cut, raw) = match (input.request.step.as_str(), ticket.mode.as_str()) {
+            ("inspect_source", "live") => {
+                let cut = self.migration_template(&input)?;
+                let raw = serde_json::to_vec(&cut).map_err(|e| Fault::invalid(e.to_string()))?;
+                (cut, raw)
             }
-            return Ok((json!({"migration_id":id,"manifest_digest":manifest}), index));
-        };
-        let io_fault = |error: std::io::Error| Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
-        let file = if let Some(path) = member.strip_prefix("statepoints/") {
-            let (representation, asset) = path.split_once('/')
-                .ok_or_else(|| fenced("invalid Live StatePoint member"))?;
-            if representation != record.point.representation_id
-                || !crate::statepoint_store::is_transfer_asset(asset)
-            {
-                return Err(fenced("member is outside the held Live StatePoint"));
+            ("hold_source", mode) => {
+                if state(&self.catalog, &input)? != Some(("held".into(), None)) {
+                    return Err(fenced("migration stream requires the undecided original hold"));
+                }
+                require_local(&self.catalog, &input, "hold_source", input.request.hold.as_ref())?;
+                verify_network_intent(&self.catalog, &input)?;
+                let details = &input.request.hold.as_ref().unwrap()["details"];
+                if mode == "live" {
+                    let record = source_point(&self.catalog, &input)?;
+                    if record.phase != "durable" || !self.catalog.exists(
+                        "SELECT EXISTS(SELECT 1 FROM root_refs WHERE owner_kind='statepoint_hibernate'
+                            AND owner_id=? AND resource_id=? AND created_by_operation=? AND state='active')",
+                        params![record.point.capture_id, record.point.representation_id, record.operation_id],
+                    )? {
+                        return Err(fenced("source lost its held StatePoint"));
+                    }
+                    let (hash, cut, raw) = read_source_cut(self.statepoints.directory(), &input, &record)?;
+                    if details["cut_manifest_digest"] != hash {
+                        return Err(fenced("Live stream differs from held cut"));
+                    }
+                    (cut, raw)
+                } else {
+                    let request = input.native(input.endpoint().execution.clone(), json!({
+                        "backup_id":source_pin_id(&input), "state_reader_id":input.endpoint().reader_id,
+                        "capture_ids":[], "generation_ids":details["generation_ids"],
+                        "bundle_manifest":input.bundle_manifest, "require_member_digests":true,
+                    }));
+                    let (_, file) = self.backup_closures.prepare(&mut self.catalog, self.statepoints.directory(),
+                        &self.objects, &request)?;
+                    backup_closure::disk_transfer(file)?
+                }
             }
-            backup_closure::open_member(&File::open(points).map_err(io_fault)?, path).map_err(io_fault)?
-        } else {
-            let block = member.strip_prefix("blocks/").and_then(|path| path.strip_suffix("/data"))
-                .ok_or_else(|| fenced("invalid Live cut member name"))?;
-            let blocks = cut_blocks(catalog, &record.point.disk_generations)?;
-            backup_closure::open_block_member(catalog, &self.objects, block, blocks.get(block))?
+            _ => return Err(Fault::invalid("invalid source stream step")),
         };
-        let bytes = file.metadata().map_err(io_fault)?.len();
-        Ok((json!({"migration_id":id,"member":member,"bytes":bytes}), file))
+        let hash = digest(&raw);
+        let reader = stream::open(&self.catalog, &self.objects, self.statepoints.directory(), cut, raw, &hash, &roots)?;
+        Ok((json!({"migration_id":ticket.id,"manifest_digest":hash}), reader))
     }
 
     fn release_source_pin(&mut self, input: &Input) -> Result<()> {
@@ -2635,11 +2641,7 @@ impl crate::worker::Worker {
             hold["details"]["cut_manifest_digest"].as_str().is_some_and(valid_digest)) {
             return Ok(());
         }
-        let source = &input.ticket().source;
-        let route = digest(format!("{}\0{}", source.runtime_instance_id, source.bundle_digest).as_bytes());
-        let ticket = digest(input.ticket_digest.as_bytes());
-        let id = format!("migration-{}-{}", &ticket[7..39], &route[7..31]);
-        let request = input.native(source.execution.clone(), json!({"backup_id":id}));
+        let request = input.native(input.endpoint().execution.clone(), json!({"backup_id":source_pin_id(input)}));
         match self.backup_closures.release(&mut self.catalog, &request) {
             Err(fault) if fault.code != "E_NOT_FOUND" => Err(fault),
             _ => Ok(()),
@@ -3452,19 +3454,16 @@ mod tests {
     }
 
     #[test]
-    fn live_cut_member_rpc_retains_the_original_migration_scope() {
+    fn stream_selection_requires_an_exact_source_and_known_fields() {
         let input = input("hold_source");
-        let payload = json!({
-            "request": {"ticket": input.ticket(), "step": "hold_source"},
-            "ticket_digest": input.ticket_digest,
-            "bundle_manifest": input.bundle_manifest,
-            "member": "blocks/saved/data",
-        });
-        let parsed: ReadLiveCutMember = serde_json::from_value(payload).unwrap();
-        assert_eq!(parsed.input.ticket().id, "migration-one");
-        assert_eq!(parsed.input.request.step, "hold_source");
-        assert_eq!(parsed.input.ticket_digest, input.ticket_digest);
-        assert_eq!(parsed.member, "blocks/saved/data");
+        let source = json!({"request":{"ticket":input.ticket(),"step":"hold_source"},
+            "ticket_digest":input.ticket_digest,"bundle_manifest":input.bundle_manifest});
+        let request = json!({"source":source,"roots":["base"]});
+        let parsed: StreamRequest = serde_json::from_value(request).unwrap();
+        assert_eq!(parsed.source.ticket().id, "migration-one");
+        assert_eq!(parsed.source.ticket_digest, input.ticket_digest);
+        assert_eq!(parsed.roots, BTreeSet::from(["base".into()]));
+        assert!(serde_json::from_value::<StreamRequest>(json!({"source":source,"member":"other"})).is_err());
     }
 
     #[test]

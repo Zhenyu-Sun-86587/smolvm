@@ -59,30 +59,14 @@ fn inspection<'a>(input: &'a Input) -> Result<(&'a Value, Root)> {
 }
 
 impl crate::worker::Worker {
-    pub(crate) fn open_migration_root(&self, request: &Request) -> Result<(String, u64, File)> {
-        let input: Input = request.payload()?;
-        input.validate(&self.catalog, request)?;
-        if input.request.step != "inspect_source" || !request.fd_table.is_empty() {
-            return Err(Fault::invalid(
-                "template root export requires the source inspection",
-            ));
-        }
-        let (_, selected) = inspection(&input)?;
-        let (execution, plan) = super::source_plan(&self.catalog, &input)?;
+    pub(super) fn migration_template(&self, input: &Input) -> Result<crate::backup_closure::Manifest> {
+        let (_, selected) = inspection(input)?;
+        let (execution, plan) = super::source_plan(&self.catalog, input)?;
         self.verify_live_execution(&execution)?;
-        let (root, object) = base(&self.catalog, &plan)
-            .filter(|(root, _)| *root == selected)
+        let (_, object) = base(&self.catalog, &plan).filter(|(root, _)| *root == selected)
             .ok_or_else(|| fenced("template root changed after source inspection"))?;
-        let file = blocks::open_object(&self.objects, &object, false)?;
-        if file
-            .metadata()
-            .map_err(crate::statepoint_capture::host_io)?
-            .len()
-            != root.bytes
-        {
-            return Err(fenced("source template root length changed"));
-        }
-        Ok((root.id, root.bytes, file))
+        crate::backup_closure::Manifest::template(native_id(&input.ticket().id, "warm"),
+            input.endpoint().bundle_digest.clone(), input.endpoint().reader_id.clone(), object.spec)
     }
 }
 
