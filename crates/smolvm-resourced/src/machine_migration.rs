@@ -1094,12 +1094,6 @@ fn hold_source(
             "source execution is not registered on this Worker boot",
         ));
     }
-    let profile = if input.ticket().mode == "live" {
-        let inventory = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?.inventory()?;
-        Some(cpu_clock_profile(boot, inventory.amd_migration_cpu.as_ref())?)
-    } else {
-        None
-    };
     let selected = product_volumes(catalog, input, &plan.devices)?;
     reserve(catalog, input)?;
     products::reserve_source(catalog, &input.ticket().id, &selected)?;
@@ -1153,6 +1147,7 @@ fn hold_source(
             return Err(pending("the complete held Bucket writer set is awaiting its remote commit"));
         }
         let endpoint = NativeEndpoint::load(&catalog.db, &execution.incarnation_id, boot)?;
+        let profile = Some(cpu_clock_profile(boot, endpoint.inventory()?.amd_migration_cpu.as_ref())?);
         let reply = endpoint.command(&format!("CAPTURE_QUERY {} {}", record.export.session, record.export.hold_token))?;
         require_held_reply(&reply, record.export.session, &record.export.hold_token, false)?;
         let mut devices = Vec::new();
