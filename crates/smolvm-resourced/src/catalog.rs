@@ -557,9 +557,11 @@ impl Catalog {
                  OR EXISTS (SELECT 1 FROM managed_launches m JOIN operations o USING(operation_id)
                             WHERE o.phase='NEW')
                  OR EXISTS (SELECT 1 FROM machine_migrations m JOIN operations o ON o.operation_id=m.native_operation_id
-                            JOIN managed_state_restores r ON r.operation_id=o.operation_id
+                            JOIN managed_launches l ON l.operation_id=o.operation_id
+                            JOIN executions e ON e.incarnation_id=l.incarnation_id AND e.last_operation_id=o.operation_id
                             WHERE m.side='target' AND m.state='imported' AND m.decision_json IS NULL
-                              AND o.kind='restore_target' AND o.phase='ABORTED' AND r.error_code='E_CAPTURE_LOST')
+                              AND json_extract(m.ticket_json,'$.mode')='live'
+                              AND o.kind='restore_target' AND o.phase='ABORTED' AND e.phase='exited')
                  OR EXISTS (SELECT 1 FROM managed_fork_batches b JOIN operations o USING(operation_id)
                             JOIN executions e ON e.incarnation_id=b.source_incarnation
                             JOIN kernel_mm_anchors a ON a.operation_id=o.operation_id AND a.capture_id=b.capture_id

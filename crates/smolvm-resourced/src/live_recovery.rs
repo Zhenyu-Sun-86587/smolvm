@@ -429,41 +429,67 @@ mod migration_restart_tests {
                        'target','target','restore','imported');
              INSERT INTO root_refs VALUES('disk_closure_import','migration','ram','active',1,'original');"
         ).unwrap();
-        catalog.db.execute(
-            "INSERT INTO machine_migration_receipts VALUES('migration','target_kvm',?)",
-            [json!({"boot":"boot","pid":pid,"start":start,"ready":true}).to_string()],
-        ).unwrap();
-        assert!(unpublished_executions(&catalog).unwrap().is_empty(), "queued bootstrap has no execution to retire");
+        catalog
+            .db
+            .execute(
+                "INSERT INTO machine_migration_receipts VALUES('migration','target_kvm',?)",
+                [json!({"boot":"boot","pid":pid,"start":start,"ready":true}).to_string()],
+            )
+            .unwrap();
+        assert!(
+            unpublished_executions(&catalog).unwrap().is_empty(),
+            "queued bootstrap has no execution to retire"
+        );
         catalog.db.execute(
             "INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
                                     pid,pid_start_time,uid,phase,last_operation_id)
              VALUES('target-inc','deep','target',1,'bundle','boot',?,?,0,'registered','restore')",
             params![pid, start],
         ).unwrap();
-        catalog.db.execute_batch(
-            "INSERT INTO instance_bindings VALUES('deep','target',1,'target-inc','restore');
-             INSERT INTO fd_leases VALUES('reader','ram','target-inc','restore','pending',0,1);"
-        ).unwrap();
+        catalog
+            .db
+            .execute_batch(
+                "INSERT INTO instance_bindings VALUES('deep','target',1,'target-inc','restore');
+             INSERT INTO fd_leases VALUES('reader','ram','target-inc','restore','pending',0,1);",
+            )
+            .unwrap();
         drop(catalog);
 
         let signal = crate::capture_wake::Wake::new().unwrap();
         let mut worker = Worker {
             catalog: Catalog::open(&db, "boot", "replacement").unwrap(),
-            last_gc_row: 0, objects: File::open(root).unwrap(), boot: "boot".into(), admin_uid: 0,
-            native_signal: std::sync::mpsc::sync_channel(1).0, permits: Default::default(),
-            executions: Default::default(), launch_observations: Default::default(), reserved: Default::default(),
-            escrow: Default::default(), activation: Default::default(), lifecycle: Default::default(),
-            resize: Default::default(), bucket: crate::bucket_online::Actor::new(),
+            last_gc_row: 0,
+            objects: File::open(root).unwrap(),
+            boot: "boot".into(),
+            admin_uid: 0,
+            native_signal: std::sync::mpsc::sync_channel(1).0,
+            permits: Default::default(),
+            executions: Default::default(),
+            launch_observations: Default::default(),
+            reserved: Default::default(),
+            escrow: Default::default(),
+            activation: Default::default(),
+            lifecycle: Default::default(),
+            resize: Default::default(),
+            bucket: crate::bucket_online::Actor::new(),
             network: crate::network_runtime::NetworkRuntime::new(root.into(), None, None).unwrap(),
             statepoints: crate::statepoints::StatePoints::new(points.clone()),
             forks: crate::managed_fork::Actor::new(signal.clone()),
             backup_closures: crate::backup_closure::Actor::with_wake(signal.clone()),
-            closure_imports: crate::disk_closure_import::Actor::with_intake(&points.join(".migration-receive"), signal).unwrap(),
-            precopy_target: crate::machine_migration::precopy::TargetPrecopyStore::open(&points).unwrap(),
+            closure_imports: crate::disk_closure_import::Actor::with_intake(
+                &points.join(".migration-receive"),
+                signal,
+            )
+            .unwrap(),
+            precopy_target: crate::machine_migration::precopy::TargetPrecopyStore::open(&points)
+                .unwrap(),
         };
 
         worker.recover_live_descriptors().unwrap();
-        assert_eq!(worker.catalog.execution("target-inc").unwrap().phase, "unknown");
+        assert_eq!(
+            worker.catalog.execution("target-inc").unwrap().phase,
+            "unknown"
+        );
         assert!(process.0.try_wait().unwrap().is_none());
         process.0.kill().unwrap();
         process.0.wait().unwrap();
@@ -480,17 +506,31 @@ mod migration_restart_tests {
 
         worker.recover_live_descriptors().unwrap();
         assert_eq!(worker.catalog.health().unwrap()["state"], "ready");
-        assert_eq!(worker.catalog.execution("target-inc").unwrap().phase, "exited");
+        assert_eq!(
+            worker.catalog.execution("target-inc").unwrap().phase,
+            "exited"
+        );
         assert_eq!(worker.catalog.lease("reader").unwrap().state, "released");
         let operation = worker.catalog.operation("restore").unwrap();
         assert_eq!(operation.phase, "ABORTED");
-        assert_eq!(operation.statepoint.unwrap()["error_code"], "E_CAPTURE_LOST");
+        assert_eq!(
+            operation.statepoint.unwrap()["error_code"],
+            "E_CAPTURE_LOST"
+        );
         assert!(worker.catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM machine_migrations m JOIN root_refs r ON r.owner_id=m.migration_id
              WHERE m.state='imported' AND m.decision_json IS NULL AND r.state='active')", [],
         ).unwrap());
         let retained = image.metadata().unwrap();
-        assert_eq!((retained.dev(), retained.ino()), (original.dev(), original.ino()));
+        assert_eq!(
+            (retained.dev(), retained.ino()),
+            (original.dev(), original.ino())
+        );
+        // Serve can fence and record the same exit before the Worker actor.
+        worker.catalog.db.execute(
+            "UPDATE managed_state_restores SET error_code=NULL,error_message=NULL WHERE operation_id='restore'",
+            [],
+        ).unwrap();
         worker.catalog = Catalog::open(&db, "boot", "again").unwrap();
         worker.recover_live_descriptors().unwrap();
         assert_eq!(worker.catalog.health().unwrap()["state"], "ready");
