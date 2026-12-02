@@ -1,4 +1,4 @@
-//! Local sparse and portable chunk representations of a parked StatePoint.
+//! Durable StatePoint readers and the transient migration cut.
 
 use crate::catalog::Execution;
 use crate::ipc::sha256_digest as digest;
@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use smolvm_checkpoint::{Writer, format::PackManifest, store::{self, ChunkedFile}};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Instant;
@@ -281,21 +281,10 @@ fn hash_file_streaming(
 ) -> io::Result<(u64, String)> {
     file.rewind()?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 256 << 10];
-    let mut bytes = 0u64;
-    loop {
-        if let Some(cancel) = cancel {
-            cancel.check()?;
-        }
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        bytes = bytes
-            .checked_add(read as u64)
-            .ok_or_else(|| invalid("captured disk length overflow"))?;
-    }
+    let bytes = match cancel {
+        Some(cancel) => io::copy(&mut io::BufReader::with_capacity(256 << 10, cancel.reader(file)), &mut hasher)?,
+        None => io::copy(&mut io::BufReader::with_capacity(256 << 10, file), &mut hasher)?,
+    };
     Ok((bytes, format!("sha256:{:x}", hasher.finalize())))
 }
 
@@ -446,17 +435,15 @@ pub(crate) fn write(
 }
 
 fn write_portable(
-    directory: &Path, staging: &Path, required_bundle: &str,
-    checkpoint: &[u8], size: u64, mut ram: &mut dyn Read,
-) -> io::Result<()> {
+    directory: &Path, staging: &Path, point: &Point, bundle: &str,
+    mut checkpoint: impl Read, mut memory: impl Read,
+) -> io::Result<String> {
     let mut writer = writer(directory, staging)?;
-    let cpu = writer.ingest(CHECKPOINT, checkpoint.len() as u64, 0o400, &mut Cursor::new(checkpoint))?;
-    let memory = writer.ingest(MEMORY, size, 0o400, &mut ram)?;
-    let index = PackManifest::new(
-        "StatePoint/1".into(), required_bundle.into(), "linux/amd64".into(), "linux/amd64".into(),
-    );
-    writer.finish(staging, index, vec![cpu, memory])?;
-    Ok(())
+    let cpu = writer.ingest(CHECKPOINT, point.checkpoint_bytes, 0o400, &mut checkpoint)?;
+    let ram = writer.ingest(MEMORY, point.memory_bytes()?, 0o400, &mut memory)?;
+    let pack = PackManifest::new("StatePoint/1".into(), bundle.into(), "linux/amd64".into(), "linux/amd64".into());
+    writer.finish(staging, pack, vec![cpu, ram])?;
+    store::index_digest(staging)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,8 +473,9 @@ pub(crate) fn write_capture(
                 (LOCAL, digest(&serde_json::to_vec(&stamp)?), Some(stamp))
             }
             MemoryOutput::Portable => {
-                write_portable(directory, staging.path(), &required_bundle, checkpoint, size, ram)?;
-                (PORTABLE, store::index_digest(staging.path())?, None)
+                let index = write_portable(directory, staging.path(), &point, &required_bundle,
+                    checkpoint, &mut *ram)?;
+                (PORTABLE, index, None)
             }
             MemoryOutput::Live(_, cut) => {
                 cut.validate(size)?;
@@ -619,16 +607,20 @@ pub(crate) fn local_ram(directory: &Path, manifest: &Manifest) -> io::Result<Opt
     Ok(Some(file))
 }
 
+fn checked_checkpoint(mut file: File, point: &Point) -> io::Result<File> {
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_CHECKPOINT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    point.validate_checkpoint(&bytes)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 fn local_checkpoint(directory: &Path, manifest: &Manifest) -> io::Result<File> {
-    let mut file = open_immutable(
+    let file = open_immutable(
         &directory.join(&manifest.statepoint.representation_id).join(CHECKPOINT),
         manifest.statepoint.checkpoint_bytes,
     )?;
-    let mut bytes = Vec::new();
-    (&mut file).take(MAX_CHECKPOINT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    manifest.statepoint.validate_checkpoint(&bytes)?;
-    file.rewind()?;
-    Ok(file)
+    checked_checkpoint(file, &manifest.statepoint)
 }
 
 pub(crate) fn portable(
@@ -653,21 +645,16 @@ pub(crate) fn portable(
     let mounts = crate::saved_files::portable_mounts(directory, &point.representation_id, manifest)?;
     require_export_space(&cache, point)?;
     let stage = tempfile::Builder::new().prefix(".statepoint-").tempdir_in(&cache)?;
-    let mut writer = writer(&cache, stage.path())?;
-    let cpu = writer.ingest(CHECKPOINT, point.checkpoint_bytes, 0o400, &mut cancel.reader(cpu))?;
-    let memory = writer.ingest(MEMORY, point.memory_bytes()?, 0o400, &mut cancel.reader(&ram))?;
+    let index = write_portable(&cache, stage.path(), point, &manifest.required_bundle,
+        cancel.reader(cpu), cancel.reader(&ram))?;
     if manifest.local_memory.as_ref() != Some(&file_stamp(&ram)?) {
         return Err(invalid("local StatePoint RAM changed during portable export"));
     }
-    writer.finish(stage.path(), PackManifest::new(
-        "StatePoint/1".into(), manifest.required_bundle.clone(), "linux/amd64".into(), "linux/amd64".into()
-    ), vec![cpu, memory])?;
-    drop(writer);
     let mut portable = manifest.clone();
     portable.encoding = PORTABLE.into();
     portable.local_memory = None;
     portable.migration_source = None;
-    portable.chunk_index_digest = store::index_digest(stage.path())?;
+    portable.chunk_index_digest = index;
     cancel.check()?;
     // Readers of a committed backup may reuse this conversion after reboot.
     File::open(directory)?.sync_all()?;
@@ -870,14 +857,8 @@ pub(crate) fn materialize_in(
     if pack.digest != manifest.required_bundle {
         return Err(invalid("checkpoint store requires a different bundle"));
     }
-    let mut checkpoint = File::open(output.join(CHECKPOINT))?;
+    let checkpoint = checked_checkpoint(File::open(output.join(CHECKPOINT))?, &manifest.statepoint)?;
     let memory = File::open(output.join(MEMORY))?;
-    let mut bytes = Vec::new();
-    (&mut checkpoint)
-        .take(MAX_CHECKPOINT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    manifest.statepoint.validate_checkpoint(&bytes)?;
-    checkpoint.rewind()?;
     if memory.metadata()?.len() != manifest.statepoint.memory_bytes()? {
         return Err(invalid(
             "materialized checkpoint or RAM layout differs from StatePoint",
@@ -969,7 +950,7 @@ mod tests {
         };
         let bundle = digest(b"bundle");
         let (local, _) = write_capture(temp.path(), point.clone(), bundle.clone(), "commit".into(),
-            checkpoint, &mut Cursor::new(&ram), BTreeMap::new(), &BTreeMap::new(), None, MemoryOutput::Local).unwrap();
+            checkpoint, &mut io::Cursor::new(&ram), BTreeMap::new(), &BTreeMap::new(), None, MemoryOutput::Local).unwrap();
         let local_path = temp.path().join("sparse/memory.bin");
         let before = fs::metadata(&local_path).unwrap();
         assert!(local.is_local());

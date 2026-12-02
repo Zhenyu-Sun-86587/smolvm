@@ -85,8 +85,7 @@ fn local_hibernate(catalog: &Catalog, operation: &Operation, export: &Export) ->
     if export.purpose != Purpose::Hibernate {
         return Ok(false);
     }
-    // A migration hold is exported over the wire and keeps the portable
-    // chunk representation so it can consume pre-copied pages.
+    // Migration chooses its RAM representation from the held transfer contract.
     Ok(!catalog.exists(
         "SELECT EXISTS(SELECT 1 FROM machine_migrations WHERE native_operation_id=?)",
         [&operation.operation_id],
