@@ -30,7 +30,7 @@ fn sparse_disk(out: &mut impl Write, mut file: impl Read, mut length: u64) -> io
     Ok(())
 }
 
-pub(super) fn open(
+pub(crate) fn open(
     catalog: &Catalog, objects: &File, points: &Path, cut: backup_closure::Manifest,
     raw: Vec<u8>, hash: &str, roots: &BTreeSet<String>,
 ) -> Result<UnixStream> {

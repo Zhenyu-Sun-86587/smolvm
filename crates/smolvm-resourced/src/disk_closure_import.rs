@@ -957,11 +957,8 @@ fn publish_capture(
     let destination = points.join(representation);
     let existing = destination.exists();
     let arriving = received.path().join("statepoints");
-    let stored = statepoint_store::read(&arriving, &item.point, &manifest.bundle_digest, &item.commit_id)
-        .map_err(invalid)?;
-    if stored.is_local() || stored.digest().map_err(invalid)? != item.manifest_digest {
-        return Err(invalid("imported capture does not match the final StatePoint digest"));
-    }
+    let (stored, memory, checkpoint) = received.live_image.as_ref()
+        .ok_or_else(|| invalid("the verified incoming StatePoint is missing"))?;
     let closure_disks = manifest.block_digests.iter().map(|(id, digest)| {
         (id.as_str(), digest.as_str(), manifest.members[&format!("blocks/{id}/data")])
     });
@@ -969,7 +966,9 @@ fn publish_capture(
         return Err(invalid("StatePoint disk digests differ from the migration closure"));
     }
     let start = Instant::now();
-    let local = statepoint_store::finish_migration_import(points, &arriving, stored, ram)?;
+    let local = statepoint_store::finish_migration_import(
+        points, &arriving, stored.clone(), (memory, checkpoint), ram,
+    )?;
     eprintln!(
         "resourced statepoint incoming delta capture={} stage=import duration_us={} disk_bytes={} ram_bytes={} unix_ms={}",
         item.point.capture_id, start.elapsed().as_micros(),

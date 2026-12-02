@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 #[path = "machine_migration_stream.rs"]
-mod stream;
+pub(crate) mod stream;
 #[path = "machine_migration_prewarm.rs"]
 mod prewarm;
 #[path = "machine_migration_precopy.rs"]

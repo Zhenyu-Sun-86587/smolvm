@@ -865,6 +865,7 @@ pub(crate) fn finish_migration_import(
     directory: &Path,
     staging: &Path,
     mut manifest: Manifest,
+    (image, data): (&ChunkedFile, &ChunkedFile),
     apply_ram: impl FnOnce(&ChunkedFile, &Path) -> crate::ipc::Result<()>,
 ) -> crate::ipc::Result<Manifest> {
     let invalid_import = |error: io::Error| crate::ipc::Fault::new("E_BACKUP_CLOSURE_INVALID", error.to_string());
@@ -879,7 +880,6 @@ pub(crate) fn finish_migration_import(
         _ => return Err(invalid_import(invalid("the existing target image differs from the source capture"))),
     }
     let representation = &manifest.statepoint.representation_id;
-    let (image, data) = migration_chunk_files(staging, &manifest).map_err(invalid_import)?;
     let mut bytes = Vec::with_capacity(data.size() as usize);
     for idx in 0..data.chunks() {
         if let Some(chunk) = data.read(idx).map_err(invalid_import)? {
@@ -896,7 +896,7 @@ pub(crate) fn finish_migration_import(
         .open(stage.path().join(CHECKPOINT)).map_err(invalid_import)?;
     checkpoint.write_all(&bytes).and_then(|()| checkpoint.sync_all()).map_err(invalid_import)?;
     let ram_path = stage.path().join(MEMORY);
-    apply_ram(&image, &ram_path)?;
+    apply_ram(image, &ram_path)?;
     let file = open_immutable(&ram_path, image.size()).map_err(invalid_import)?;
     let stamp = file_stamp(&file).map_err(invalid_import)?;
     manifest.chunk_index_digest = digest(&serde_json::to_vec(&stamp).map_err(|err| invalid_import(err.into()))?);
@@ -1069,7 +1069,8 @@ mod tests {
         let prepared = target.path().join("prepared");
         fs::copy(&local_path, &prepared).unwrap();
         let inode = fs::metadata(&prepared).unwrap().ino();
-        let received = finish_migration_import(target.path(), &cached, converted.clone(), |index, destination| {
+        let (memory, checkpoint) = migration_chunk_files(&cached, &converted).unwrap();
+        let received = finish_migration_import(target.path(), &cached, converted.clone(), (&memory, &checkpoint), |index, destination| {
             assert_eq!(index.size(), ram.len() as u64);
             fs::rename(&prepared, destination).unwrap();
             Ok(())
@@ -1078,7 +1079,7 @@ mod tests {
         assert!(!target.path().join("sparse/objects").exists());
         let (_, received_ram) = local_migration_assets(target.path(), &received).unwrap();
         assert_eq!(received_ram.metadata().unwrap().ino(), inode);
-        let replay = finish_migration_import(target.path(), &cached, converted, |_, _| {
+        let replay = finish_migration_import(target.path(), &cached, converted, (&memory, &checkpoint), |_, _| {
             panic!("replay must reuse the prepared RAM")
         }).unwrap();
         assert_eq!(received, replay);
@@ -1111,7 +1112,8 @@ mod tests {
     #[test]
     fn live_cut_is_published_with_the_statepoint_and_scoped_to_its_migration() {
         let root = tempfile::tempdir().unwrap();
-        let bytes = vec![42; 8192];
+        let mut bytes = vec![42; store::CHUNK_SIZE];
+        bytes.extend(std::iter::repeat_n(14, 8192));
         let cpu = b"checkpoint";
         let bundle = digest(b"bundle");
         let point = Point {

@@ -8,7 +8,7 @@ use crate::machine_migration::precopy::TargetPrecopyStore;
 use crate::statepoint_store::{self, DiskStamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use smolvm_checkpoint::store::CHUNK_SIZE;
+use smolvm_checkpoint::store::{ChunkedFile, CHUNK_SIZE};
 use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -64,10 +64,13 @@ pub(super) struct LiveScope {
     pub(super) ram: TargetPrecopyStore,
 }
 
+pub(super) type LiveImage = (statepoint_store::Manifest, ChunkedFile, ChunkedFile);
+
 struct LiveRam {
     prefix: String,
     cpu_objects: BTreeSet<String>,
     slots: BTreeMap<String, (usize, Vec<usize>)>,
+    image: LiveImage,
 }
 
 impl LiveRam {
@@ -89,10 +92,10 @@ impl LiveRam {
             }
             indices.push(slot);
         }
+        let cpu_objects = cpu.hashes().iter().flatten().cloned().collect();
         Ok(Self {
             prefix: format!("statepoints/{}/objects/", capture.point.representation_id),
-            cpu_objects: cpu.hashes().iter().flatten().cloned().collect(),
-            slots,
+            cpu_objects, slots, image: (point, ram, cpu),
         })
     }
 }
@@ -114,61 +117,91 @@ fn apply_ram_chunks(chunks: &mut Vec<RamChunk<'_>>) -> Result<()> {
 pub(crate) fn check_live_ram_receive(
     source: &Path, manifest: &Manifest, closure: &[u8], expected: &[u8],
 ) {
+    use crate::ipc::sha256_digest as digest;
+    use std::os::unix::fs::MetadataExt;
+
     let dest = tempfile::tempdir().unwrap();
+    let catalog = crate::catalog::Catalog::open(&dest.path().join("catalog.sqlite"), "boot", "serve").unwrap();
+    let objects = File::open(source).unwrap();
     let store = TargetPrecopyStore::open(dest.path()).unwrap();
     let memory_path = store.reserve_ram(&manifest.backup_id, expected.len() as u64).unwrap();
     let original = fs::metadata(&memory_path).unwrap();
     let item = &manifest.captures[0];
-    let native_digest = crate::ipc::sha256_digest(closure);
-    let scope = LiveScope {
-        capture: MigrationCapture {
+    let decode = |raw| backup_closure::decode_live_cut(
+        raw, &manifest.bundle_digest, &manifest.state_reader_id, &manifest.backup_id,
+    ).unwrap();
+    let send = |raw: &[u8]| {
+        let mut source_stream = crate::machine_migration::stream::open(
+            &catalog, &objects, source, decode(raw), raw.to_vec(), &digest(raw), &BTreeSet::new(),
+        ).unwrap();
+        let mut wire = Vec::new();
+        source_stream.read_to_end(&mut wire).unwrap();
+        wire
+    };
+    let receive = |raw: &[u8], wire: &[u8]| {
+        let native_digest = digest(raw);
+        let capture = MigrationCapture {
             migration_id: manifest.backup_id.clone(), points: dest.path().to_owned(),
             capture_id: item.point.capture_id.clone(), operation_id: item.commit_id.clone(),
             manifest_digest: item.manifest_digest.clone(), cut_digest: native_digest.clone(),
             source: crate::ipc::Expected { instance_id: "instance".into(),
                 incarnation_id: Some(item.point.incarnation_id.clone()), execution_epoch: item.point.execution_epoch },
-        },
-        bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
-        generations: manifest.generations.clone(),
-        ram: store.clone(),
-    };
-    let ram_member = format!("statepoints/{}/objects/{}", item.point.representation_id, &crate::ipc::sha256_digest(expected)[7..]);
-    let frame = |corrupt: bool, end: u8| {
+        };
         let (mut out, reader) = UnixStream::pair().unwrap();
-        let mut header = vec![serde_json::json!({"name":"closure.json","bytes":closure.len(),"digest":native_digest})];
-        for (name, len) in &manifest.members {
-            header.push(serde_json::json!({"name":name,"bytes":len,"digest":manifest.member_digests[name]}));
-        }
-        let header = serde_json::to_vec(&header).unwrap();
-        out.write_all(&(header.len() as u32).to_be_bytes()).unwrap();
-        out.write_all(&header).unwrap();
-        out.write_all(closure).unwrap();
-        for name in manifest.members.keys() {
-            let mut bytes = fs::read(source.join(name.strip_prefix("statepoints/").unwrap())).unwrap();
-            if corrupt && name == &ram_member {
-                bytes[0] ^= 1;
-            }
-            out.write_all(&bytes).unwrap();
-        }
-        out.write_all(&[end]).unwrap();
+        out.write_all(wire).unwrap();
         drop(out);
-        receive_with_precopy(
-            dest.path(), reader, &native_digest, &Cancel::default(), Some(&scope),
-        )
+        receive_with_precopy(dest.path(), reader, &native_digest, &Cancel::default(), Some(&LiveScope {
+            capture, bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
+            generations: manifest.generations.clone(), ram: store.clone(),
+        }))
     };
-    assert_eq!(frame(true, 0xa5).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
-    assert_eq!(fs::read(&memory_path).unwrap(), vec![0; expected.len()]);
-    assert_eq!(frame(false, 0).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+    let ram_path = |bytes: &[u8]| format!(
+        "statepoints/{}/objects/{}", item.point.representation_id, &digest(bytes)[7..],
+    );
+    let first = ram_path(&expected[..CHUNK_SIZE]);
+    let second = ram_path(&expected[CHUNK_SIZE..]);
+    let header = |wire: &[u8]| {
+        let start = 4 + u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        (serde_json::from_slice::<Vec<Member>>(&wire[4..start]).unwrap(), start)
+    };
+    let full = send(closure);
+    let (members, start) = header(&full);
+    let until_first: usize = members.iter().take_while(|member| member.name != first)
+        .map(|member| member.bytes as usize).sum();
+    let mut corrupt = full.clone();
+    corrupt[start + until_first] ^= 1;
+    assert_eq!(receive(closure, &corrupt).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+    assert_eq!(&fs::read(&memory_path).unwrap()[..CHUNK_SIZE], vec![0; CHUNK_SIZE]);
+    assert_eq!(receive(closure, &full[..full.len() - 1]).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
     assert_eq!(fs::read(&memory_path).unwrap(), expected);
-    let received = frame(false, 0xa5).unwrap();
-    assert!(!received.path().join(ram_member).exists());
-    let stage = received.path().join("statepoints");
-    let point = statepoint_store::read(&stage, &item.point, &manifest.bundle_digest, &item.commit_id).unwrap();
-    let (index, _) = statepoint_store::migration_chunk_files(&stage, &point).unwrap();
+
+    let mut cut = decode(closure);
+    cut.precopied = vec![digest(&expected[..CHUNK_SIZE])[7..].into()];
+    let delta = serde_json::to_vec(&cut).unwrap();
+    let reduced = send(&delta);
+    let (members, mut cursor) = header(&reduced);
+    for member in &members {
+        if member.name == first {
+            assert_eq!(member.precopy_hash.as_ref(), cut.precopied.first());
+        } else {
+            assert!(member.precopy_hash.is_none());
+            if member.name == second {
+                let from_source = fs::read(source.join(second.strip_prefix("statepoints/").unwrap())).unwrap();
+                assert_eq!(&reduced[cursor..cursor + member.bytes as usize], from_source);
+            }
+            cursor += member.bytes as usize;
+        }
+    }
+    assert_eq!(&reduced[cursor..], &[0xa5]);
+    let received = receive(&delta, &reduced).unwrap();
+    assert!(!received.path().join(second).exists());
+    let (_, index, _) = received.live_image.as_ref().unwrap();
     let final_ram = dest.path().join("final-ram");
-    store.finish_ram(&manifest.backup_id, &index, &Cancel::default(), &final_ram).unwrap();
-    use std::os::unix::fs::MetadataExt;
+    store.finish_ram(&manifest.backup_id, index, &Cancel::default(), &final_ram).unwrap();
     assert_eq!(fs::metadata(final_ram).unwrap().ino(), original.ino());
+    fs::remove_file(source.join(second.strip_prefix("statepoints/").unwrap())).unwrap();
+    let short = send(&delta);
+    assert!(short.len() < cursor);
 }
 
 pub(super) struct Received {
@@ -176,6 +209,7 @@ pub(super) struct Received {
     members: BTreeMap<String, (Member, Option<DiskStamp>)>,
     pub(super) written: u64,
     pub(super) live_cut: Option<Manifest>,
+    pub(super) live_image: Option<LiveImage>,
 }
 
 impl Received {
@@ -426,6 +460,13 @@ pub(super) fn receive_with_precopy(
     if end != [0xa5] || stream.read(&mut end).map_err(invalid)? != 0 {
         return Err(invalid("migration stream completion marker differs"));
     }
+    let live_image = live.map(|scope| {
+        let cut = live_cut.as_ref().ok_or_else(|| invalid("source Live cut is missing"))?;
+        Ok::<_, Fault>(match live_ram {
+            Some(layout) => layout,
+            None => LiveRam::read(stage.path(), scope, cut)?,
+        }.image)
+    }).transpose()?;
     eprintln!(
         "resourced migration receive precopy_reused_chunks={precopy_reused_chunks} precopy_reused_bytes={precopy_reused_bytes} stream_written_bytes={written} live_ram_objects={live_ram_objects} started_unix_ms={started} unix_ms={}",
         crate::boot_environment::wall_ms(),
@@ -439,6 +480,7 @@ pub(super) fn receive_with_precopy(
             .collect(),
         written,
         live_cut,
+        live_image,
     })
 }
 
