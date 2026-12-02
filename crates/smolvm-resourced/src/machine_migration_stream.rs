@@ -61,6 +61,7 @@ pub(crate) fn open(
     if cut.ram.is_some() != source_ram.is_some() {
         return Err(fenced("Live cut lost its held RAM descriptors"));
     }
+    let capture_id = cut.captures.first().map(|capture| capture.point.capture_id.clone());
     let final_ram = cut.ram.zip(source_ram);
     let points = File::open(points).map_err(io_fault)?;
     let (mut out, reader) = UnixStream::pair().map_err(io_fault)?;
@@ -82,7 +83,13 @@ pub(crate) fn open(
             }
         }
         if let Some((cut, readable)) = final_ram {
-            ram::send(&mut out, &cut, full_ram || cut.base.is_none(), readable)?;
+            let started = std::time::Instant::now();
+            let full = full_ram || cut.base.is_none();
+            let (covered, payload) = ram::send(&mut out, &cut, full, readable)?;
+            eprintln!(
+                "resourced statepoint precopy_export capture={} format=pages full={full} covered_bytes={covered} payload_bytes={payload} duration_us={} unix_ms={}",
+                capture_id.as_deref().unwrap_or_default(), started.elapsed().as_micros(), crate::boot_environment::wall_ms(),
+            );
         }
         out.write_all(&[0xa5])
     };

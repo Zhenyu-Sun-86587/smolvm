@@ -83,9 +83,10 @@ pub(crate) type ReadRam = Box<dyn FnMut(u64, &mut [u8]) -> io::Result<()> + Send
 
 pub(crate) fn send(
     destination: &mut impl Write, cut: &Cut, full: bool, mut source: ReadRam,
-) -> io::Result<()> {
+) -> io::Result<(u64, u64)> {
     destination.write_all(&[u8::from(full)])?;
     let mut buffer = vec![0; FRAME_BYTES as usize];
+    let (mut covered, mut payload) = (0, 0);
     for (offset, len) in cut.frames(full) {
         let data = &mut buffer[..len];
         source(offset, data)?;
@@ -98,9 +99,11 @@ pub(crate) fn send(
         destination.write_all(&header)?;
         if !zero {
             destination.write_all(data)?;
+            payload += len as u64;
         }
+        covered += len as u64;
     }
-    Ok(())
+    Ok((covered, payload))
 }
 
 pub(crate) fn read_mode(source: &mut impl Read) -> io::Result<bool> {
@@ -141,4 +144,28 @@ pub(crate) fn receive<E>(
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_ranges_must_be_sorted_aligned_and_cover_missing_slots() {
+        let mut cut = Cut {
+            bytes: 5 * PAGE_BYTES,
+            base: Some(Round { session: 1, hold_token: "1".repeat(32), round: 1 }),
+            ranges: vec![[0, PAGE_BYTES], [PAGE_BYTES, 2 * PAGE_BYTES], [4 * PAGE_BYTES, PAGE_BYTES]],
+        };
+        assert!(cut.validate(cut.bytes).is_ok());
+        assert!(cut.covers(0, 3 * PAGE_BYTES));
+        assert!(!cut.covers(PAGE_BYTES, 5 * PAGE_BYTES));
+        cut.ranges[1] = [PAGE_BYTES / 2, PAGE_BYTES];
+        assert!(cut.validate(cut.bytes).is_err());
+        cut.ranges[1] = [0, 2 * PAGE_BYTES];
+        assert!(cut.validate(cut.bytes).is_err());
+        cut.ranges[1] = [u64::MAX - PAGE_BYTES + 1, 2 * PAGE_BYTES];
+        assert!(cut.validate(cut.bytes).is_err());
+        assert!(Cut::full(5 * PAGE_BYTES).validate(5 * PAGE_BYTES).is_ok());
+    }
 }

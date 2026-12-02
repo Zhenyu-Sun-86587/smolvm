@@ -269,7 +269,9 @@ impl LiveCut {
             .open(staging.join(LIVE_CUT_FILE))?;
         closure.ram = Some(ram);
         closure.member_digests = digests.unwrap();
-        file.write_all(closure.encode(None)?.as_bytes())?;
+        let raw = closure.encode(None)?;
+        statepoint_store::check_export_write(&file, raw.len() as u64)?;
+        file.write_all(raw.as_bytes())?;
         file.sync_all()
     }
 }
