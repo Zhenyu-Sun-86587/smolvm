@@ -137,6 +137,19 @@ impl IncomingRam {
         Ok(())
     }
 
+    fn verify_path(&self, path: &Path) -> Result<()> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+            .map_err(|error| if error.kind() == io::ErrorKind::NotFound {
+                precopy_unavailable("the original prepared RAM path was lost")
+            } else {
+                precopy_invalid(error)
+            })?;
+        if statepoint_store::file_stamp(&file).map_err(precopy_invalid)? != self.stamp {
+            return Err(precopy_invalid("the original prepared RAM path changed"));
+        }
+        Ok(())
+    }
+
     fn write(&mut self, offset: u64, length: usize, data: Option<&[u8]>) -> Result<()> {
         self.verify()?;
         if offset.checked_add(length as u64).is_none_or(|end| end > self.bytes)
@@ -200,17 +213,7 @@ impl TargetPrecopyStore {
 
     pub(crate) fn begin_final(&self, migration: &str, cut: &Cut, full: bool) -> Result<()> {
         self.with_ram(migration, |ram| {
-            let source = self.root.join(migration).join("memory.raw");
-            let opened = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(source)
-                .map_err(|error| if error.kind() == io::ErrorKind::NotFound {
-                    precopy_unavailable("the original prepared RAM path was lost")
-                } else {
-                    precopy_invalid(error)
-                })?;
-            if statepoint_store::file_stamp(&opened).map_err(precopy_invalid)? != ram.stamp {
-                return Err(precopy_invalid("the original prepared RAM path changed"));
-            }
-            ram.verify()?;
+            ram.verify_path(&self.root.join(migration).join("memory.raw"))?;
             cut.validate(ram.bytes).map_err(precopy_invalid)?;
             if full {
                 ram.round = None;
@@ -243,10 +246,8 @@ impl TargetPrecopyStore {
         let mut state = self.inner.lock().unwrap();
         let ram = state.get(migration).ok_or_else(|| precopy_unavailable("missing prepared target RAM"))?;
         let source = self.root.join(migration).join("memory.raw");
-        ram.verify()?;
-        if statepoint_store::file_stamp(&File::open(&source).map_err(precopy_invalid)?).map_err(precopy_invalid)? != ram.stamp
-            || ram.bytes != bytes || ram.completed.as_deref() != Some(cut_digest)
-        {
+        ram.verify_path(&source)?;
+        if ram.bytes != bytes || ram.completed.as_deref() != Some(cut_digest) {
             return Err(precopy_invalid("incoming RAM has no completed exact held cut"));
         }
         ram.file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400)).map_err(precopy_invalid)?;

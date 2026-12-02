@@ -176,18 +176,16 @@ impl StatePoints {
         }
         let disks = statepoint_capture::open_disks(catalog, objects, &record.point.disk_generations)
             .map_err(statepoint_backing_fault)?;
-        if statepoint_store::disk_stamps(&disks).map_err(host_io)? != stamps {
+        if let Err(error) = statepoint_store::verify_disk_stamps(&disks, &stamps) {
             eprintln!("resourced incoming StatePoint disk stamp changed capture={}", record.point.capture_id);
-            return Err(integrity(io::Error::other("a verified migration disk changed")));
+            return Err(integrity(error));
         }
-        let manifest = statepoint_store::read(&self.directory, &record.point,
-            &catalog.operation(&record.operation_id)?.bundle_digest, &record.operation_id).map_err(integrity)?;
-        let digest = manifest.digest().map_err(integrity)?;
-        if record.manifest_digest.as_ref() != Some(&digest) {
-            return Err(integrity(io::Error::other("the prepared migration image differs from its receipt")));
-        }
+        let digest = record.manifest_digest.as_ref()
+            .ok_or_else(|| integrity(io::Error::other("prepared migration image has no manifest")))?;
+        let manifest = statepoint_store::read_verified(&self.directory, &record.point,
+            &catalog.operation(&record.operation_id)?.bundle_digest, &record.operation_id, digest).map_err(integrity)?;
         let (checkpoint, ram) = statepoint_store::local_migration_assets(&self.directory, &manifest).map_err(integrity)?;
-        Ok(Some(((digest, checkpoint, ram), disks)))
+        Ok(Some(((digest.clone(), checkpoint, ram), disks)))
     }
 
     pub fn begin(
@@ -290,7 +288,7 @@ impl StatePoints {
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
             statepoint_store::write_capture(
                 &directory, point, bundle, commit_id, &capture.checkpoint,
-                &mut statepoint_store::RamReader::new(&capture), opened, &verified_disks, mounts, output,
+                &mut statepoint_store::RamReader::new(capture.descriptor, capture.backings), opened, &verified_disks, mounts, output,
             )
         })
             .map_err(host_io)?;

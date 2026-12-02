@@ -206,11 +206,11 @@ fn enumerate(
     Ok(())
 }
 
-fn digest_members(root: &File, prefix: &str, members: &BTreeMap<String, u64>, cancel: &Cancel) -> io::Result<BTreeMap<String, String>> {
+fn digest_members(root: &File, members: &BTreeMap<String, u64>, cancel: &Cancel) -> io::Result<BTreeMap<String, String>> {
     let members: Vec<_> = members.iter().collect();
     let hash = |entries: &[(&String, &u64)]| {
         entries.iter().map(|&(name, bytes)| {
-            let mut file = open_member(root, name.strip_prefix(prefix).unwrap())?;
+            let mut file = open_member(root, name.strip_prefix("statepoints/").unwrap())?;
             let hash = hash_file(&mut file, Some(cancel))?;
             if file.stream_position()? != *bytes || file.metadata()?.len() != *bytes {
                 return Err(io::Error::other("StatePoint member changed while pinning"));
@@ -239,21 +239,31 @@ pub(crate) struct LiveCut {
 
 impl LiveCut {
     pub(crate) fn write(
-        mut self, staging: &Path, point: &statepoint_store::Manifest, ram: crate::machine_migration::ram::Cut,
+        mut self, staging: &Path, point: &statepoint_store::Manifest, encoded: &[u8],
+        has_mounts: bool, ram: crate::machine_migration::ram::Cut,
     ) -> io::Result<()> {
-        let cancel = Cancel::without_deadline();
+        use statepoint_store::{CHECKPOINT, MANIFEST, TRANSFER_ASSETS};
         let representation = &point.statepoint.representation_id;
         let mut closure = Manifest::new(
             LIVE_CUT_SCHEMA, self.migration_id, point.required_bundle.clone(), self.reader, point.statepoint.disk_generations.clone(),
         );
-        enumerate(staging, Path::new(representation), 0, &mut closure.members, &cancel)?;
-        let prefix = format!("statepoints/{representation}/");
-        closure.members.retain(|name, _| {
-            name.strip_prefix(&prefix).is_some_and(statepoint_store::is_transfer_asset)
-        });
-        let mut digests = Some(digest_members(
-            &File::open(staging)?, &prefix, &closure.members, &cancel,
-        )?);
+        let point_digest = digest(encoded);
+        let mut digests = BTreeMap::new();
+        for asset in TRANSFER_ASSETS {
+            let (bytes, hash) = match asset {
+                MANIFEST => (encoded.len() as u64, point_digest.clone()),
+                CHECKPOINT => (point.statepoint.checkpoint_bytes, point.statepoint.checkpoint_digest.clone()),
+                _ if has_mounts => {
+                    let mut file = open_member(&File::open(staging)?, asset)?;
+                    (file.metadata()?.len(), sha256_reader(&mut file)?)
+                }
+                _ => continue,
+            };
+            let name = format!("statepoints/{representation}/{asset}");
+            closure.members.insert(name.clone(), bytes);
+            digests.insert(name, hash);
+        }
+        let mut digests = Some(digests);
         for (id, hash, bytes) in point.disk_hashes() {
             let spec = self.blocks.remove(id).ok_or_else(|| io::Error::other("verified disk is outside the Live cut"))?;
             closure.add_block(spec, hash.to_owned(), bytes, &mut digests);
@@ -263,7 +273,7 @@ impl LiveCut {
         }
         closure.captures.push(Capture {
             point: point.statepoint.clone(), commit_id: point.commit_id.clone(),
-            manifest_digest: point.digest()?, origin: Some(self.origin),
+            manifest_digest: point_digest, origin: Some(self.origin),
         });
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
@@ -399,7 +409,7 @@ impl Plan {
                 .map_err(corrupt)?;
             if let Some(digests) = &mut member_digests {
                 let root = File::open(point_store).map_err(corrupt)?;
-                digests.extend(digest_members(&root, "statepoints/", &members, cancel).map_err(corrupt)?);
+                digests.extend(digest_members(&root, &members, cancel).map_err(corrupt)?);
             }
             self.manifest.members.extend(members);
         }
@@ -1143,7 +1153,7 @@ mod tests {
         )
         .unwrap();
         let closure = serde_json::to_string(&manifest).unwrap();
-        let digest_map = digest_members(&File::open(&points).unwrap(), "statepoints/", &manifest.members, &cancel).unwrap();
+        let digest_map = digest_members(&File::open(&points).unwrap(), &manifest.members, &cancel).unwrap();
         assert_eq!(manifest.members.len(), 2);
         let member = "statepoints/p1/pack/ram";
         assert_eq!(manifest.members[member], 3);

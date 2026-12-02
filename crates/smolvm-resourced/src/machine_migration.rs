@@ -1014,13 +1014,13 @@ fn read_source_cut(points: &Path, input: &Input, record: &Record) -> Result<(Str
         points, &record.point.representation_id, &input.ticket().id,
         &input.endpoint().bundle_digest, &input.endpoint().reader_id,
     )?;
-    let manifest = crate::statepoint_store::read(points, &record.point, &input.endpoint().bundle_digest, &record.operation_id)
+    check_cut_capture(&resolved.1, record)?;
+    let expected = record.manifest_digest.as_deref().ok_or_else(|| fenced("held StatePoint has no manifest"))?;
+    let manifest = crate::statepoint_store::read_verified(
+        points, &record.point, &input.endpoint().bundle_digest, &record.operation_id, expected)
         .map_err(crate::statepoint_capture::host_io)?;
     crate::statepoint_store::verify_held_ram(&manifest, resolved.1.ram.as_ref().unwrap())
         .map_err(crate::statepoint_capture::host_io)?;
-    if Some(manifest.digest().map_err(crate::statepoint_capture::host_io)?).as_ref() != record.manifest_digest.as_ref() {
-        return Err(fenced("held RAM differs from the original source StatePoint"));
-    }
     Ok(resolved)
 }
 
@@ -1201,7 +1201,6 @@ fn hold_source(
             |row| row.get(0),
         )?;
         let (manifest, contents, _) = read_source_cut(points, input, &record)?;
-        check_cut_capture(&contents, &record)?;
         if cut_blocks(catalog, &record.point.disk_generations)? != contents.blocks {
             return Err(fenced("Live cut differs from the sealed source disk ancestry"));
         }
@@ -3216,7 +3215,7 @@ fn held_ram_reader(catalog: &Catalog, boot: &str, record: &Record) -> Result<ram
     if crate::statepoint_store::Point::new(&execution, &record.export, &capture, record.point.disk_generations.clone()) != record.point {
         return Err(fenced("held RAM descriptors differ from the original capture"));
     }
-    let source = crate::statepoint_store::FlatRamMap::new(capture);
+    let source = crate::statepoint_store::RamReader::new(capture.descriptor, capture.backings);
     Ok(Box::new(move |offset, bytes| source.read_at(offset, bytes)))
 }
 

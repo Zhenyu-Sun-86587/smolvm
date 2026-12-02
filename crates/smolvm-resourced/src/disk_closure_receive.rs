@@ -243,11 +243,8 @@ pub(super) fn receive(
     let live_image = live.map(|scope| {
         let cut = live_cut.as_ref().ok_or_else(|| invalid("source Live cut is missing"))?;
         let item = &cut.captures[0];
-        let point = statepoint_store::read(&stage.path().join("statepoints"), &item.point, &scope.bundle, &item.commit_id)
-            .map_err(invalid)?;
-        if point.digest().map_err(invalid)? != scope.capture.manifest_digest {
-            return Err(invalid("incoming StatePoint differs from source hold"));
-        }
+        let point = statepoint_store::read_verified(&stage.path().join("statepoints"), &item.point,
+            &scope.bundle, &item.commit_id, &scope.capture.manifest_digest).map_err(invalid)?;
         let pages = cut.ram.as_ref().ok_or_else(|| invalid("missing final RAM coverage"))?;
         statepoint_store::verify_held_ram(&point, pages).map_err(invalid)?;
         let full = ram::read_mode(&mut stream).map_err(invalid)?;

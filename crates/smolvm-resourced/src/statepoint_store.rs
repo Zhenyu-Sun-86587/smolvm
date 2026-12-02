@@ -14,8 +14,8 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Instant;
 
-const MANIFEST: &str = "CaptureManifest.json";
-const CHECKPOINT: &str = "checkpoint.bin";
+pub(crate) const MANIFEST: &str = "CaptureManifest.json";
+pub(crate) const CHECKPOINT: &str = "checkpoint.bin";
 const MEMORY: &str = "memory.bin";
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 const PORTABLE: &str = "smolvm-checkpoint-zstd-sha256-v1";
@@ -23,8 +23,10 @@ const HELD: &str = "smolvm-migration-held-pages-v1";
 const LOCAL: &str = "smolvm-statepoint-sparse-ram-v1";
 pub(crate) const PORTABLE_CACHE: &str = ".portable";
 
+pub(crate) const TRANSFER_ASSETS: [&str; 3] = [MANIFEST, CHECKPOINT, crate::saved_files::SIDECAR];
+
 pub(crate) fn is_transfer_asset(name: &str) -> bool {
-    matches!(name, MANIFEST | CHECKPOINT | crate::saved_files::SIDECAR)
+    TRANSFER_ASSETS.contains(&name)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -219,13 +221,19 @@ pub(crate) fn file_stamp(file: &File) -> io::Result<DiskStamp> {
     })
 }
 
-pub(crate) fn disk_stamps(
+pub(crate) fn verify_disk_stamps(
     disks: &BTreeMap<String, File>,
-) -> io::Result<BTreeMap<String, DiskStamp>> {
-    disks
-        .iter()
-        .map(|(id, file)| Ok((id.clone(), file_stamp(file)?)))
-        .collect()
+    stamps: &BTreeMap<String, DiskStamp>,
+) -> io::Result<()> {
+    if !disks.keys().eq(stamps.keys()) {
+        return Err(invalid("the verified migration disk set changed"));
+    }
+    for (id, file) in disks {
+        if file_stamp(file)? != stamps[id] {
+            return Err(invalid("a verified migration disk changed"));
+        }
+    }
+    Ok(())
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -346,66 +354,27 @@ fn disk_digests_verified(
     Ok((assets, computed))
 }
 
-pub(crate) struct RamReader<'a> {
-    capture: &'a Capture,
-    extents: std::vec::IntoIter<&'a crate::escrow::Extent>,
-    current: Option<&'a crate::escrow::Extent>,
+pub(crate) struct RamReader {
+    backings: BTreeMap<String, crate::escrow::Backing>,
+    extents: Vec<(u64, u64, crate::escrow::Extent)>,
+    size: u64,
     cursor: u64,
 }
 
-impl<'a> RamReader<'a> {
-    pub(crate) fn new(capture: &'a Capture) -> Self {
-        let mut extents = capture
-            .descriptor
-            .regions
-            .iter()
-            .flat_map(|region| &region.extents)
-            .collect::<Vec<_>>()
-            .into_iter();
-        let current = extents.next();
-        Self {
-            capture,
-            extents,
-            current,
-            cursor: 0,
-        }
-    }
-}
-
-impl Read for RamReader<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let Some(extent) = self.current else {
-            return Ok(0);
-        };
-        let count = (extent.length - self.cursor).min(output.len() as u64) as usize;
-        self.capture.backings[&extent.backing_id].file
-            .read_exact_at(&mut output[..count], extent.backing_offset + self.cursor)?;
-        self.cursor += count as u64;
-        if self.cursor == extent.length {
-            self.current = self.extents.next();
-            self.cursor = 0;
-        }
-        Ok(count)
-    }
-}
-
-pub(crate) struct FlatRamMap {
-    backings: BTreeMap<String, crate::escrow::Backing>,
-    extents: Vec<(u64, u64, crate::escrow::Extent)>,
-}
-
-impl FlatRamMap {
-    pub(crate) fn new(capture: Capture) -> Self {
+impl RamReader {
+    pub(crate) fn new(
+        descriptor: crate::escrow::Descriptor, backings: BTreeMap<String, crate::escrow::Backing>,
+    ) -> Self {
         let mut extents = Vec::new();
         let mut offset = 0u64;
-        for region in capture.descriptor.regions {
+        for region in descriptor.regions {
             for extent in region.extents {
                 let end = offset + extent.length;
                 extents.push((offset, end, extent));
                 offset = end;
             }
         }
-        Self { backings: capture.backings, extents }
+        Self { backings, extents, size: offset, cursor: 0 }
     }
 
     pub(crate) fn read_at(&self, mut flat_offset: u64, out: &mut [u8]) -> io::Result<()> {
@@ -434,6 +403,15 @@ impl FlatRamMap {
             idx += 1;
         }
         Ok(())
+    }
+}
+
+impl Read for RamReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let count = (self.size - self.cursor).min(output.len() as u64) as usize;
+        self.read_at(self.cursor, &mut output[..count])?;
+        self.cursor += count as u64;
+        Ok(count)
     }
 }
 
@@ -534,9 +512,10 @@ pub(crate) fn write_capture(
         required_bundle,
         commit_id,
     };
-    write_manifest(staging.path(), &manifest, mountinfo)?;
+    let has_mounts = mountinfo.is_some();
+    let encoded = write_manifest(staging.path(), &manifest, mountinfo)?;
     if let MemoryOutput::Live(cut, ram) = output {
-        cut.write(staging.path(), &manifest, ram)?;
+        cut.write(staging.path(), &manifest, &encoded, has_mounts, ram)?;
     }
     publish_artifact(directory, staging.path(), &manifest)?;
     Ok((manifest, computed))
@@ -552,7 +531,7 @@ fn publish_manifest(
     publish_artifact(directory, staging, manifest)
 }
 
-fn write_manifest(staging: &Path, manifest: &Manifest, mountinfo: Option<Vec<u8>>) -> io::Result<()> {
+fn write_manifest(staging: &Path, manifest: &Manifest, mountinfo: Option<Vec<u8>>) -> io::Result<Vec<u8>> {
     let mut header = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -565,7 +544,7 @@ fn write_manifest(staging: &Path, manifest: &Manifest, mountinfo: Option<Vec<u8>
     if let Some(raw) = mountinfo {
         crate::saved_files::write_mounts(staging, manifest, raw)?;
     }
-    Ok(())
+    Ok(encoded)
 }
 
 fn publish_artifact(directory: &Path, staging: &Path, manifest: &Manifest) -> io::Result<()> {
@@ -702,12 +681,27 @@ pub(crate) fn read(
     bundle: &str,
     commit_id: &str,
 ) -> io::Result<Manifest> {
+    read_manifest(directory, expected, bundle, commit_id, None)
+}
+
+pub(crate) fn read_verified(
+    directory: &Path, expected: &Point, bundle: &str, commit_id: &str, expected_digest: &str,
+) -> io::Result<Manifest> {
+    read_manifest(directory, expected, bundle, commit_id, Some(expected_digest))
+}
+
+fn read_manifest(
+    directory: &Path, expected: &Point, bundle: &str, commit_id: &str, expected_digest: Option<&str>,
+) -> io::Result<Manifest> {
     let artifact = directory.join(&expected.representation_id);
     let file = File::open(artifact.join(MANIFEST))?;
     let mut bytes = Vec::new();
     file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(invalid("StatePoint manifest is oversized"));
+    }
+    if expected_digest.is_some_and(|expected| digest(&bytes) != expected) {
+        return Err(invalid("StatePoint manifest differs from its receipt"));
     }
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     if &manifest.statepoint != expected
@@ -1129,11 +1123,12 @@ mod tests {
         assert_eq!(committed, manifest.digest().unwrap());
         let (file, proof) = blocks::open_for_statepoint_verification(&root, &object).unwrap();
         assert_eq!(proof.is_some(), durable.is_some());
-        let before = disk_stamps(&disk(file.try_clone().unwrap())).unwrap();
+        let before = BTreeMap::from([("disk".to_string(), file_stamp(&file).unwrap())]);
+        verify_disk_stamps(&disk(file.try_clone().unwrap()), &before).unwrap();
         data.write_all_at(b"changed", 0).unwrap();
         let alternate_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
         data.set_times(fs::FileTimes::new().set_modified(alternate_time)).unwrap();
-        assert!(disk_stamps(&disk(file.try_clone().unwrap())).unwrap() != before);
+        assert!(verify_disk_stamps(&disk(file.try_clone().unwrap()), &before).is_err());
         assert_eq!(
             materialize(temp.path(), &manifest, disk(file)).unwrap_err().kind(),
             io::ErrorKind::InvalidData
