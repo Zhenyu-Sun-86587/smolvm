@@ -200,6 +200,16 @@ impl TargetPrecopyStore {
 
     pub(crate) fn begin_final(&self, migration: &str, cut: &Cut, full: bool) -> Result<()> {
         self.with_ram(migration, |ram| {
+            let source = self.root.join(migration).join("memory.raw");
+            let opened = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(source)
+                .map_err(|error| if error.kind() == io::ErrorKind::NotFound {
+                    precopy_unavailable("the original prepared RAM path was lost")
+                } else {
+                    precopy_invalid(error)
+                })?;
+            if statepoint_store::file_stamp(&opened).map_err(precopy_invalid)? != ram.stamp {
+                return Err(precopy_invalid("the original prepared RAM path changed"));
+            }
             ram.verify()?;
             cut.validate(ram.bytes).map_err(precopy_invalid)?;
             if full {
@@ -899,6 +909,8 @@ mod tests {
 
         OpenOptions::new().write(true).open(&ram).unwrap().write_all_at(b"bad", CHUNK_SIZE as u64).unwrap();
         assert_eq!(store.begin_final("mig-1", &Cut::full((2 * CHUNK_SIZE) as u64), true).unwrap_err().code, "E_BACKUP_CLOSURE_INVALID");
+        fs::remove_file(&ram).unwrap();
+        assert_eq!(store.begin_final("mig-1", &Cut::full((2 * CHUNK_SIZE) as u64), true).unwrap_err().code, "E_MIGRATION_PRECOPY_UNAVAILABLE");
         store.remove("mig-1");
         assert!(!ram.exists());
         assert_eq!(store.begin_final("mig-1", &Cut::full((2 * CHUNK_SIZE) as u64), true).unwrap_err().code, "E_MIGRATION_PRECOPY_UNAVAILABLE");
