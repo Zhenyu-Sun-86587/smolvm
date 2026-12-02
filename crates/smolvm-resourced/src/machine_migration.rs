@@ -2642,7 +2642,7 @@ impl crate::worker::Worker {
         };
         let hash = digest(&raw);
         let body = stream::open(&self.catalog, &self.objects, self.statepoints.directory(), cut, raw,
-            &hash, &roots, reader, full_ram)?;
+            &roots, reader, full_ram)?;
         Ok((json!({"migration_id":ticket.id,"manifest_digest":hash}), body))
     }
 

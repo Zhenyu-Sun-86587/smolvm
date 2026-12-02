@@ -1,13 +1,12 @@
 //! Local transport from the Node to a Worker-owned migration staging directory.
 
 use super::MigrationCapture;
-use crate::machine_migration::ram;
+use crate::machine_migration::{ram, stream::DISK_FRAME, stream::members};
 use crate::backup_closure::{self, Manifest};
 use crate::bulk_work::Cancel;
-use crate::ipc::{Fault, Result, valid_digest};
+use crate::ipc::{Fault, Result, sha256_digest};
 use crate::machine_migration::precopy::TargetPrecopyStore;
 use crate::statepoint_store::{self, DiskStamp};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Socket, Type};
 use std::collections::BTreeMap;
@@ -19,9 +18,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const HEADER_LIMIT: usize = 32 << 20;
-const MEMBER_LIMIT: u64 = 5 << 40;
-const DISK_FRAME: usize = 64 << 10;
 const PREFIX: &str = ".receive-";
 
 fn invalid(error: impl ToString) -> Fault {
@@ -38,34 +34,17 @@ pub(super) fn clear_interrupted(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Member {
-    name: String,
-    bytes: u64,
-    digest: String,
-}
-
-impl Member {
-    fn matches(&self, manifest: &Manifest) -> bool {
-        self.name == "closure.json" || (manifest.members.get(&self.name) == Some(&self.bytes)
-            && (manifest.member_digests.is_empty() || manifest.member_digests.get(&self.name) == Some(&self.digest)))
-    }
-}
-
 pub(super) struct LiveScope {
     pub(super) capture: MigrationCapture,
-    pub(super) bundle: String,
-    pub(super) reader: String,
     pub(super) generations: Vec<String>,
     pub(super) ram: TargetPrecopyStore,
 }
 
 pub(super) struct Received {
     stage: tempfile::TempDir,
-    members: BTreeMap<String, (Member, Option<DiskStamp>)>,
+    disks: BTreeMap<String, DiskStamp>,
     pub(super) written: u64,
-    pub(super) live_cut: Option<Manifest>,
+    pub(super) manifest: Option<Manifest>,
     pub(super) live_image: Option<statepoint_store::Manifest>,
 }
 
@@ -74,33 +53,9 @@ impl Received {
         self.stage.path()
     }
 
-    pub(super) fn check_manifest(&self, manifest: &Manifest) -> Result<()> {
-        for (member, _) in self.members.values() {
-            if !member.matches(manifest) {
-                return Err(invalid("stream member differs from the native closure"));
-            }
-        }
-        Ok(())
+    pub(super) fn verified_stamp(&self, id: &str) -> Option<&DiskStamp> {
+        self.disks.get(id)
     }
-
-    pub(super) fn verified_stamp(&self, name: &str, bytes: u64, digest: &str) -> Option<&DiskStamp> {
-        self.members
-            .get(name)
-            .filter(|(member, _)| member.bytes == bytes && member.digest == digest)
-            .and_then(|(_, stamp)| stamp.as_ref())
-    }
-}
-
-fn valid_name(name: &str) -> bool {
-    let count = name.split('/').count();
-    (1..=8).contains(&count)
-        && name.split('/').all(|part| {
-            (1..=255).contains(&part.len())
-                && !matches!(part, "." | "..")
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-        })
 }
 
 struct Stream<'a> {
@@ -145,6 +100,8 @@ pub(super) fn receive(
     root: &Path,
     socket: UnixStream,
     native_digest: &str,
+    bundle: &str,
+    reader: &str,
     cancel: &Cancel,
     live: Option<&LiveScope>,
 ) -> Result<Received> {
@@ -152,61 +109,49 @@ pub(super) fn receive(
     let mut stream = Stream { socket, cancel };
     let mut prefix = [0; 4];
     stream.read_exact(&mut prefix).map_err(invalid)?;
-    let header_size = u32::from_be_bytes(prefix) as usize;
-    if header_size == 0 || header_size > HEADER_LIMIT {
-        return Err(invalid("invalid migration stream header length"));
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > backup_closure::MAX_MANIFEST {
+        return Err(invalid("invalid migration stream manifest length"));
     }
-    let mut header = vec![0; header_size];
-    stream.read_exact(&mut header).map_err(invalid)?;
-    let members: Vec<Member> = serde_json::from_slice(&header).map_err(invalid)?;
-    if !members.windows(2).all(|pair| pair[0].name < pair[1].name)
-        || members
-            .iter()
-            .any(|m| !valid_name(&m.name) || m.bytes > MEMBER_LIMIT || !valid_digest(&m.digest))
-        || !members
-            .iter()
-            .any(|m| m.name == "closure.json" && m.digest == native_digest && m.bytes <= 16 << 20)
-    {
-        return Err(invalid(
-            "migration stream member scope differs from the request",
-        ));
+    let mut raw = vec![0; length];
+    stream.read_exact(&mut raw).map_err(invalid)?;
+    if sha256_digest(&raw) != native_digest || live.is_some_and(|live| live.capture.cut_digest != native_digest) {
+        return Err(invalid("migration manifest digest differs from the original transfer"));
     }
+    let manifest = if let Some(live) = live {
+        let cut = backup_closure::decode_live_cut(&raw, bundle, reader, &live.capture.migration_id).map_err(invalid)?;
+        super::migration_capture(&cut, &live.capture, &live.generations)?;
+        cut
+    } else {
+        let archive = backup_closure::decode_disk_transfer(&raw, bundle, reader).map_err(invalid)?;
+        if !archive.captures.is_empty() {
+            return Err(invalid("migration disk stream requires a disk-only closure"));
+        }
+        archive
+    };
+    let members = members(&manifest)?;
     crate::admission::require_storage_write(&File::open(root).map_err(invalid)?, 16 * 1024)?;
     let stage = tempfile::Builder::new()
         .prefix(PREFIX)
         .tempdir_in(root)
         .map_err(invalid)?;
     let mut written = 0u64;
-    let mut live_cut = None;
     let mut buffer = vec![0u8; 256 << 10];
     let zeros = vec![0u8; DISK_FRAME];
-    let mut stamps = Vec::with_capacity(members.len());
-    for member in &members {
-        let target = stage.path().join(&member.name);
-        // Metadata precedes objects in the ordered stream. The original
-        // StatePoint digest authenticates the index before any page writes.
-        if let Some(live) = live {
-            if member.name == "closure.json" {
-                let mut raw = vec![0; member.bytes as usize];
-                stream.read_exact(&mut raw).map_err(invalid)?;
-                if crate::ipc::sha256_digest(&raw) != live.capture.cut_digest {
-                    return Err(invalid("Live cut digest differs from the held source"));
-                }
-                let cut = backup_closure::decode_live_cut(
-                    &raw, &live.bundle, &live.reader, &live.capture.migration_id,
-                ).map_err(invalid)?;
-                super::migration_capture(&cut, &live.capture, &live.generations)?;
-                if members.iter().any(|candidate| !candidate.matches(&cut)) {
-                    return Err(invalid("stream member differs from the authenticated Live cut"));
-                }
-                live_cut = Some(cut);
-                stamps.push(None);
-                continue;
+    let mut disks = BTreeMap::new();
+    for member in members {
+        let sparse = member.block.is_some();
+        if sparse {
+            let mut present = [0];
+            stream.read_exact(&mut present).map_err(invalid)?;
+            match present {
+                [0] if member.may_omit() => continue,
+                [1] => (),
+                _ => return Err(invalid("invalid migration disk presence marker")),
             }
         }
-        let mut out = create_member(&target)?;
+        let mut out = create_member(&stage.path().join(member.name))?;
         let (mut remaining, mut digest) = (member.bytes, Sha256::new());
-        let sparse = member.name.starts_with("blocks/");
         let max = if sparse { DISK_FRAME } else { buffer.len() };
         while remaining > 0 {
             let length = remaining.min(max as u64) as usize;
@@ -238,14 +183,15 @@ pub(super) fn receive(
             out.set_len(member.bytes).map_err(invalid)?;
         }
         out.sync_all().map_err(invalid)?;
-        stamps.push(Some(statepoint_store::file_stamp(&out).map_err(invalid)?));
+        if let Some(spec) = member.block {
+            disks.insert(spec.resource_id.clone(), statepoint_store::file_stamp(&out).map_err(invalid)?);
+        }
     }
     let live_image = live.map(|scope| {
-        let cut = live_cut.as_ref().ok_or_else(|| invalid("source Live cut is missing"))?;
-        let item = &cut.captures[0];
+        let item = &manifest.captures[0];
         let point = statepoint_store::read_verified(&stage.path().join("statepoints"), &item.point,
-            &scope.bundle, &item.commit_id, &scope.capture.manifest_digest).map_err(invalid)?;
-        let pages = cut.ram.as_ref().ok_or_else(|| invalid("missing final RAM coverage"))?;
+            bundle, &item.commit_id, &scope.capture.manifest_digest).map_err(invalid)?;
+        let pages = manifest.ram.as_ref().ok_or_else(|| invalid("missing final RAM coverage"))?;
         statepoint_store::verify_held_ram(&point, pages).map_err(invalid)?;
         let full = ram::read_mode(&mut stream).map_err(invalid)?;
         let id = &scope.capture.migration_id;
@@ -268,15 +214,7 @@ pub(super) fn receive(
         crate::boot_environment::wall_ms(),
     );
     Ok(Received {
-        stage,
-        members: members
-            .into_iter()
-            .zip(stamps)
-            .map(|(member, stamp)| (member.name.clone(), (member, stamp)))
-            .collect(),
-        written,
-        live_cut,
-        live_image,
+        stage, disks, written, manifest: Some(manifest), live_image,
     })
 }
 
@@ -308,7 +246,7 @@ pub(crate) mod tests {
         let decode = || backup_closure::decode_live_cut(
             closure, &manifest.bundle_digest, &manifest.state_reader_id, id,
         ).unwrap();
-        let send = |full| {
+        let send = |full| -> Result<Vec<u8>> {
             let ram = expected.to_vec();
             let read: ram::ReadRam = Box::new(move |offset, output| {
                 let start = offset as usize;
@@ -316,12 +254,12 @@ pub(crate) mod tests {
                 Ok(())
             });
             let mut source_stream = crate::machine_migration::stream::open(
-                &catalog, &objects, source, decode(), closure.to_vec(), &native_digest,
+                &catalog, &objects, source, decode(), closure.to_vec(),
                 &std::collections::BTreeSet::new(), Some(read), full,
-            ).unwrap();
+            )?;
             let mut wire = Vec::new();
             source_stream.read_to_end(&mut wire).unwrap();
-            wire
+            Ok(wire)
         };
         let receive_frame = |wire: &[u8]| {
             let capture = MigrationCapture {
@@ -334,14 +272,15 @@ pub(crate) mod tests {
             let (mut out, reader) = UnixStream::pair().unwrap();
             thread::scope(|threads| {
                 threads.spawn(move || { let _ = out.write_all(wire); });
-                receive(dest.path(), reader, &native_digest, &Cancel::default(), Some(&LiveScope {
-                    capture, bundle: manifest.bundle_digest.clone(), reader: manifest.state_reader_id.clone(),
+                receive(dest.path(), reader, &native_digest, &manifest.bundle_digest, &manifest.state_reader_id,
+                    &Cancel::default(), Some(&LiveScope {
+                    capture,
                     generations: manifest.generations.clone(), ram: store.clone(),
                 }))
             })
         };
-        let delta = send(false);
-        let full = send(true);
+        let delta = send(false).unwrap();
+        let full = send(true).unwrap();
         assert_eq!(receive_frame(&delta).err().unwrap().code, "E_MIGRATION_PRECOPY_UNAVAILABLE");
         receive_frame(&full).unwrap();
         let full_image = dest.path().join("full.raw");
@@ -360,8 +299,8 @@ pub(crate) mod tests {
         store.end_round(id, scope).unwrap();
         // The delta moves one data page and one explicit zero page, with no cold prefix.
         let header_end = 4 + u32::from_be_bytes(delta[..4].try_into().unwrap()) as usize;
-        let members: Vec<Member> = serde_json::from_slice(&delta[4..header_end]).unwrap();
-        let ram_start = header_end + members.iter().map(|member| member.bytes as usize).sum::<usize>();
+        assert_eq!(&delta[4..header_end], closure);
+        let ram_start = header_end + manifest.members.values().sum::<u64>() as usize;
         assert_eq!(delta[ram_start], 0);
         assert_eq!(&delta[ram_start + 1..ram_start + 9], &(CHUNK_SIZE as u64).to_be_bytes());
         assert_eq!(delta.len() - ram_start, 1 + 2 * 45 + 4096 + 1);
@@ -388,53 +327,52 @@ pub(crate) mod tests {
             panic!("a published exact inode survives a Worker restart");
         }).unwrap());
         fs::remove_file(source.join("image/checkpoint.bin")).unwrap();
-        assert_eq!(receive_frame(&send(false)).err().unwrap().code, "E_BACKUP_CLOSURE_INVALID");
+        assert_eq!(send(false).err().unwrap().code, "E_HOST_IO");
     }
 
-    fn stage(root: &Path, disk: &[u8], end: &[u8]) -> Result<Received> {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        let native = b"closure manifest";
-        let native_digest = format!("sha256:{:x}", Sha256::digest(native));
-        let header = serde_json::to_vec(&serde_json::json!([
-            {"name":"blocks/root/data","bytes":512,"digest":format!("sha256:{:x}", Sha256::digest([0;512]))},
-            {"name":"closure.json","bytes":native.len(),"digest":native_digest},
-        ])).unwrap();
-        writer
-            .write_all(&(header.len() as u32).to_be_bytes())
-            .unwrap();
-        writer.write_all(&header).unwrap();
-        if disk.iter().all(|byte| *byte == 0) {
-            writer.write_all(&[0]).unwrap();
-        } else {
-            writer.write_all(&[1]).unwrap();
-            writer.write_all(disk).unwrap();
+    fn root_spec() -> crate::blocks::BlockSpec {
+        crate::blocks::BlockSpec {
+            resource_id: "root".into(),
+            capacity_bytes: 512,
+            volume_id: None,
+            backing_id: None,
+            content_sha256: Some(sha256_digest(&[0; 512])),
+            sealed: false,
         }
-        writer.write_all(native).unwrap();
+    }
+
+    fn stage(root: &Path, disk: Option<&[u8]>, end: &[u8]) -> Result<Received> {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let bundle = sha256_digest(b"bundle");
+        let manifest = Manifest::template("transfer".into(), bundle.clone(), "reader".into(), root_spec()).unwrap();
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        writer.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+        writer.write_all(&raw).unwrap();
+        writer.write_all(&[u8::from(disk.is_some())]).unwrap();
+        if let Some(disk) = disk {
+            let data = disk.iter().any(|&byte| byte != 0);
+            writer.write_all(&[u8::from(data)]).unwrap();
+            if data {
+                writer.write_all(disk).unwrap();
+            }
+        }
         writer.write_all(end).unwrap();
         drop(writer);
-        receive(root, reader, &native_digest, &Cancel::default(), None)
+        receive(root, reader, &sha256_digest(&raw), &bundle, "reader", &Cancel::default(), None)
     }
 
     #[test]
     fn verified_sparse_block_moves_to_one_immutable_inode() {
         let root = tempfile::tempdir().unwrap();
-        let received = stage(root.path(), &[0; 512], &[0xa5]).unwrap();
-        assert_eq!(received.written, b"closure manifest".len() as u64);
+        let received = stage(root.path(), Some(&[0; 512]), &[0xa5]).unwrap();
+        assert_eq!(received.written, 0);
         let objects = root.path().join("objects");
         fs::create_dir(&objects).unwrap();
         let objects = File::open(objects).unwrap();
         let source = received.path().join("blocks/root");
         let inode = fs::metadata(source.join("data")).unwrap().ino();
-        let digest = format!("sha256:{:x}", Sha256::digest([0; 512]));
-        let spec = crate::blocks::BlockSpec {
-            resource_id: "root".into(),
-            capacity_bytes: 512,
-            volume_id: None,
-            backing_id: None,
-            content_sha256: Some(digest.clone()),
-            sealed: false,
-        };
-        let stamp = received.verified_stamp("blocks/root/data", 512, &digest);
+        let spec = root_spec();
+        let stamp = received.verified_stamp("root");
         assert!(stamp.is_some());
         let (object, adopted_stamp) = crate::blocks::adopt_received(
             &objects,
@@ -456,6 +394,9 @@ pub(crate) mod tests {
             (inode, 1, 512)
         );
         assert!(!source.join("data").exists());
+        let omitted = stage(root.path(), None, &[0xa5]).unwrap();
+        assert!(omitted.verified_stamp("root").is_none());
+        assert!(!omitted.path().join("blocks/root/data").exists());
     }
 
     #[test]
@@ -466,7 +407,7 @@ pub(crate) mod tests {
             ([0; 512], &[0xa5, 0][..]),
             ([1; 512], &[0xa5][..]),
         ] {
-            let fault = stage(root.path(), &disk, end).err().unwrap();
+            let fault = stage(root.path(), Some(&disk), end).err().unwrap();
             assert_eq!(fault.code, "E_BACKUP_CLOSURE_INVALID");
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
         }

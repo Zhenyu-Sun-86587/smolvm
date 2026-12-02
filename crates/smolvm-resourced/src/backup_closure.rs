@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-const MAX_MANIFEST: usize = 16 << 20;
+pub(crate) const MAX_MANIFEST: usize = 16 << 20;
 pub(crate) const MAX_CLOSURE: usize = 1024;
 const SCHEMA: &str = "NativeBackupClosure/1";
 const TRANSFER_SCHEMA: &str = "NativeBackupTransfer/1";
@@ -248,7 +248,6 @@ impl LiveCut {
             LIVE_CUT_SCHEMA, self.migration_id, point.required_bundle.clone(), self.reader, point.statepoint.disk_generations.clone(),
         );
         let point_digest = digest(encoded);
-        let mut digests = BTreeMap::new();
         for asset in TRANSFER_ASSETS {
             let (bytes, hash) = match asset {
                 MANIFEST => (encoded.len() as u64, point_digest.clone()),
@@ -261,12 +260,11 @@ impl LiveCut {
             };
             let name = format!("statepoints/{representation}/{asset}");
             closure.members.insert(name.clone(), bytes);
-            digests.insert(name, hash);
+            closure.member_digests.insert(name, hash);
         }
-        let mut digests = Some(digests);
         for (id, hash, bytes) in point.disk_hashes() {
             let spec = self.blocks.remove(id).ok_or_else(|| io::Error::other("verified disk is outside the Live cut"))?;
-            closure.add_block(spec, hash.to_owned(), bytes, &mut digests);
+            closure.add_block(spec, hash.to_owned(), bytes, &mut None);
         }
         if !self.blocks.is_empty() {
             return Err(io::Error::other("Live cut contains a disk absent from the verified StatePoint"));
@@ -278,7 +276,6 @@ impl LiveCut {
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400)
             .open(staging.join(LIVE_CUT_FILE))?;
         closure.ram = Some(ram);
-        closure.member_digests = digests.unwrap();
         let raw = closure.encode(None)?;
         statepoint_store::check_export_write(&file, raw.len() as u64)?;
         file.write_all(raw.as_bytes())?;
@@ -306,11 +303,10 @@ pub(crate) fn read_live_cut(
 
 pub(crate) fn disk_transfer(file: File) -> Result<(Manifest, Vec<u8>)> {
     let transfer: TransferManifest = serde_json::from_reader(file.take(MAX_MANIFEST as u64 + 1)).map_err(corrupt)?;
-    let mut manifest: Manifest = serde_json::from_str(&transfer.closure).map_err(corrupt)?;
+    let manifest: Manifest = serde_json::from_str(&transfer.closure).map_err(corrupt)?;
     if transfer.schema != TRANSFER_SCHEMA || manifest.schema != SCHEMA || !manifest.captures.is_empty() {
         return Err(invalid("cold migration requires a disk-only native backup"));
     }
-    manifest.member_digests = transfer.member_digests;
     Ok((manifest, transfer.closure.into_bytes()))
 }
 
@@ -871,8 +867,12 @@ pub(crate) fn load(
     if raw.len() > MAX_MANIFEST || digest(&raw) != expected {
         return Err(io::Error::other("backup closure digest mismatch"));
     }
-    let manifest = decode_closure(&raw, bundle, reader, None)?;
+    let manifest = decode_disk_transfer(&raw, bundle, reader)?;
     Ok((manifest, raw))
+}
+
+pub(crate) fn decode_disk_transfer(raw: &[u8], bundle: &str, reader: &str) -> io::Result<Manifest> {
+    decode_closure(raw, bundle, reader, None)
 }
 
 pub(crate) fn decode_live_cut(raw: &[u8], bundle: &str, reader: &str, migration: &str) -> io::Result<Manifest> {
@@ -882,11 +882,6 @@ pub(crate) fn decode_live_cut(raw: &[u8], bundle: &str, reader: &str, migration:
     };
     manifest.ram.as_ref().ok_or_else(|| io::Error::other("Live cut has no final RAM coverage"))?
         .validate(capture.point.memory_bytes()?)?;
-    if !manifest.members.keys().eq(manifest.member_digests.keys())
-        || !manifest.member_digests.values().all(|hash| valid_digest(hash))
-    {
-        return Err(io::Error::other("Live cut has an incomplete member digest set"));
-    }
     Ok(manifest)
 }
 

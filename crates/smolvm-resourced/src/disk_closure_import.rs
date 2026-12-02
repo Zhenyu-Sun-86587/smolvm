@@ -356,7 +356,7 @@ impl Plan {
                 // Re-sync the parent after replay of a pre-catalog publication.
                 self.objects.sync_all().map_err(invalid)?;
                 (published, stamp)
-            } else if let Some((object, received)) = adopt_block(&self.archive, &self.objects, &self.operation, &spec, &name, bytes, digest)? {
+            } else if let Some((object, received)) = adopt_block(&self.archive, &self.objects, &self.operation, &spec)? {
                 disk_moves += 1;
                 let (stamp, _) = verify_block(&self.objects, &object, bytes, digest, received.as_ref(), cancel)?;
                 (object, stamp)
@@ -429,12 +429,9 @@ fn adopt_block(
     objects: &File,
     operation: &str,
     spec: &BlockSpec,
-    member: &str,
-    bytes: u64,
-    digest: &str,
 ) -> Result<Option<(BlockObject, Option<DiskStamp>)>> {
     let Some(received) = &archive.received else { return Ok(None) };
-    let Some(expected_stamp) = received.verified_stamp(member, bytes, digest) else {
+    let Some(expected_stamp) = received.verified_stamp(&spec.resource_id) else {
         return Err(invalid("received disk differs from its native closure digest"));
     };
     let source = File::open(received.path().join("blocks").join(&spec.resource_id)).map_err(invalid)?;
@@ -771,24 +768,19 @@ impl Actor {
             let native_digest = input.worker_manifest_digest.clone();
             let live = match capture {
                 Some(capture) => Some(receive::LiveScope {
-                    capture: capture.clone(), bundle: bundle.to_owned(),
-                    reader: input.state_reader_id.clone(), generations: input.generation_ids.clone(),
+                    capture: capture.clone(), generations: input.generation_ids.clone(),
                     ram: self.precopy.clone().ok_or_else(|| invalid("target RAM store is missing"))?,
                 }),
                 None => None,
             };
+            let bundle = bundle.to_owned();
+            let reader = input.state_reader_id.clone();
             self.receiving = Some(Receiving {
                 id: input.import_id.clone(),
                 digest: identity(input),
-                bundle: bundle.to_owned(),
+                bundle: bundle.clone(),
                 state: ReceiveState::Reading(Job::start("receive-migration", Duration::from_secs(3600), self.wake.clone(), move |cancel| {
-                    receive::receive(
-                        &root,
-                        socket,
-                        &native_digest,
-                        cancel,
-                        live.as_ref(),
-                    )
+                    receive::receive(&root, socket, &native_digest, &bundle, &reader, cancel, live.as_ref())
                 })?),
             });
             return Err(bulk_work::deferred());
@@ -894,15 +886,12 @@ impl Actor {
             descriptors.into_iter().next().unwrap(), stream, &input, bundle,
             capture,
         )?;
-        let manifest = if let Some(received) = archive.received.as_mut().filter(|_| capture.is_some()) {
-            received.live_cut.take().ok_or_else(|| invalid("source Live cut is missing"))?
+        let manifest = if let Some(received) = archive.received.as_mut() {
+            received.manifest.take().ok_or_else(|| invalid("authenticated migration manifest is missing"))?
         } else {
             backup_closure::load(&archive.directory, &input.worker_manifest_digest, bundle, &input.state_reader_id)
                 .map_err(invalid)?.0
         };
-        if let Some(received) = archive.received.as_ref().filter(|_| capture.is_none()) {
-            received.check_manifest(&manifest)?;
-        }
         if let Some(Migration::Template { root, .. }) = &migration {
             root.verify(&manifest, &input.import_id)?;
         }
