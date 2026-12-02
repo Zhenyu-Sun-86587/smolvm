@@ -290,6 +290,17 @@ impl Worker {
             }
         }
         self.reconnect_native_endpoints()?;
+        // A registered target may have consumed the import before the broker
+        // died, then exited before publishing any native control endpoint.
+        for incarnation in crate::migration_preparation::unpublished_executions(&self.catalog)? {
+            let execution = self.catalog.execution(&incarnation)?;
+            if self.exit_observed(&execution)? {
+                let fault = Fault::new("E_CAPTURE_LOST", "prepared migration KVM exited before readiness");
+                if let Err(error) = self.finish_failed_managed_target(execution, &fault) {
+                    eprintln!("native recovery of unpublished migration target {incarnation}: {error}");
+                }
+            }
+        }
         let writers = pending(&self.catalog.db, "SELECT e.incarnation_id,g.grant_id
             FROM writer_grants g JOIN executions e USING(incarnation_id) JOIN native_endpoints n USING(incarnation_id)
             WHERE e.phase='registered' AND g.state='unknown' AND g.execution_epoch=e.execution_epoch")?;
@@ -359,5 +370,129 @@ impl Worker {
             Err(error) if error.code == "E_RECOVERING" => Ok(()),
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod migration_restart_tests {
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::migration_preparation::unpublished_executions;
+    use std::fs;
+    use std::process::{Child, Command};
+
+    struct Process(Child);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn broker_restart_retires_only_the_dead_unpublished_import_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("catalog.sqlite");
+        let points = root.join("statepoints");
+        let image = points.join("representation-test/memory.bin");
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::create_dir(points.join(".migration-receive")).unwrap();
+        fs::write(&image, b"verified import").unwrap();
+        let original = image.metadata().unwrap();
+        let mut process = Process(Command::new("/usr/bin/sleep").arg("30").spawn().unwrap());
+        let pid = process.0.id() as i32;
+        let (start, _) = crate::worker::observe_pid(pid).unwrap();
+        let catalog = Catalog::open(&db, "boot", "original").unwrap();
+        catalog.db.execute_batch(
+            "INSERT INTO runtime_bundles VALUES('bundle','binary',1);
+             INSERT INTO operations VALUES
+                ('original','hibernate','capture-request','deep','source','bundle',1,'source-inc','COMPLETED','NONE',1),
+                ('restore','restore_target','ticket','deep','target','bundle',0,NULL,'NEW','NONE',1);
+             INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
+                                    pid,pid_start_time,uid,phase,last_operation_id)
+                VALUES('source-inc','deep','source',1,'bundle','boot',1,1,0,'exited','original');
+             INSERT INTO resources VALUES('ram','descriptor','available','durable',1,'{}','digest','original',1);
+             INSERT INTO statepoints(capture_id,representation_id,volatile_id,operation_id,source_incarnation_id,
+                                     export_json,point_json,phase,manifest_digest,revision)
+                VALUES('capture','representation-test','ram','original','source-inc','{}','{}','durable','manifest',1);
+             INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,
+                                         spec_json,devices_json,vcpus,memory_mib)
+                VALUES('restore','target-inc','serve','machine','{}','[]',1,256);
+             INSERT INTO managed_state_restores(operation_id,capture_id,mode,volume_map_json)
+                VALUES('restore','capture','clone_conflicts','{}');
+             INSERT INTO machine_migrations(migration_id,ticket_digest,ticket_json,side,instance_id,native_operation_id,state)
+                VALUES('migration','ticket',
+                       json_object('mode','live','target',json_object('bundle_digest','bundle','execution',
+                         json_object('instance_id','target','incarnation_id','target-inc','execution_epoch',1))),
+                       'target','target','restore','imported');
+             INSERT INTO root_refs VALUES('disk_closure_import','migration','ram','active',1,'original');"
+        ).unwrap();
+        catalog.db.execute(
+            "INSERT INTO machine_migration_receipts VALUES('migration','target_kvm',?)",
+            [json!({"boot":"boot","pid":pid,"start":start,"ready":true}).to_string()],
+        ).unwrap();
+        assert!(unpublished_executions(&catalog).unwrap().is_empty(), "queued bootstrap has no execution to retire");
+        catalog.db.execute(
+            "INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
+                                    pid,pid_start_time,uid,phase,last_operation_id)
+             VALUES('target-inc','deep','target',1,'bundle','boot',?,?,0,'registered','restore')",
+            params![pid, start],
+        ).unwrap();
+        catalog.db.execute_batch(
+            "INSERT INTO instance_bindings VALUES('deep','target',1,'target-inc','restore');
+             INSERT INTO fd_leases VALUES('reader','ram','target-inc','restore','pending',0,1);"
+        ).unwrap();
+        drop(catalog);
+
+        let signal = crate::capture_wake::Wake::new().unwrap();
+        let mut worker = Worker {
+            catalog: Catalog::open(&db, "boot", "replacement").unwrap(),
+            last_gc_row: 0, objects: File::open(root).unwrap(), boot: "boot".into(), admin_uid: 0,
+            native_signal: std::sync::mpsc::sync_channel(1).0, permits: Default::default(),
+            executions: Default::default(), launch_observations: Default::default(), reserved: Default::default(),
+            escrow: Default::default(), activation: Default::default(), lifecycle: Default::default(),
+            resize: Default::default(), bucket: crate::bucket_online::Actor::new(),
+            network: crate::network_runtime::NetworkRuntime::new(root.into(), None, None).unwrap(),
+            statepoints: crate::statepoints::StatePoints::new(points.clone()),
+            forks: crate::managed_fork::Actor::new(signal.clone()),
+            backup_closures: crate::backup_closure::Actor::with_wake(signal.clone()),
+            closure_imports: crate::disk_closure_import::Actor::with_intake(&points.join(".migration-receive"), signal).unwrap(),
+            precopy_target: crate::machine_migration::precopy::TargetPrecopyStore::open(&points).unwrap(),
+        };
+
+        worker.recover_live_descriptors().unwrap();
+        assert_eq!(worker.catalog.execution("target-inc").unwrap().phase, "unknown");
+        assert!(process.0.try_wait().unwrap().is_none());
+        process.0.kill().unwrap();
+        process.0.wait().unwrap();
+        for change in [
+            "UPDATE machine_migrations SET decision_json='{}'",
+            "INSERT INTO machine_migration_receipts VALUES('migration','prepare_target','{}')",
+            "UPDATE machine_migration_receipts SET result=json_set(result,'$.start',0) WHERE step='target_kvm'",
+        ] {
+            worker.catalog.db.execute_batch("SAVEPOINT alternate").unwrap();
+            worker.catalog.db.execute_batch(change).unwrap();
+            assert!(unpublished_executions(&worker.catalog).unwrap().is_empty());
+            worker.catalog.db.execute_batch("ROLLBACK TO alternate; RELEASE alternate").unwrap();
+        }
+
+        worker.recover_live_descriptors().unwrap();
+        assert_eq!(worker.catalog.health().unwrap()["state"], "ready");
+        assert_eq!(worker.catalog.execution("target-inc").unwrap().phase, "exited");
+        assert_eq!(worker.catalog.lease("reader").unwrap().state, "released");
+        let operation = worker.catalog.operation("restore").unwrap();
+        assert_eq!(operation.phase, "ABORTED");
+        assert_eq!(operation.statepoint.unwrap()["error_code"], "E_CAPTURE_LOST");
+        assert!(worker.catalog.exists(
+            "SELECT EXISTS(SELECT 1 FROM machine_migrations m JOIN root_refs r ON r.owner_id=m.migration_id
+             WHERE m.state='imported' AND m.decision_json IS NULL AND r.state='active')", [],
+        ).unwrap());
+        let retained = image.metadata().unwrap();
+        assert_eq!((retained.dev(), retained.ino()), (original.dev(), original.ino()));
+        worker.catalog = Catalog::open(&db, "boot", "again").unwrap();
+        worker.recover_live_descriptors().unwrap();
+        assert_eq!(worker.catalog.health().unwrap()["state"], "ready");
     }
 }

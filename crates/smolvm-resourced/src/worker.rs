@@ -2410,16 +2410,17 @@ impl Worker {
             [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )? {
-            if let Err(error) = self.finish_failed_managed_target(&operation, &incarnation) {
+            let execution = self.catalog.execution(&incarnation)?;
+            let fault = Fault::new("E_IDENTITY_REJECTED", "target Guest identity failed while held");
+            if let Err(error) = self.finish_failed_managed_target(execution, &fault) {
                 eprintln!("resourced failed managed target {operation}: {error}");
             }
         }
         Ok(())
     }
 
-    fn finish_failed_managed_target(&mut self, operation: &str, incarnation: &str) -> Result<()> {
-        let op = self.catalog.operation(operation)?;
-        let execution = self.catalog.execution(incarnation)?;
+    fn finish_failed_managed_target(&mut self, execution: Execution, fault: &Fault) -> Result<()> {
+        let op = self.catalog.operation_head(&execution.last_operation_id)?;
         if !self.stop_vmm(&execution)? {
             return Ok(());
         }
@@ -2431,11 +2432,7 @@ impl Worker {
         // The exact VMM must exit and release its writer OFDs and TAP before
         // the operation may abort. Keep the activation decision for receipts.
         self.finalize_scoped_execution(execution)?;
-        crate::managed_state_restore::fail(
-            &self.catalog,
-            operation,
-            &Fault::new("E_IDENTITY_REJECTED", "target Guest identity failed while held"),
-        )?;
+        crate::managed_state_restore::fail(&self.catalog, &op.operation_id, fault)?;
         let request = Request::for_operation(
             "FinishOperation",
             Some(op.operation_id),

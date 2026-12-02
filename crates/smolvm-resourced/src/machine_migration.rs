@@ -1733,12 +1733,18 @@ fn prepare_target(
         };
         let restore = crate::managed_state_restore::submit_migration(catalog, &native, restore)?;
         if restore.phase == "ABORTED" {
-            if let Some(error) = crate::managed_state_restore::receipt(catalog, &restore)?
-                .filter(|error| error["error_code"] == "E_STATEPOINT_CORRUPT")
-            {
-                return Err(Fault::new("E_STATEPOINT_CORRUPT", error["error"].as_str().unwrap_or("target image rejected")));
+            if let Some(error) = crate::managed_state_restore::receipt(catalog, &restore)? {
+                let message = error["error"].as_str().unwrap_or("target image rejected");
+                match error["error_code"].as_str() {
+                    Some("E_STATEPOINT_CORRUPT") => return Err(Fault::new("E_STATEPOINT_CORRUPT", message)),
+                    Some("E_CAPTURE_LOST") => return Err(Fault::new("E_CAPTURE_LOST", message)),
+                    _ => (),
+                }
             }
             return Err(fenced("target rejected the prepared StatePoint"));
+        }
+        if !crate::migration_preparation::ready(catalog, &op, boot)? {
+            return Err(Fault::new("E_CAPTURE_LOST", "target import has no confirmed migration KVM"));
         }
         if let Some((transfer, spec)) = transfer.as_ref().zip(network_spec.as_ref()) {
             reserve_target_tap(catalog, network, input, &native, spec, transfer)?;

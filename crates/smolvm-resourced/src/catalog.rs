@@ -556,6 +556,10 @@ impl Catalog {
                             WHERE e.phase='registered' OR (e.phase='exited' AND e.host_boot_id<>(SELECT host_boot_id FROM worker_state)))
                  OR EXISTS (SELECT 1 FROM managed_launches m JOIN operations o USING(operation_id)
                             WHERE o.phase='NEW')
+                 OR EXISTS (SELECT 1 FROM machine_migrations m JOIN operations o ON o.operation_id=m.native_operation_id
+                            JOIN managed_state_restores r ON r.operation_id=o.operation_id
+                            WHERE m.side='target' AND m.state='imported' AND m.decision_json IS NULL
+                              AND o.kind='restore_target' AND o.phase='ABORTED' AND r.error_code='E_CAPTURE_LOST')
                  OR EXISTS (SELECT 1 FROM managed_fork_batches b JOIN operations o USING(operation_id)
                             JOIN executions e ON e.incarnation_id=b.source_incarnation
                             JOIN kernel_mm_anchors a ON a.operation_id=o.operation_id AND a.capture_id=b.capture_id

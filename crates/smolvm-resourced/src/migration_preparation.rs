@@ -91,6 +91,37 @@ pub(crate) fn ready(catalog: &Catalog, operation: &str, boot: &str) -> Result<bo
     Ok(process.ready)
 }
 
+pub(crate) fn unpublished_executions(catalog: &Catalog) -> Result<Vec<String>> {
+    catalog.query_vec(
+        "SELECT e.incarnation_id FROM machine_migrations m
+         JOIN operations o ON o.operation_id=m.native_operation_id AND o.request_digest=m.ticket_digest
+         JOIN managed_launches l ON l.operation_id=o.operation_id
+         JOIN executions e ON e.incarnation_id=l.incarnation_id AND e.last_operation_id=o.operation_id
+         JOIN instance_bindings b ON b.route_id=e.route_id AND b.instance_id=e.instance_id
+            AND b.execution_epoch=e.execution_epoch AND b.active_operation_id=o.operation_id
+         JOIN machine_migration_receipts k ON k.migration_id=m.migration_id AND k.step='target_kvm'
+         WHERE m.side='target' AND m.state='imported' AND m.decision_json IS NULL
+            AND json_extract(m.ticket_json,'$.mode')='live'
+            AND json_extract(m.ticket_json,'$.target.bundle_digest')=e.bundle_digest
+            AND json_extract(m.ticket_json,'$.target.execution.instance_id')=e.instance_id
+            AND json_extract(m.ticket_json,'$.target.execution.incarnation_id')=e.incarnation_id
+            AND json_extract(m.ticket_json,'$.target.execution.execution_epoch')=e.execution_epoch
+            AND NOT EXISTS (SELECT 1 FROM machine_migration_receipts r
+                            WHERE r.migration_id=m.migration_id AND r.step='prepare_target')
+            AND NOT EXISTS (SELECT 1 FROM target_activations a
+                            WHERE a.operation_id=o.operation_id AND a.decision='commit')
+            AND o.kind='restore_target' AND o.phase='NEW' AND o.expected_incarnation_id IS NULL
+            AND o.instance_id=m.instance_id AND o.instance_id=e.instance_id
+            AND o.route_id=e.route_id AND o.bundle_digest=e.bundle_digest
+            AND o.expected_execution_epoch+1=e.execution_epoch
+            AND (b.incarnation_id=e.incarnation_id OR (e.phase='exited' AND b.incarnation_id IS NULL))
+            AND json_extract(k.result,'$.ready')=1 AND json_extract(k.result,'$.boot')=e.host_boot_id
+            AND json_extract(k.result,'$.pid')=e.pid AND json_extract(k.result,'$.start')=e.pid_start_time",
+        [],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn require_process(
     catalog: &Catalog, operation: &str, boot: &str, pid: i32, start: i64,
 ) -> Result<()> {
