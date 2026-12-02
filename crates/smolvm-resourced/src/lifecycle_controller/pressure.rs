@@ -411,7 +411,10 @@ pub(crate) fn ksm_health(db: &Connection) -> Result<Value> {
         "SELECT sample_json FROM lifecycle_pressure WHERE singleton=1", [], |r| r.get(0)).optional()?;
     let saved = saved.and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let mut out = json!({});
-    for key in ["ksm_active", "ksm_pages_to_scan", "pages_sharing", "pages_shared", "pages_unshared", "full_scans", "ksm_status"] {
+    for key in [
+        "ksm_active", "ksm_pages_to_scan", "ksm_sleep_millisecs", "pages_sharing",
+        "pages_shared", "pages_unshared", "full_scans", "ksm_status",
+    ] {
         out[key] = saved.as_ref().and_then(|s| s.get(key)).cloned().unwrap_or(Value::Null);
     }
     Ok(out)
@@ -539,5 +542,29 @@ mod tests {
         m.slice_memory_psi = Some(8.0);
         m.slice_memory_psi_full = Some(9.0);
         assert_eq!(s.level(&m, Level::Critical), Level::Soft);
+    }
+
+    #[test]
+    fn ksm_health_reports_pacing_and_reads_pre_pacing_samples() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE lifecycle_pressure(singleton INTEGER, sample_json TEXT)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO lifecycle_pressure VALUES(1, ?)",
+            [r#"{"ksm_active":true,"ksm_pages_to_scan":64}"#],
+        )
+        .unwrap();
+        let old = ksm_health(&db).unwrap();
+        assert_eq!(old["ksm_active"], true);
+        assert_eq!(old["ksm_pages_to_scan"], 64);
+        assert!(old["ksm_sleep_millisecs"].is_null());
+        db.execute(
+            "UPDATE lifecycle_pressure SET sample_json=?",
+            [r#"{"ksm_pages_to_scan":64,"ksm_sleep_millisecs":25}"#],
+        )
+        .unwrap();
+        let current = ksm_health(&db).unwrap();
+        assert_eq!(current["ksm_pages_to_scan"], 64);
+        assert_eq!(current["ksm_sleep_millisecs"], 25);
     }
 }
