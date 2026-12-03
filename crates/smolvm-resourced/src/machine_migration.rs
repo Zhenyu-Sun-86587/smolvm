@@ -1132,6 +1132,7 @@ fn hold_source(
         "hibernate",
         crate::managed_fork::Input {
             children: Vec::new(),
+            child_hostnames: None,
             capture_id: Some(capture.clone()),
             mode: None,
             admission: None,
@@ -1727,6 +1728,7 @@ fn prepare_target(
     if live {
         let restore = crate::managed_state_restore::Input {
             name: endpoint.runtime_name.clone(),
+            hostname: None,
             capture_id: hold["capture_id"].as_str().unwrap().into(),
             mode: crate::managed_state_restore::RestoreMode::CloneConflicts,
             network_id: None,

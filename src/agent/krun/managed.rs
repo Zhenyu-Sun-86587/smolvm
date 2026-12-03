@@ -119,6 +119,9 @@ impl KrunFunctions {
             c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".as_ptr(),
             c"HOME=/root".as_ptr(),
         ];
+        if let Some(hostname) = plan.machine.hostname.as_deref().filter(|name| !name.is_empty()) {
+            env.push(string(&format!("HOSTNAME={hostname}"))?);
+        }
         let system = plan.machine.boot_profile == "system-debian-v1";
         if system {
             env.push(c"KRUN_INIT_PID1=1".as_ptr());

@@ -335,7 +335,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=43 => {
+            1..=44 => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -505,7 +505,16 @@ impl Catalog {
                     WHERE json_extract(export_json,'$.purpose')='rollback_rescue';",
             )?;
         }
-        tx.pragma_update(None, "user_version", 43)?;
+        if version < 44 {
+            let has_hostname: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('managed_fork_children') WHERE name='hostname')",
+                [], |row| row.get(0),
+            )?;
+            if !has_hostname {
+                tx.execute("ALTER TABLE managed_fork_children ADD COLUMN hostname TEXT", [])?;
+            }
+        }
+        tx.pragma_update(None, "user_version", 44)?;
         tx.commit()?;
         Ok(Self {
             db,

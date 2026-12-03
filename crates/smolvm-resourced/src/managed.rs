@@ -56,6 +56,8 @@ pub struct Disk {
 #[serde(deny_unknown_fields)]
 pub struct Machine {
     pub name: String,
+    #[serde(default, deserialize_with = "optional_hostname", skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     pub boot_profile: String,
     pub cpus: u8,
     pub memory_mib: u32,
@@ -111,6 +113,23 @@ pub(crate) fn key(op: &str, label: &str, slot: usize) -> String {
 }
 pub fn machine_id(serve: &str, name: &str) -> String {
     format!("i-{serve}-{:x}", Sha256::digest(name.as_bytes()))
+}
+pub(crate) fn valid_hostname(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+pub(crate) fn optional_hostname<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let name = Option::<String>::deserialize(d)?.filter(|name| !name.is_empty());
+    if name.as_deref().is_some_and(|name| !valid_hostname(name)) {
+        return Err(serde::de::Error::custom("invalid guest hostname"));
+    }
+    Ok(name)
 }
 pub(crate) fn serve_id(instance: &str, name: &str) -> Result<String> {
     let id = instance
@@ -613,4 +632,31 @@ pub(crate) fn claim(c: &Catalog, op: &str, boot: &str, pid: i32, start: i64) -> 
         params![boot, pid, start, op],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Machine;
+    use serde_json::json;
+
+    #[test]
+    fn launch_spec_round_trips_valid_hostnames_and_keeps_legacy_specs_unchanged() {
+        let legacy = json!({
+            "name":"sbox_slot", "boot_profile":"oci-v1", "cpus":1, "memory_mib":64,
+            "disks":[], "init":"/bin/sh", "args":[]
+        });
+        let mut input = legacy.clone();
+        let parse = |input| serde_json::from_value::<Machine>(input);
+        assert_eq!(serde_json::to_value(parse(input.clone()).unwrap()).unwrap(), legacy);
+        input["hostname"] = json!("");
+        assert_eq!(serde_json::to_value(parse(input.clone()).unwrap()).unwrap(), legacy);
+        for host in ["x", "brisk-ridge-fork", &"a".repeat(63)] {
+            input["hostname"] = json!(host);
+            assert_eq!(serde_json::to_value(parse(input.clone()).unwrap()).unwrap(), input);
+        }
+        for host in ["-first", "last-", "a.b", "a_b", "A", "é", &"a".repeat(64)] {
+            input["hostname"] = json!(host);
+            assert!(parse(input.clone()).is_err(), "{host}");
+        }
+    }
 }

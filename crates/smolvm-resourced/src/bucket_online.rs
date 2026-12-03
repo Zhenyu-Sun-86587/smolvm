@@ -195,6 +195,7 @@ fn cut(
         "vm_snapshot",
         crate::managed_fork::Input {
             children: vec![],
+            child_hostnames: None,
             capture_id: None,
             mode: None,
             admission: None,

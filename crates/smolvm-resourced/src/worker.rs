@@ -715,13 +715,14 @@ impl Worker {
 
     fn warm_identity(encoded: &str, wire_digest: Option<&str>, heads: &str) -> Result<Value> {
         let frame = hex::decode(encoded).map_err(|_| fence_unproven("invalid Guest identity frame"))?;
-        if frame.len() != crate::activation_authority::FRAME_SIZE
+        if crate::activation_authority::check_frame_header(&frame).is_err()
             || wire_digest != Some(hex::encode(Sha256::digest(&frame)).as_str()) {
             return Err(fence_unproven("Guest identity differs from the committed authority"));
         }
         let writers: Vec<Value> = serde_json::from_str(heads).map_err(|_| fence_unproven("invalid source writer set"))?;
         let [root] = writers.as_slice() else { return Err(fence_unproven("warm source needs one root writer")); };
         let hostname = frame.get(113..113 + usize::from(frame[112])).and_then(|v| std::str::from_utf8(v).ok())
+            .filter(|name| crate::managed::valid_hostname(name))
             .ok_or_else(|| fence_unproven("invalid Guest hostname"))?;
         Ok(json!({"machine_id":hex::encode(&frame[96..112]),"hostname":hostname,
             "source_volume_id":root["volume_id"],"source_head":root["head_resource_id"],"next_source_head":root["next_resource_id"]}))

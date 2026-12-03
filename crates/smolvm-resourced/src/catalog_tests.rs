@@ -122,7 +122,7 @@ fn upgrades_both_version_30_capture_journals_without_losing_their_rows() {
             assert_eq!(journal.2, i64::from(cow));
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_backings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_digests", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 43);
+            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 44);
         }
     }
 }
@@ -144,7 +144,7 @@ fn upgrades_version_41_catalog_with_verified_digests_and_exact_reader_leases() {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        43
+        44
     );
     assert_eq!(
         upgraded
@@ -157,6 +157,40 @@ fn upgrades_version_41_catalog_with_verified_digests_and_exact_reader_leases() {
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statepoint_restore_leases') WHERE name='reader_identity')",
         [], |row| row.get::<_, bool>(0),
     ).unwrap());
+}
+
+#[test]
+fn upgrades_version_43_fork_children_with_a_nullable_hostname() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("catalog.sqlite");
+    let old = Catalog::open(&path, "boot", "initial").unwrap();
+    old.db.execute_batch(
+        "ALTER TABLE managed_fork_children DROP COLUMN hostname;
+         INSERT INTO runtime_bundles VALUES('bundle','reader',1);
+         INSERT INTO operations VALUES('batch','fork_batch','digest','deep','parent','bundle',1,'source','COMPLETED','NONE',1);
+         INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
+                                pid,pid_start_time,uid,phase,last_operation_id)
+             VALUES('source','deep','parent',1,'bundle','boot',10,10,1000,'exited','batch');
+         INSERT INTO managed_fork_batches(operation_id,source_incarnation,serve_instance,capture_id,template,children,
+                                          session,token,anchor,network_gate,original,stage)
+             VALUES('batch','source','serve','cut','{}','[\"sbox_child\"]',1,'token','anchor',0,'RUNNING','complete');
+         INSERT INTO managed_fork_children(batch_id,ordinal,name,instance_id,operation_id,prior_epoch)
+             VALUES('batch',0,'sbox_child','child-vm','fork-child',0);
+         PRAGMA user_version=43;",
+    ).unwrap();
+    drop(old);
+
+    for (session, hostname) in [("upgrade", None), ("reopen", Some("brisk-ridge"))] {
+        let current = Catalog::open(&path, "boot", session).unwrap();
+        let stored: Option<String> = current.db.query_row(
+            "SELECT hostname FROM managed_fork_children WHERE operation_id='fork-child' AND name='sbox_child'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored.as_deref(), hostname);
+        if hostname.is_none() {
+            current.db.execute("UPDATE managed_fork_children SET hostname='brisk-ridge' WHERE operation_id='fork-child'", []).unwrap();
+        }
+    }
 }
 
 #[test]

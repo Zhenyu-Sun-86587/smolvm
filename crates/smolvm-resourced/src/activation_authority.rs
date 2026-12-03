@@ -7,8 +7,20 @@ use std::os::fd::OwnedFd;
 
 pub(crate) const FRAME_SIZE: usize = 192;
 pub(crate) const NETWORK_FRAME_SIZE: usize = 256;
-const NETWORK_START_HEADER: &[u8; 8] = b"SGI2\x02\0\0\0";
-const START_HEADER: &[u8; 8] = b"SGI1\x01\0\0\0";
+pub(crate) const NETWORK_START_HEADER: &[u8; 8] = b"SGI2\x02\0\0\0";
+pub(crate) const START_HEADER: &[u8; 8] = b"SGI1\x01\0\0\0";
+
+pub(crate) fn check_frame_header(frame: &[u8]) -> Result<()> {
+    let header = match frame.len() {
+        FRAME_SIZE => START_HEADER,
+        NETWORK_FRAME_SIZE => NETWORK_START_HEADER,
+        _ => return Err(Fault::invalid("invalid identity frame size")),
+    };
+    if !frame.starts_with(header) {
+        return Err(Fault::new("E_STALE_EXECUTION", "invalid identity frame header"));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdentityPhase {
@@ -59,12 +71,8 @@ impl TargetAuthority {
     }
 
     pub(crate) fn check_frame(&self, frame: &[u8]) -> Result<()> {
-        let header = match frame.len() {
-            FRAME_SIZE => START_HEADER,
-            NETWORK_FRAME_SIZE => NETWORK_START_HEADER,
-            _ => return Err(Fault::invalid("invalid identity frame size")),
-        };
-        if &frame[..8] != header || frame[8..64] != self.binding {
+        check_frame_header(frame)?;
+        if frame[8..64] != self.binding {
             return Err(Fault::new(
                 "E_STALE_EXECUTION",
                 "identity frame does not match this authority",

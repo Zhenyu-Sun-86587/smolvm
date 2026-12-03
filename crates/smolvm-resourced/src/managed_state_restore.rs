@@ -38,6 +38,8 @@ pub struct Durable {
 wire_payload! {
     pub(crate) struct Input {
         pub name: String,
+        #[serde(default, deserialize_with = "managed::optional_hostname")]
+        pub hostname: Option<String>,
         pub capture_id: String,
         #[serde(default)]
         pub mode: RestoreMode,
@@ -186,7 +188,7 @@ pub(crate) fn queue_rollback(
         }),
         json!({}),
     );
-    queue(catalog, &request, Input { name: name.into(), capture_id: restore_capture_id.into(), mode, network_id: None }, Some(&parent.operation_id), false)
+    queue(catalog, &request, Input { name: name.into(), hostname: None, capture_id: restore_capture_id.into(), mode, network_id: None }, Some(&parent.operation_id), false)
 }
 
 fn queue(
@@ -215,12 +217,17 @@ fn queue(
             "target network selection requires an imported backup",
         ));
     }
-    if let Some((capture, mode)) = catalog.db.query_row(
-        "SELECT capture_id,mode FROM managed_state_restores WHERE operation_id=?",
-        [id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    if let Some((capture, mode, same_hostname)) = catalog.db.query_row(
+        "SELECT s.capture_id,s.mode,json_extract(m.spec_json,'$.hostname')
+             IS coalesce(?2,json_extract(source.spec_json,'$.hostname'))
+         FROM managed_state_restores s JOIN managed_launches m USING(operation_id)
+         JOIN statepoints p ON p.capture_id=s.capture_id
+         LEFT JOIN managed_launches source ON source.incarnation_id=p.source_incarnation_id
+         WHERE s.operation_id=?1",
+        params![id, input.hostname],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
     ).optional()? {
-        if capture != input.capture_id || mode != input.mode.as_str() {
+        if capture != input.capture_id || mode != input.mode.as_str() || !same_hostname {
             return Err(Fault::new("E_IDEMPOTENCY_CONFLICT", "durable restore parameters changed"));
         }
         if imported && !migration {
@@ -273,6 +280,14 @@ fn queue(
         BTreeMap::new()
     };
     let mut machine = source_plan.machine;
+    if let Some(hostname) = input.hostname {
+        if input.mode == RestoreMode::Exact && point.export.purpose == Purpose::Hibernate
+            && machine.hostname.as_ref() != Some(&hostname)
+        {
+            return Err(invalid("exact wake preserves the captured guest hostname"));
+        }
+        machine.hostname = Some(hostname);
+    }
     machine.memory_fork_profile = None;
     if imported && !migration {
         machine.network = match (machine.network.as_ref(), input.network_id.as_deref()) {

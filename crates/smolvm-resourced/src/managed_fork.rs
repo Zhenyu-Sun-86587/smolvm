@@ -1,11 +1,12 @@
 //! One held source cut per admitted batch, independent of the HTTP connection.
+use crate::activation_authority::{FRAME_SIZE, NETWORK_START_HEADER, START_HEADER};
 use crate::admission::{self, Capacity};
 use crate::capture_wake::Wake;
 use crate::catalog::{Catalog, Execution, Operation, VolumeHead};
 use crate::escrow::Escrow;
 use crate::ipc::{self, sha256_digest, valid_id, Fault, Request, Result};
 use crate::kernel_mm_anchor::{self, Prepared};
-use crate::managed::{key, machine_id, Machine, Restore};
+use crate::managed::{key, machine_id, valid_hostname, Machine, Restore};
 use crate::native_control::{Endpoint, Inventory};
 use crate::pivots::{self, CapturePivotDecision};
 use crate::statepoint_capture::{self, Export, Purpose};
@@ -26,10 +27,29 @@ use std::{
 pub(crate) struct Input {
     #[serde(default)]
     pub children: Vec<String>,
+    pub child_hostnames: Option<Vec<String>>,
     pub capture_id: Option<String>,
     pub mode: Option<String>,
     pub admission: Option<String>,
     pub memory_fork_backend: Option<MemoryForkBackend>,
+}
+
+impl Input {
+    fn hostnames(&self) -> Result<Vec<Option<&str>>> {
+        let Some(names) = &self.child_hostnames else {
+            return Ok(vec![None; self.children.len()]);
+        };
+        if names.len() != self.children.len() {
+            return Err(invalid("child_hostnames must have one entry per fork child"));
+        }
+        if names.iter().any(|name| !name.is_empty() && !valid_hostname(name)) {
+            return Err(invalid("invalid fork child hostname"));
+        }
+        Ok(names
+            .iter()
+            .map(|name| (!name.is_empty()).then_some(name.as_str()))
+            .collect())
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -254,11 +274,13 @@ pub(crate) fn submit(
             return Err(invalid("invalid fork parameters or child set"));
         }
     } else if !matches!(kind,"vm_snapshot"|"hibernate"|"vm_rollback")
+        || input.child_hostnames.is_some()
         || input.memory_fork_backend.is_some() || !input.children.is_empty() || input.capture_id.as_deref().is_some_and(|id|!valid_id(id))
         || rollback && input.capture_id.is_none() || !rollback && input.mode.is_some()
         || input.mode.as_deref().is_some_and(|m| !matches!(m,"exact"|"clone_conflicts")) {
         return Err(invalid("invalid StatePoint operation parameters"));
     }
+    let hostnames = input.hostnames()?;
     let names = serde_json::to_string(&input.children).map_err(invalid)?;
     let capture = if fork {key(id,"ram",0)} else if rollback {key(id,"rollback-source",0)}
         else {input.capture_id.clone().unwrap_or_else(||key(id,"point",0))};
@@ -270,6 +292,15 @@ pub(crate) fn submit(
         if prior.0!=names || (prior.1!=capture && !(rollback && prior.1==key(id,"rescue",0)))
             || prior.2.as_deref()!=target || prior.3.as_deref()!=mode || prior.4!=admission || prior.5!=requested.as_str() {
             return Err(Fault::new("E_IDEMPOTENCY_CONFLICT","capture parameters changed"));
+        }
+        if fork {
+            let stored = c.query_vec(
+                "SELECT hostname FROM managed_fork_children WHERE batch_id=? ORDER BY ordinal",
+                [id], |row| row.get::<_, Option<String>>(0),
+            )?;
+            if stored.iter().map(Option::as_deref).ne(hostnames.iter().copied()) {
+                return Err(Fault::new("E_IDEMPOTENCY_CONFLICT", "fork child hostnames changed"));
+            }
         }
         return c.begin(r,kind);
     }
@@ -445,8 +476,8 @@ pub(crate) fn submit(
             let refusal = admission::reserve_forks(tx, id, &instances, capacity, admission == "best_effort")?;
             for (ordinal, (name, instance)) in input.children.iter().zip(instances).enumerate() {
                 let code = refusal.and_then(|(admitted, code)| (ordinal >= admitted).then_some(code));
-                tx.execute("INSERT INTO managed_fork_children(batch_id,ordinal,name,instance_id,operation_id,prior_epoch,admission_error) VALUES(?,?,?,?,?,0,?)",
-                    params![id, ordinal as i64, name, instance, key(id,"fork",ordinal), code])?;
+                tx.execute("INSERT INTO managed_fork_children(batch_id,ordinal,name,hostname,instance_id,operation_id,prior_epoch,admission_error) VALUES(?,?,?,?,?,?,0,?)",
+                    params![id, ordinal as i64, name, hostnames[ordinal], instance, key(id,"fork",ordinal), code])?;
             }
         }
         Ok(())
@@ -1662,12 +1693,15 @@ fn release(c: &mut Catalog, j: &Job) -> Result<()> {
 }
 fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
     let mut pending = c.query_vec(
-        "SELECT ch.operation_id,ch.name,ch.instance_id,ch.prior_epoch FROM managed_fork_children ch
+        "SELECT ch.operation_id,ch.name,ch.hostname,ch.instance_id,ch.prior_epoch FROM managed_fork_children ch
          LEFT JOIN operations o ON o.operation_id=ch.operation_id
          WHERE ch.batch_id=? AND o.operation_id IS NULL AND ch.cancelled=0 AND ch.capture_lost=0
            AND ch.admission_error IS NULL ORDER BY ch.ordinal",
         [&j.id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+        |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
+        )),
     )?;
     if j.kernel_cow && !pending.is_empty() {
         if let Err(error) = crate::kernel_mm_anchor::acquire(c, &j.id, &j.resource) {
@@ -1709,8 +1743,9 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
                 .ok_or_else(|| conflict("capture omits declared disk"))?.0.clone();
         }
         let mut launches = Vec::with_capacity(pending.len());
-        for (op, name, instance, epoch) in pending {
+        for (op, name, hostname, instance, epoch) in pending {
             base.name = name.clone();
+            base.hostname = hostname;
             let expected = crate::ipc::Expected { instance_id: instance.clone(), incarnation_id: None, execution_epoch: epoch };
             let mut devices = base.devices(c, &op, &parent.route_id, &parent.bundle_digest, &expected)?;
             for device in devices.iter_mut().filter(|device| device.disk.read_only) {
@@ -1896,13 +1931,14 @@ pub(crate) fn activation_input(c: &Catalog, op: &Operation) -> Result<Value> {
 }
 
 pub(crate) fn identity_frame(c: &Catalog, op: &Operation, record: &crate::activation_catalog::ActivationReceipt) -> Result<String> {
-    let (name, old, durable): (String, Option<String>, bool) = c.db.query_row(
-        "SELECT m.machine_name,s.frame_hex,1 FROM managed_state_restores s JOIN managed_launches m USING(operation_id) WHERE s.operation_id=?1
-         UNION ALL SELECT name,frame_hex,0 FROM managed_fork_children WHERE operation_id=?1 LIMIT 1",
-        [&op.operation_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    let (name, hostname, old, durable): (String, Option<String>, Option<String>, bool) = c.db.query_row(
+        "SELECT m.machine_name,json_extract(m.spec_json,'$.hostname'),s.frame_hex,1
+         FROM managed_state_restores s JOIN managed_launches m USING(operation_id) WHERE s.operation_id=?1
+         UNION ALL SELECT name,hostname,frame_hex,0 FROM managed_fork_children WHERE operation_id=?1 LIMIT 1",
+        [&op.operation_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     if let Some(frame) = old { return Ok(frame); }
-    let frame = build_identity_frame(op, &name, record)?;
+    let frame = build_identity_frame(&op.operation_id, &name, hostname.as_deref(), record)?;
     let update = if durable {
         "UPDATE managed_state_restores SET frame_hex=? WHERE operation_id=? AND frame_hex IS NULL"
     } else {
@@ -1913,28 +1949,32 @@ pub(crate) fn identity_frame(c: &Catalog, op: &Operation, record: &crate::activa
 }
 
 fn build_identity_frame(
-    op: &Operation,
+    operation_id: &str,
     name: &str,
+    hostname: Option<&str>,
     record: &crate::activation_catalog::ActivationReceipt,
 ) -> Result<String> {
     let network = record.binding.network.as_ref();
-    let mut frame = vec![0u8; 192];
-    frame[..5].copy_from_slice(if network.is_some() {
-        b"SGI2\x02"
+    let mut frame = vec![0u8; FRAME_SIZE];
+    frame[..8].copy_from_slice(if network.is_some() {
+        NETWORK_START_HEADER
     } else {
-        b"SGI1\x01"
+        START_HEADER
     });
     hex::decode_to_slice(&record.challenge, &mut frame[8..24]).map_err(invalid)?;
     frame[24..32].copy_from_slice(&(record.binding.execution.epoch as u64).to_le_bytes());
     hex::decode_to_slice(&record.context_digest, &mut frame[32..64]).map_err(invalid)?;
     getrandom::fill(&mut frame[64..112]).map_err(invalid)?;
-    let host = if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
-    {
-        name.to_ascii_lowercase()
-    } else {
-        key(&op.operation_id, "vm", 0)
+    let host = match hostname {
+        Some(host) if valid_hostname(host) => host.to_owned(),
+        _ => {
+            let host = name.to_ascii_lowercase();
+            if valid_hostname(&host) {
+                host
+            } else {
+                key(operation_id, "vm", 0)
+            }
+        }
     };
     frame[112] = host.len() as u8;
     frame[113..113 + host.len()].copy_from_slice(host.as_bytes());
@@ -1952,9 +1992,48 @@ mod tests {
     use crate::statepoint_store::Point;
 
     #[test]
-    fn exact_wake_requires_retained_local_hibernation_and_rollback_cannot_use_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+    fn child_hostnames_match_fork_ordinals_and_allow_individual_defaults() {
+        let input = |hostnames: Value| serde_json::from_value::<Input>(json!({
+            "children": ["sbox_a", "sbox_b"], "child_hostnames": hostnames,
+        })).unwrap();
+        assert_eq!(input(Value::Null).hostnames().unwrap(), [None, None]);
+        assert_eq!(input(json!(["", "brisk-ridge-fork"])).hostnames().unwrap(), [None, Some("brisk-ridge-fork")]);
+        for invalid in [json!(["one"]), json!(["one", "two", "three"]), json!(["one", "sbox_b"])] {
+            assert!(input(invalid).hostnames().is_err());
+        }
+    }
+
+    fn activation_receipt() -> crate::activation_catalog::ActivationReceipt {
+        serde_json::from_value(json!({
+            "challenge": "01".repeat(16), "context_digest": "02".repeat(32), "binding": {
+                "input": {"capture_resource_id":"ram","capture_anchor":"anchor","profile_digest":"profile","helper_digest":"helper"},
+                "source_capture": {"descriptor_digest":"ram","incarnation_id":"source","execution_epoch":1},
+                "execution": {"route_id":"deep","bundle_digest":"bundle","operation_id":"child","instance_id":"vm",
+                              "incarnation_id":"target","epoch":1,"host_boot_id":"boot","pid":1,"pid_start_time":1,"uid":1},
+                "writer_set_digest":"writers"
+            }, "phase":"offered","decision":"none","revision":1,"prior_revision":0
+        })).unwrap()
+    }
+
+    #[test]
+    fn identity_frame_prefers_the_guest_hostname_then_the_lowercase_slot_then_the_operation_hash() {
+        let record = activation_receipt();
+        let fallback = key("child", "vm", 0);
+        for (slot, hostname, expected) in [
+            ("sbox_child", Some("brisk-ridge-fork"), "brisk-ridge-fork"),
+            ("Legacy-Child", None, "legacy-child"),
+            ("Legacy-Child", Some("bad_name"), "legacy-child"),
+            ("sbox_child", None, fallback.as_str()),
+        ] {
+            let frame = hex::decode(build_identity_frame("child", slot, hostname, &record).unwrap()).unwrap();
+            assert_eq!(frame.len(), FRAME_SIZE);
+            assert_eq!(&frame[..8], START_HEADER);
+            assert_eq!(usize::from(frame[112]), expected.len());
+            assert_eq!(&frame[113..113 + expected.len()], expected.as_bytes());
+        }
+    }
+
+    fn insert_hibernated_source_and_pending_wake(catalog: &Catalog) {
         catalog.db.execute_batch(
             "INSERT INTO runtime_bundles VALUES('bundle','reader',1);
              INSERT INTO operations VALUES
@@ -1983,6 +2062,47 @@ mod tests {
         catalog.db.execute(
             "INSERT INTO managed_state_restores(operation_id,capture_id,mode,volume_map_json) VALUES('wake','saved','exact','{}')", [],
         ).unwrap();
+    }
+
+    #[test]
+    fn restored_identity_uses_the_recorded_hostname_and_rejects_a_changed_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        insert_hibernated_source_and_pending_wake(&catalog);
+        let name = "sbox_slot";
+        let namespace = "a".repeat(32);
+        let instance = machine_id(&namespace, name);
+        catalog.db.execute("UPDATE operations SET instance_id=?", [&instance]).unwrap();
+        catalog.db.execute("UPDATE executions SET instance_id=?", [&instance]).unwrap();
+        for (op, inc) in [("launch", "source"), ("wake", "target")] {
+            catalog.db.execute(
+                "INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,spec_json,devices_json,vcpus,memory_mib)
+                 VALUES(?,?,?,?,json_object('hostname','brisk-ridge'),'[]',1,64)",
+                params![op, inc, namespace, name],
+            ).unwrap();
+        }
+        let request = Request::for_operation(
+            "SubmitManagedStateRestore", Some("wake".into()), Some("digest".into()), "deep".into(), "bundle".into(),
+            Some(Expected { instance_id: instance, incarnation_id: None, execution_epoch: 2 }), Value::Null,
+        );
+        let mut payload = json!({"name": name, "capture_id": "saved", "mode": "exact"});
+        let wake = crate::managed_state_restore::submit(&mut catalog, &request, serde_json::from_value(payload.clone()).unwrap()).unwrap();
+        let record = activation_receipt();
+        let frame = identity_frame(&catalog, &wake, &record).unwrap();
+        let bytes = hex::decode(&frame).unwrap();
+        assert_eq!(&bytes[113..113 + usize::from(bytes[112])], b"brisk-ridge");
+        assert_eq!(identity_frame(&catalog, &wake, &record).unwrap(), frame);
+
+        payload["hostname"] = json!("different");
+        let changed = serde_json::from_value(payload).unwrap();
+        assert_eq!(crate::managed_state_restore::submit(&mut catalog, &request, changed).unwrap_err().code, "E_IDEMPOTENCY_CONFLICT");
+    }
+
+    #[test]
+    fn exact_wake_requires_retained_local_hibernation_and_rollback_cannot_use_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        insert_hibernated_source_and_pending_wake(&catalog);
         let wake = catalog.operation("wake").unwrap();
         assert_eq!(activation_input(&catalog, &wake).unwrap()["preserve_identity"], true);
 
