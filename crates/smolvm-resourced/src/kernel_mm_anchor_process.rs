@@ -122,12 +122,16 @@ pub(super) fn with_verified_vmm<T>(
     }
 }
 
-fn libraries(assets: &[File; 2]) -> io::Result<(Import, Export)> {
+fn libraries(assets: &[File; 2], hugepage_2mb: bool) -> io::Result<(Import, Export)> {
     load_asset(&assets[0], libc::RTLD_LAZY | libc::RTLD_GLOBAL)?;
     let handle = load_asset(&assets[1], libc::RTLD_LAZY)?;
     // SAFETY: the bundle supplies the named, versioned C ABI.
-    let import =
-        unsafe { libc::dlsym(handle, c"krun_import_worker_kernel_cow_anchor_v1".as_ptr()) };
+    let symbol = if hugepage_2mb {
+        c"krun_import_worker_kernel_cow_anchor_pmd_v1"
+    } else {
+        c"krun_import_worker_kernel_cow_anchor_v1"
+    };
+    let import = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
     let export = unsafe { libc::dlsym(handle, c"krun_write_worker_kernel_cow_anchor_v1".as_ptr()) };
     if import.is_null() || export.is_null() {
         return Err(invalid("runtime bundle lacks the kernel CoW anchor ABI"));
@@ -286,8 +290,8 @@ pub(super) fn run() -> io::Result<()> {
     let (dir, address) = command_address(&init.directory, &init.helper_id)?;
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     let (import, export) = match &bootstrap {
-        Bootstrap::Pinned(assets) => libraries(assets)?,
-        _ => libraries(&verified_assets(&init.bundle_digest, Some(&init.executable_digest))?.1)?,
+        Bootstrap::Pinned(assets) => libraries(assets, init.hugepage_2mb)?,
+        _ => libraries(&verified_assets(&init.bundle_digest, Some(&init.executable_digest))?.1, init.hugepage_2mb)?,
     };
     let (regions, donor, prepared) = match bootstrap {
         Bootstrap::Bound(regions, donor) => (regions, donor, false),
@@ -421,6 +425,7 @@ mod tests {
             bundle_digest: "bundle-test".into(),
             executable_digest: "executable-test".into(),
             assets_pinned: false,
+            hugepage_2mb: false,
             regions: None,
         };
         let body = serde_json::to_vec(&init).unwrap();

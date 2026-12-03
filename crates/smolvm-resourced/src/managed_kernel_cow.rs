@@ -127,3 +127,56 @@ mod tests {
         ));
     }
 }
+
+/// Probe the host independently of whether a particular runtime bundle is registered.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn pmd_supported() -> bool {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Query {
+        version: u32,
+        features: u32,
+        import_size: u32,
+        page_size: u32,
+        reserved: [u64; 4],
+    }
+
+    fn query() -> Option<bool> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open("/sys/kernel/smolvm_cow/abi").ok()?;
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // Only the kernel's sysfs contract authorizes dispatch to this syscall.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0
+            || unsafe { fs.assume_init() }.f_type != libc::SYSFS_MAGIC
+        {
+            return None;
+        }
+        let mut marker = String::new();
+        file.take(257).read_to_string(&mut marker).ok()?;
+        let digest = ABI_DIGEST.strip_prefix("sha256:")?;
+        let contract = format!("abi_id=smolvm_cow_v1\nsyscall_nr=500\nlayout_sha256={digest}");
+        if marker.trim_end() != contract {
+            return None;
+        }
+        let mut reply = Query::default();
+        let rc = unsafe { libc::syscall(500, 0, &mut reply, std::mem::size_of::<Query>()) };
+        // Strict import, private anonymous pages and the optional PMD extension.
+        const PMD_FEATURES: u32 = 0b111;
+        Some(rc == 0
+            && reply.version == 1
+            && reply.features & PMD_FEATURES == PMD_FEATURES
+            && reply.page_size == 4096
+            && reply.import_size == 56
+            && reply.reserved == [0; 4])
+    }
+    query() == Some(true)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn pmd_supported() -> bool { false }

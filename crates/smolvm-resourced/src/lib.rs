@@ -53,6 +53,8 @@ pub mod managed;
 #[cfg(target_os = "linux")]
 mod trusted_memory;
 #[cfg(target_os = "linux")]
+mod memory_options;
+#[cfg(target_os = "linux")]
 mod managed_events;
 mod machine_migration;
 #[cfg(target_os = "linux")]

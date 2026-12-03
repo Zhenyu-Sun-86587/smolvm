@@ -461,6 +461,7 @@ impl Catalog {
                 ))
             }
         }
+        tx.execute_batch(crate::memory_options::SCHEMA)?;
         tx.execute_batch(include_str!("schema_network_memberships.sql"))?;
         tx.execute_batch(include_str!("schema_network_transfers.sql"))?;
         tx.execute_batch(include_str!("schema_network_overlay.sql"))?;

@@ -1703,6 +1703,9 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
         let mut base: Machine = serde_json::from_str(&template).map_err(invalid)?;
         let disks: BTreeMap<String, (String, String)> = serde_json::from_str(&disks).map_err(invalid)?;
         base.memory_fork_profile = j.kernel_cow.then(|| PROFILE.to_owned());
+        if !j.kernel_cow {
+            base.select_memory_options(&c.db, &namespace, None)?;
+        }
         for disk in &mut base.disks {
             disk.volume_id = None;
             disk.generation_id = disks.get(&disk.device_id)

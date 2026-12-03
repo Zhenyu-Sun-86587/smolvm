@@ -350,7 +350,7 @@ struct Input {
 #[derive(Default)]
 pub(in crate::lifecycle_controller) struct Monitor {
     sender: Option<mpsc::Sender<Input>>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<io::Result<()>>>,
     stats: Arc<Mutex<Stats>>,
     last: Option<(i64, bool)>,
 }
@@ -406,10 +406,46 @@ impl Monitor {
                     }
                     *previous = next;
                 }
+                // The actor has disconnected the sender. No queued sample can re-arm scanning.
+                if controller.lease.is_some() && usage(&path.join("run")) == Some(1) {
+                    controller.stop(&path)?;
+                }
+                Ok(())
             })?;
         self.thread = Some(task);
         self.sender = Some(tx);
         Ok(())
+    }
+
+    fn shutdown(&mut self) -> io::Result<()> {
+        self.sender.take();
+        self.last = None;
+        if let Some(thread) = self.thread.take() {
+            thread.join().map_err(|_| io::Error::other("KSM controller exited"))??;
+        }
+        Ok(())
+    }
+
+    pub(in crate::lifecycle_controller) fn pause(&mut self, db: &Connection) -> crate::ipc::Result<()> {
+        let path = Path::new(SYS);
+        self.shutdown().map_err(crate::ipc::Fault::host_io)?;
+        // Reconcile a previous Worker that exited during a scan. Respect another owner's lease.
+        if usage(&path.join("run")) == Some(1) && crate::trusted_memory::domain(db, None)?.is_some() {
+            let mut controller = Controller::default();
+            controller.take_control(path).map_err(crate::ipc::Fault::host_io)?;
+            controller.stop(path).map_err(crate::ipc::Fault::host_io)?;
+            cpu::release_stopped().map_err(crate::ipc::Fault::host_io)?;
+        }
+        *self.stats.lock().unwrap() = Stats::read(path, "disabled".into());
+        Ok(())
+    }
+
+    pub(in crate::lifecycle_controller) fn status(&self, enabled: bool) -> String {
+        if !enabled { return "disabled".into(); }
+        match self.stats.lock().unwrap().ksm_status.as_str() {
+            "" | "disabled" => "idle".into(),
+            status => status.to_owned(),
+        }
     }
 
     pub(super) fn sample(
@@ -429,10 +465,10 @@ impl Monitor {
         }
         self.last = Some((now, acute));
         let path = Path::new(SYS);
-        let serve = match crate::trusted_memory::domain() {
+        let serve = match crate::trusted_memory::domain(db, None) {
             Ok(Some(id)) => id,
             other => {
-                let status = other.err().unwrap_or_else(|| "disabled".into());
+                let status = other.err().map_or_else(|| "disabled".into(), |e| e.message);
                 let mut stats = self.stats.lock().unwrap();
                 *stats = Stats::read(path, status);
                 return stats.clone();
@@ -469,10 +505,7 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.sender.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.shutdown();
     }
 }
 
@@ -555,6 +588,27 @@ mod tests {
             fs::write(tmp.path().join(name), value).unwrap();
         }
         tmp
+    }
+
+    #[test]
+    fn shutting_down_the_monitor_waits_for_run_zero_and_releases_its_lease() {
+        let tmp = fixture();
+        let path = tmp.path();
+        let mut monitor = Monitor::default();
+        monitor.start(path).unwrap();
+        monitor.sender.as_ref().unwrap().send(Input {
+            now: 0, used: Some(0), budget: 100, acute: false, eligible: true,
+        }).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while monitor.stats.lock().unwrap().ksm_status.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        fs::write(path.join("run"), "1").unwrap();
+        monitor.shutdown().unwrap();
+        assert_eq!(usage(&path.join("run")), Some(0));
+        assert_eq!(usage(&path.join("pages_sharing")), Some(7));
+        Controller::default().take_control(path).unwrap();
     }
 
     #[test]

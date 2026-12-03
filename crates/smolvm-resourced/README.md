@@ -131,16 +131,35 @@ and offer revision. Attachment acknowledgement leaves the gate closed.
 be released. Broker restart retains uncertain offers as `unknown`. The
 Worker retains those addresses and requires reconciliation before reuse.
 
+### Advanced guest memory settings on Linux
+
+`SMOLVM_WORKER_HUGEPAGE_2MB` and `SMOLVM_WORKER_KSM_TRUSTED` default to
+false. Both accept `0`, `false`, `1` and `true`. On the Worker admin socket,
+send `GetMemoryOptions` with an empty object, or `SetMemoryOptions` with
+optional boolean fields `hugepage_2mb` and `trusted_ksm`. Each supplied
+boolean overrides its deployment setting across restarts. Omitted or null
+fields retain their previous settings. Both calls return the effective settings,
+THP, PMD CoW and KSM availability, and the current scanner status.
+
+New Native launches use 2 MiB hints when requested. Kernel CoW sources
+negotiate PMDs when requested and use their 4 KiB layout on a v1 kernel.
+Their anchors and import targets inherit the source layout. On a dedicated
+single-Serve host, trusted KSM automatically enrolls eligible Native launches
+in that Serve. With both settings enabled, enrolled Native memory uses KSM
+and Kernel CoW memory uses the requested hugepage policy. Disabling trusted
+KSM pauses the Worker's scanner before replying. Existing VM mappings keep
+their launch policy.
+
 ### Trusted guest RAM and KSM on Linux
 
 A privileged operator may dedicate the host's entire KSM pool to one Serve.
-Set `SMOLVM_WORKER_KSM_TRUSTED_SERVE` to that Serve's lowercase 32-hex ID.
+For explicit domain selection, set `SMOLVM_WORKER_KSM_TRUSTED_SERVE` to the Serve's lowercase 32-hex ID. Automatic enrollment can discover the single local Serve from managed launches.
 The Worker pins it in UID 0's host user keyring for this boot. Kernels built without the keys subsystem use the host init run directory.
 All KSM-capable processes on this host must belong to that trust domain.
 Keep the pin for the boot lifetime, including Worker restarts.
 
 Set `trusted_memory_merge` to `true` in the Native managed launch machine
-parameters to enroll that VM. Omission defaults to false. Setting the separate operator policy `SMOLVM_WORKER_KSM_ENROLL_SERVE` to the same ID enrolls Native launches that omit the field. An explicit false opts out. The Worker checks
+parameters to enroll that VM. With only the legacy trusted-Serve setting, omission defaults to false. Setting the separate operator policy `SMOLVM_WORKER_KSM_ENROLL_SERVE` to the same ID enrolls Native launches that omit the field. An explicit false opts out. The Worker checks
 the instance binding again before issuing a launch permit. A Kernel CoW
 machine cannot enroll. The Worker reports `ksm` in Health and worker budget
 pressure, including the current scan batch size. Sustained utilization of 65%

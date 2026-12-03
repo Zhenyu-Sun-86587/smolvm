@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 pub mod cpu_quota;
 pub mod kernel_cow;
+pub mod memory_options;
 
 /// Systemd scope shared by the Serve that launches a managed VMM and the
 /// Worker that verifies its process and accounts for its resources.

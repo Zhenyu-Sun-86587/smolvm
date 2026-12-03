@@ -13,6 +13,10 @@ pub(crate) struct Controller {
     last_scan: i64,
     last_level: Level,
 }
+impl Controller {
+    pub(crate) fn pause_ksm(&mut self, db: &Connection) -> Result<()> { self.ksm.pause(db) }
+    pub(crate) fn ksm_status(&self, enabled: bool) -> String { self.ksm.status(enabled) }
+}
 struct Machine {
     expected: Expected,
     bundle: String,

@@ -129,38 +129,64 @@ fn bind_host(id: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn domain() -> Result<Option<&'static str>, String> {
-    static DOMAIN: OnceLock<Option<String>> = OnceLock::new();
-    if let Some(bound) = DOMAIN.get() {
-        return Ok(bound.as_deref());
+/// Select only the single local Serve, or the explicitly configured legacy domain.
+pub(crate) fn domain(
+    db: &rusqlite::Connection,
+    candidate: Option<&str>,
+) -> crate::ipc::Result<Option<&'static str>> {
+    use crate::ipc::Fault;
+    static DOMAIN: OnceLock<String> = OnceLock::new();
+    if !crate::memory_options::Options::read(db)?.trusted_ksm {
+        return Ok(None);
     }
-    let Some(value) = std::env::var_os(SETTING) else {
-        return Ok(DOMAIN.get_or_init(|| None).as_deref());
+    if let Some(bound) = DOMAIN.get() {
+        return Ok(Some(bound));
+    }
+    let id = match std::env::var(SETTING) {
+        Ok(id) => id,
+        Err(std::env::VarError::NotPresent) => {
+            let (first, last): (Option<String>, Option<String>) = db.query_row(
+                "SELECT min(serve_instance),max(serve_instance) FROM managed_launches",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if first != last {
+                return Ok(None);
+            }
+            let Some(id) = first.or_else(|| candidate.map(str::to_owned)) else {
+                return Ok(None);
+            };
+            id
+        }
+        Err(_) => return Err(Fault::invalid("invalid KSM Serve identity")),
     };
-    let id = value
-        .into_string()
-        .map_err(|_| "invalid KSM Serve identity".to_string())?;
     // Independent PID namespaces have independent init/run directories.
     // PROC_PID_INIT_INO identifies the host's init_pid_ns.
     if fs::read_link("/proc/self/ns/pid")
-        .map_err(|e| e.to_string())?
+        .map_err(Fault::host_io)?
         .as_os_str()
         != "pid:[4026531836]"
     {
-        return Err("KSM domain binding requires the host PID namespace".into());
+        return Err(Fault::invalid(
+            "KSM domain binding requires the host PID namespace",
+        ));
     }
     // A concurrent Worker may be pinning the same Serve. Fail closed for
     // this sample and allow the next sample to retry without delaying eviction.
-    bind_host(&id).map_err(|e| format!("KSM domain binding: {e}"))?;
-    Ok(DOMAIN.get_or_init(|| Some(id)).as_deref())
+    bind_host(&id).map_err(|e| Fault::invalid(format!("KSM domain binding: {e}")))?;
+    Ok(Some(DOMAIN.get_or_init(|| id)))
 }
 
-pub(crate) fn authorize(requested: bool, kernel_cow: bool, serve: &str) -> crate::ipc::Result<()> {
+pub(crate) fn authorize(
+    db: &rusqlite::Connection,
+    requested: bool,
+    kernel_cow: bool,
+    serve: &str,
+) -> crate::ipc::Result<()> {
     if !requested {
         return Ok(());
     }
-    let trusted = domain().map_err(crate::ipc::Fault::invalid)?;
-    if !eligible(kernel_cow, serve, trusted) {
+    if kernel_cow || !eligible(kernel_cow, serve, domain(db, Some(serve))?) {
         return Err(crate::ipc::Fault::invalid(
             "trusted memory merge requires Native RAM in the host's dedicated Serve",
         ));

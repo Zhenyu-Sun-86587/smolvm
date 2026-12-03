@@ -37,6 +37,8 @@ pub(super) struct Init {
     pub assets_pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Region>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hugepage_2mb: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -290,6 +292,10 @@ pub(crate) fn prepare(c: &Catalog, capture: &str, source: Execution) -> Result<P
         bundle_digest: source.bundle_digest.clone(),
         executable_digest,
         assets_pinned: true,
+        hugepage_2mb: c.db.query_row(
+            "SELECT coalesce(json_extract(spec_json,'$.hugepage_2mb'),0) FROM managed_launches WHERE incarnation_id=?",
+            [&source.incarnation_id], |row| row.get(0),
+        )?,
         regions: None,
     };
     Ok(Preparation { init, source, file, assets, exe })

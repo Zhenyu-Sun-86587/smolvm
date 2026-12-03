@@ -853,6 +853,9 @@ pub fn boot() -> Result<()> {
         }
         let k = unsafe { KrunFunctions::load_managed(&lib_dir) }.map_err(failed)?;
         let ctx = create_context(&k)?;
+        if boot.plan.machine.hugepage_2mb {
+            k.enable_managed_hugepage_2mb(ctx).map_err(failed)?;
+        }
         let memory = client.kernel_fork_memory(&boot.plan.launch, restore, &boot.permit).map_err(failed)?;
         let start = Instant::now();
         if let Err(error) = k.import_managed_kernel_cow(ctx, memory, boot.uid, boot.gid) {
@@ -887,6 +890,9 @@ pub fn boot() -> Result<()> {
         }
     };
     let configured = (|| -> Result<()> {
+        if boot.plan.machine.hugepage_2mb && !(kernel && boot.plan.restore.is_some()) {
+            k.enable_managed_hugepage_2mb(ctx).map_err(failed)?;
+        }
         if kernel && boot.plan.restore.is_none() {
             k.enable_managed_kernel_cow(ctx).map_err(failed)?;
         }

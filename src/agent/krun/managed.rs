@@ -279,6 +279,13 @@ impl KrunFunctions {
 }
 
 impl KrunFunctions {
+    pub(crate) fn enable_managed_hugepage_2mb(&self, ctx: u32) -> Result<(), String> {
+        unsafe {
+            let enable = self.managed_symbol::<Toggle>(b"krun_set_hugepage_2mb\0")?;
+            self.check_managed("2 MiB guest RAM", enable(ctx, true))
+        }
+    }
+
     pub(crate) fn enable_managed_kernel_cow(&self, ctx: u32) -> Result<(), String> {
         unsafe {
             let enable = self._handle.get::<unsafe extern "C" fn(u32) -> i32>(
