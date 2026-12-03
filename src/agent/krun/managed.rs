@@ -173,6 +173,10 @@ impl KrunFunctions {
             let kernel_console = self.managed_symbol::<Text>(b"krun_set_kernel_console\0")?;
             let irq = self.managed_symbol::<Toggle>(b"krun_split_irqchip\0")?;
             let configure_pivot = self.managed_symbol::<Config>(b"krun_configure_worker_block_pivot_v1\0")?;
+            if plan.machine.trusted_memory_merge {
+                let merge = self.managed_symbol::<Toggle>(b"krun_set_trusted_memory_merge\0")?;
+                self.check_managed("trusted Native RAM", merge(ctx, true))?;
+            }
             if plan.machine.live_compute_growth && plan.restore.is_none() {
                 let resize = self
                     .set_live_resize
@@ -278,6 +282,13 @@ impl KrunFunctions {
 }
 
 impl KrunFunctions {
+    pub(crate) fn enable_managed_hugepage_2mb(&self, ctx: u32) -> Result<(), String> {
+        unsafe {
+            let enable = self.managed_symbol::<Toggle>(b"krun_set_hugepage_2mb\0")?;
+            self.check_managed("2 MiB guest RAM", enable(ctx, true))
+        }
+    }
+
     pub(crate) fn enable_managed_kernel_cow(&self, ctx: u32) -> Result<(), String> {
         unsafe {
             let enable = self._handle.get::<unsafe extern "C" fn(u32) -> i32>(

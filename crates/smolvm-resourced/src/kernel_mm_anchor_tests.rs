@@ -121,6 +121,7 @@ fn donor_transfer_requires_a_durable_journal_and_cannot_be_retried() {
             helper_id: "0123456789abcdef0123456789abcdef".into(),
             bundle_digest: source_row.bundle_digest.clone(), executable_digest: digest(b"executable"),
             assets_pinned: false,
+            hugepage_2mb: false,
             regions: None,
         },
         source: source_row, socket, child, start: pid_start(pid).unwrap(),

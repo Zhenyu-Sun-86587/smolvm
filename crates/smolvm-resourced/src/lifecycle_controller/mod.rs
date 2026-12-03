@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub(crate) use pressure::{admit_startups, budget_pressure, check_wake, stop_grace_ms};
+pub(crate) use pressure::{admit_startups, budget_pressure, ksm_health, check_wake, stop_grace_ms};
 pub(crate) use pressure::tiered as tiered_pressure;
 pub(crate) use scheduler::{is_pressure_stop, pressure_stop_reason, verify_pressure_stop};
 pub(crate) use scheduler::Controller;

@@ -9,8 +9,13 @@ use std::fs;
 #[derive(Default)]
 pub(crate) struct Controller {
     cache_reclaim: pressure::CacheReclaim,
+    ksm: pressure::KsmMonitor,
     last_scan: i64,
     last_level: Level,
+}
+impl Controller {
+    pub(crate) fn pause_ksm(&mut self, db: &Connection) -> Result<()> { self.ksm.pause(db) }
+    pub(crate) fn ksm_status(&self, enabled: bool) -> String { self.ksm.status(enabled) }
 }
 struct Machine {
     expected: Expected,
@@ -287,7 +292,7 @@ pub(super) fn status(c: &Catalog, expected: &Expected) -> Result<Value> {
         rows
     };
     Ok(
-        json!({"collectors":collectors,"instance_id":expected.instance_id,"incarnation_id":expected.incarnation_id,"execution_epoch":expected.execution_epoch,
+        json!({"host_boot_id":boot,"collectors":collectors,"instance_id":expected.instance_id,"incarnation_id":expected.incarnation_id,"execution_epoch":expected.execution_epoch,
         "binding_revision":protections::revision(expected)?,"power":o.power,"statepoint":m.saved(&c.db)?,"applied_revision":m.rev,"effective_policy":m.policy,"activity_seq":m.seq,
         "first_launch_supported":true,"collector_generation":generation,
         "blockers":o.blockers,"controlled_suspended":o.gate.is_some() && o.gate==m.freeze_session && m.freeze==Some(m.seq),"idle_ms":m.idle.map(|v|now.saturating_sub(v)),
@@ -686,7 +691,7 @@ fn choose_reclaim(
 impl Controller {
     pub(crate) fn wake(&mut self, c: &mut Catalog, boot: &str, instances: std::collections::HashSet<String>) -> Result<()> {
         if !instances.is_empty() {
-            let pressure = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
+            let pressure = pressure::refresh(&c.db, &mut self.cache_reclaim, &mut self.ksm)?;
             for id in instances {
                 self.machine(c, &id, boot, &pressure, &mut Vec::new())?;
             }
@@ -695,7 +700,7 @@ impl Controller {
     }
     pub(crate) fn tick(&mut self, c: &mut Catalog, boot: &str) -> Result<()> {
         protections::expire(&c.db)?;
-        let p = pressure::refresh(&c.db, &mut self.cache_reclaim)?;
+        let p = pressure::refresh(&c.db, &mut self.cache_reclaim, &mut self.ksm)?;
         let now = monotonic()?;
         let interval = if p.tiered && p.level >= Level::High { 400 } else { 1000 };
         if now.saturating_sub(self.last_scan) < interval && p.level <= self.last_level {

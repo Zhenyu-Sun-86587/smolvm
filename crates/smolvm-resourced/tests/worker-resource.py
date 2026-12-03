@@ -75,10 +75,10 @@ class WorkerResource(unittest.TestCase):
         for bundle in (self.bundle_a, self.bundle_b):
             self.call("RegisterBundle", {"executable_sha256": binary}, bundle_digest=bundle)
 
-    def start(self):
+    def start(self, env=None):
         self.process = subprocess.Popen(
             [BINARY, "serve", "--socket", self.path, "--state-dir", self.state],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
         )
         self.addCleanup(self.stop, self.process)
         for _ in range(100):
@@ -105,6 +105,49 @@ class WorkerResource(unittest.TestCase):
             return
         self.assertIn("result", response, response)
         return response["result"]
+
+    def test_memory_options_partial_updates_and_restart(self):
+        before = self.call("GetMemoryOptions", {})
+        self.assertEqual(set(before), {
+            "hugepage_2mb_enabled", "trusted_ksm_enabled", "thp_available",
+            "kernel_cow_pmd_supported", "ksm_available", "ksm_active",
+            "pages_sharing", "ksm_status",
+        })
+        for field in ("hugepage_2mb_enabled", "trusted_ksm_enabled"):
+            self.assertIs(before[field], False)
+        self.call("SetMemoryOptions", {"hugepage_2mb": True, "trusted_ksm": True})
+        self.call("SetMemoryOptions", {"hugepage_2mb": False, "trusted_ksm": 0},
+                  error="E_INVALID_REQUEST")
+        self.call("SetMemoryOptions", {"unknown": True}, error="E_INVALID_REQUEST")
+        self.stop(self.process)
+        self.start()
+        after = self.call("SetMemoryOptions", {"hugepage_2mb": None})
+        self.assertIs(after["trusted_ksm_enabled"], True)
+        self.assertIs(after["hugepage_2mb_enabled"], True)
+        paused = self.call("SetMemoryOptions", {"trusted_ksm": False})
+        self.assertIs(paused["hugepage_2mb_enabled"], True)
+        self.assertIs(paused["trusted_ksm_enabled"], False)
+        self.assertEqual(paused["ksm_status"], "disabled")
+        for method in ("Health", "QueryWorkerBudget"):
+            report = self.call(method)
+            for field in ("hugepage_2mb_enabled", "trusted_ksm_enabled", "thp_available",
+                          "kernel_cow_pmd_supported", "ksm_available"):
+                self.assertIs(report[field], paused[field])
+
+    def test_memory_deployment_flags_yield_to_individual_overrides(self):
+        self.stop(self.process)
+        self.start(env={**os.environ, "SMOLVM_WORKER_HUGEPAGE_2MB": "true",
+                        "SMOLVM_WORKER_KSM_TRUSTED": "1"})
+        deployed = self.call("GetMemoryOptions")
+        self.assertIs(deployed["hugepage_2mb_enabled"], True)
+        self.assertIs(deployed["trusted_ksm_enabled"], True)
+        self.call("SetMemoryOptions", {"trusted_ksm": False})
+        self.stop(self.process)
+        self.start(env={**os.environ, "SMOLVM_WORKER_HUGEPAGE_2MB": "0",
+                        "SMOLVM_WORKER_KSM_TRUSTED": "true"})
+        persisted = self.call("GetMemoryOptions")
+        self.assertIs(persisted["hugepage_2mb_enabled"], False)
+        self.assertIs(persisted["trusted_ksm_enabled"], False)
 
     def test_bulk_closures_keep_control_responsive_and_replay_exactly(self):
         executable = "1" * 64

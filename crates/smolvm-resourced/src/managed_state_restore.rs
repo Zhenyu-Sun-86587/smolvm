@@ -289,6 +289,10 @@ fn queue(
         machine.hostname = Some(hostname);
     }
     machine.memory_fork_profile = None;
+    if imported {
+        machine.trusted_memory_merge = false;
+    }
+    machine.select_memory_options(&catalog.db, &namespace, None)?;
     if imported && !migration {
         machine.network = match (machine.network.as_ref(), input.network_id.as_deref()) {
             (Some(archived), Some(target)) => {

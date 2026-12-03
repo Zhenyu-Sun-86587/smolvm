@@ -657,12 +657,26 @@ impl Catalog {
         if expected_revision.is_none()
             || old_operation.route_id != new_operation.route_id
             || old_operation.instance_id != new_operation.instance_id
-            || old_operation.bundle_digest != new_operation.bundle_digest
         {
             return Err(Fault::new(
                 "E_IDEMPOTENCY_CONFLICT",
                 "attachment ID already has another intent",
             ));
+        }
+        if old_operation.bundle_digest != new_operation.bundle_digest {
+            // Only the approved successor to this reservation's exited owner may
+            // carry its address across bundles. The original receipt stays pinned.
+            let authorized: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions e JOIN stopped_bundle_owners u USING(incarnation_id)
+                 WHERE e.route_id=? AND e.instance_id=? AND e.execution_epoch=? AND e.phase='exited'
+                   AND e.last_operation_id=? AND u.bundle_digest=?)",
+                params![new_operation.route_id, new_operation.instance_id, new_operation.expected_execution_epoch,
+                    prior.operation_id, new_operation.bundle_digest],
+                |row| row.get(0),
+            )?;
+            if !authorized {
+                return Err(Fault::new("E_IDEMPOTENCY_CONFLICT", "network owner has no handoff to this bundle"));
+            }
         }
         if expected_revision != Some(prior.revision) {
             return Err(Fault::new(

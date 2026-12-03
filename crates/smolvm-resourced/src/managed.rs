@@ -73,6 +73,10 @@ pub struct Machine {
     pub live_compute_growth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_fork_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted_memory_merge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hugepage_2mb: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +150,30 @@ pub(crate) fn serve_id(instance: &str, name: &str) -> Result<String> {
     Ok(id.to_string())
 }
 impl Machine {
+    pub(crate) fn authorize_memory_merge(&self, db: &rusqlite::Connection, instance: &str) -> Result<()> {
+        if self.trusted_memory_merge {
+            crate::trusted_memory::authorize(db, true, self.kernel_cow(), &serve_id(instance, &self.name)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn select_memory_options(&mut self, db: &rusqlite::Connection, serve: &str, requested: Option<bool>) -> Result<()> {
+        let options = crate::memory_options::Options::read(db)?;
+        let auto = !self.kernel_cow() && options.trusted_ksm &&
+            (self.trusted_memory_merge || options.auto_enroll
+                || std::env::var("SMOLVM_WORKER_KSM_ENROLL_SERVE").is_ok_and(|id| id == serve));
+        self.trusted_memory_merge = match requested {
+            Some(true) => {
+                crate::trusted_memory::authorize(db, true, self.kernel_cow(), serve)?;
+                true
+            }
+            Some(false) => false,
+            None => auto && crate::trusted_memory::domain(db, Some(serve))? == Some(serve),
+        };
+        self.hugepage_2mb = options.hugepage_2mb && !self.trusted_memory_merge;
+        Ok(())
+    }
+
     pub fn kernel_cow(&self) -> bool {
         self.memory_fork_profile.as_deref() == Some(smolvm_runtime_protocol::kernel_cow::PROFILE)
     }
@@ -451,7 +479,7 @@ pub(crate) fn submit(c: &mut Catalog, r: &Request, machine: Machine) -> Result<O
     submit_with_environment(c, r, machine, None)
 }
 
-pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Machine, environment: Option<crate::boot_environment::Attempt>) -> Result<Operation> {
+pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, mut machine: Machine, environment: Option<crate::boot_environment::Attempt>) -> Result<Operation> {
     let (id, _) = r.operation()?;
     let (route, bundle, expected) = r.scope()?;
     if route != "deep" || expected.incarnation_id.is_some() || expected.execution_epoch == i64::MAX
@@ -462,6 +490,8 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
         ));
     }
     let serve = serve_id(&expected.instance_id, &machine.name)?;
+    let raw_machine = r.payload.get("machine").unwrap_or(&r.payload);
+    let requested_merge = raw_machine.get("trusted_memory_merge").and_then(|v| v.as_bool());
     if environment.is_some() && machine.boot_profile != "system-debian-v1" {
         return Err(Fault::invalid("boot environment requires the managed System profile"));
     }
@@ -477,6 +507,10 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
                 "operation already belongs to another handler",
             )
         })?;
+        machine.hugepage_2mb = original.machine.hugepage_2mb;
+        if requested_merge.is_none() {
+            machine.trusted_memory_merge = original.machine.trusted_memory_merge;
+        }
         if original.machine != machine || original.boot_environment != environment {
             return Err(Fault::new(
                 "E_IDEMPOTENCY_CONFLICT",
@@ -495,7 +529,11 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, machine: Mac
     if crate::statepoint_catalog::retained_statepoint(&c.db, route, &expected.instance_id, epoch)?.is_some() {
         return Err(Fault::new("E_STATE_CONFLICT", "a saved execution requires StatePoint restore"));
     }
+    if epoch > 0 && crate::bundle_upgrade::stopped_owner(&c.db, route, &expected.instance_id, epoch)? != bundle {
+        return Err(Fault::new("E_STALE_EXECUTION", "stopped execution belongs to another bundle"));
+    }
     let devices = machine.devices(c, id, route, bundle, expected)?;
+    machine.select_memory_options(&c.db, &serve, requested_merge)?;
     if machine.kernel_cow() {
         crate::managed_kernel_cow::require_worker(bundle)?;
     }

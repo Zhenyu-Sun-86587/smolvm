@@ -130,3 +130,50 @@ and offer revision. Attachment acknowledgement leaves the gate closed.
 `FenceNetworkAttachment` removes the host router link before the address can
 be released. Broker restart retains uncertain offers as `unknown`. The
 Worker retains those addresses and requires reconciliation before reuse.
+
+### Advanced guest memory settings on Linux
+
+`SMOLVM_WORKER_HUGEPAGE_2MB` and `SMOLVM_WORKER_KSM_TRUSTED` default to
+false. Both accept `0`, `false`, `1` and `true`. On the Worker admin socket,
+send `GetMemoryOptions` with an empty object, or `SetMemoryOptions` with
+optional boolean fields `hugepage_2mb` and `trusted_ksm`. Each supplied
+boolean overrides its deployment setting across restarts. Omitted or null
+fields retain their previous settings. Both calls return the effective settings,
+THP, PMD CoW and KSM availability, and the current scanner status.
+
+New Native launches use 2 MiB hints when requested. Kernel CoW sources
+negotiate PMDs when requested and use their 4 KiB layout on a v1 kernel.
+Their anchors and import targets inherit the source layout. On a dedicated
+single-Serve host, trusted KSM automatically enrolls eligible Native launches
+in that Serve. With both settings enabled, enrolled Native memory uses KSM
+and Kernel CoW memory uses the requested hugepage policy. Disabling trusted
+KSM pauses the Worker's scanner before replying. Existing VM mappings keep
+their launch policy.
+
+### Trusted guest RAM and KSM on Linux
+
+A privileged operator may dedicate the host's entire KSM pool to one Serve.
+For explicit domain selection, set `SMOLVM_WORKER_KSM_TRUSTED_SERVE` to the Serve's lowercase 32-hex ID. Automatic enrollment can discover the single local Serve from managed launches.
+The Worker pins it in UID 0's host user keyring for this boot. Kernels built without the keys subsystem use the host init run directory.
+All KSM-capable processes on this host must belong to that trust domain.
+Keep the pin for the boot lifetime, including Worker restarts.
+
+Set `trusted_memory_merge` to `true` in the Native managed launch machine
+parameters to enroll that VM. With only the legacy trusted-Serve setting, omission defaults to false. Setting the separate operator policy `SMOLVM_WORKER_KSM_ENROLL_SERVE` to the same ID enrolls Native launches that omit the field. An explicit false opts out. The Worker checks
+the instance binding again before issuing a launch permit. A Kernel CoW
+machine cannot enroll. The Worker reports `ksm` in Health and worker budget
+pressure, including the current scan batch size. Sustained utilization of 65%
+for ten seconds starts a scan at 512 pages per 100 ms. A one-second sample at
+or above 2% of one core halves the batch down to 64 pages. Five samples below
+0.75% without throttling allow doubling up to 1,000 pages. While pages are merging, two or more
+scheduler throttles per second also halve the batch. At the floor, a 4% reading pauses the
+scanner. The Worker also installs a 1 ms fair-scheduler quota per 80 ms with
+zero burst credit. It leaves scanning idle if it cannot bound the kernel thread.
+With CPU below 2%, smaller batches can wake as often as every 25 ms.
+At 2% or above they wait 100 ms. Utilization below 55% reduces the scan to
+64 pages per second during the 15-second recovery dwell, then pauses it.
+If pressure rebounds during the dwell, scanning picks up at the next sample.
+The health response includes the current batch size and sleep interval. Acute pressure, missing
+eligible guests, stale sampling, or excessive scan CPU stop the scanner.
+Pausing retains shared pages. On hosts without usable KSM controls the VM
+continues, and `ksm_status` records the reason.

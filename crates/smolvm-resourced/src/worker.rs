@@ -57,6 +57,14 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Hand off stopped bindings on a dedicated, operator-managed self-host Worker.
+    UpgradeStoppedBundle {
+        #[arg(long)] state_dir: PathBuf,
+        #[arg(long)] serve_id: String,
+        #[arg(long)] previous: String,
+        #[arg(long)] bundle_dir: PathBuf,
+        #[arg(long)] check: bool,
+    },
     RecoverBackupClosure {
         #[arg(long)]
         archive: PathBuf,
@@ -1177,7 +1185,24 @@ impl Worker {
         }
         self.require_admin(peer, "registered worker control UID required")?;
         match request.method.as_str() {
-            "Health" => self.catalog.health(),
+            "Health" => crate::memory_options::extend_health(&self.catalog.db, self.catalog.health()?),
+            "GetMemoryOptions" | "SetMemoryOptions" => {
+                use crate::memory_options::Options;
+                if request.method == "SetMemoryOptions" {
+                    if !request.payload.is_object() {
+                        return Err(Fault::invalid("SetMemoryOptions requires an object payload"));
+                    }
+                    let patch: smolvm_runtime_protocol::memory_options::SetMemoryOptions = request.payload()?;
+                    if patch.trusted_ksm == Some(false) {
+                        self.lifecycle.pause_ksm(&self.catalog.db)?;
+                    }
+                    Options::update(&self.catalog.db, &patch)?;
+                } else if !request.payload.is_null() && request.payload != json!({}) {
+                    return Err(Fault::invalid("GetMemoryOptions requires an empty payload"));
+                }
+                let options = Options::read(&self.catalog.db)?;
+                Ok(json!(options.status(self.lifecycle.ksm_status(options.trusted_ksm))))
+            }
             "QueryKernelCowBoot" => {
                 self.catalog.ready()?;
                 if request.payload != json!({}) {
@@ -1226,7 +1251,7 @@ impl Worker {
                 if source.phase!="registered" || source.host_boot_id!=self.boot{return Err(stale_execution())}
                 self.network.activity(&self.catalog,&source)
             }
-            "QueryWorkerBudget" => crate::admission::status(&self.catalog.db),
+            "QueryWorkerBudget" => crate::memory_options::extend_health(&self.catalog.db, crate::admission::status(&self.catalog.db)?),
             "ReleaseBackupClosure" => self.backup_closures.release(&mut self.catalog, request),
             "ReleaseImmutableClosure" => self.closure_imports.release(&mut self.catalog, request, None),
             "ReleaseStatePoint" => self.statepoints.release_root(&mut self.catalog, request),
@@ -1680,6 +1705,9 @@ impl Worker {
             crate::migration_preparation::require_process(&self.catalog, &op.operation_id, &self.boot, target.pid, start)?;
         }
         let machine = crate::managed::machine(&self.catalog, &op.operation_id, "NEW")?;
+        if let Some(machine) = &machine {
+            machine.authorize_memory_merge(&self.catalog.db, &op.instance_id)?;
+        }
         if machine.as_ref().is_some_and(crate::managed::Machine::kernel_cow) {
             if let Some(restore) = crate::managed_fork::restore(&self.catalog, &op.operation_id)? {
                 crate::kernel_mm_anchor::require_pinned(&self.catalog, &restore.batch_id, &restore.capture_id)?;
@@ -2789,7 +2817,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn process_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn process_lock(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -3294,6 +3322,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             private_network_peering_config,
             private_network_overlay_config,
         ),
+        Command::UpgradeStoppedBundle {state_dir, serve_id, previous, bundle_dir, check} =>
+            crate::bundle_upgrade::run(&state_dir, &serve_id, &previous, &bundle_dir, check),
         Command::RecoverBackupClosure {archive,manifest_digest,bundle_digest,state_reader_id,output,bundle_manifest,executable_sha256} => {
             let registered_bundle=bundle_manifest.as_deref().zip(executable_sha256.as_deref());
             let receipt = crate::backup_closure::restore(&archive, &manifest_digest, &bundle_digest, &state_reader_id, output.as_deref(),registered_bundle)?;

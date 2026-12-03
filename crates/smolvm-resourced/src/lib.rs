@@ -25,6 +25,8 @@ mod capture_wake;
 #[cfg(target_os = "linux")]
 pub use capture_wake::Wake as LaunchEvent;
 #[cfg(target_os = "linux")]
+mod bundle_upgrade;
+#[cfg(target_os = "linux")]
 mod catalog;
 #[cfg(target_os = "linux")]
 mod disk_backup;
@@ -50,6 +52,10 @@ mod kernel_mm_anchor;
 mod kernel_mm_anchor_process;
 #[cfg(target_os = "linux")]
 pub mod managed;
+#[cfg(target_os = "linux")]
+mod trusted_memory;
+#[cfg(target_os = "linux")]
+mod memory_options;
 #[cfg(target_os = "linux")]
 mod managed_events;
 mod machine_migration;
