@@ -510,6 +510,9 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, mut machine:
     if crate::statepoint_catalog::retained_statepoint(&c.db, route, &expected.instance_id, epoch)?.is_some() {
         return Err(Fault::new("E_STATE_CONFLICT", "a saved execution requires StatePoint restore"));
     }
+    if epoch > 0 && crate::bundle_upgrade::stopped_owner(&c.db, route, &expected.instance_id, epoch)? != bundle {
+        return Err(Fault::new("E_STALE_EXECUTION", "stopped execution belongs to another bundle"));
+    }
     let devices = machine.devices(c, id, route, bundle, expected)?;
     machine.select_memory_options(&c.db, &serve, requested_merge)?;
     if machine.kernel_cow() {

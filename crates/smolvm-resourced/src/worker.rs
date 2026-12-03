@@ -57,6 +57,14 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Hand off stopped bindings on a dedicated, operator-managed self-host Worker.
+    UpgradeStoppedBundle {
+        #[arg(long)] state_dir: PathBuf,
+        #[arg(long)] serve_id: String,
+        #[arg(long)] previous: String,
+        #[arg(long)] bundle_dir: PathBuf,
+        #[arg(long)] check: bool,
+    },
     RecoverBackupClosure {
         #[arg(long)]
         archive: PathBuf,
@@ -2808,7 +2816,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn process_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn process_lock(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -3313,6 +3321,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             private_network_peering_config,
             private_network_overlay_config,
         ),
+        Command::UpgradeStoppedBundle {state_dir, serve_id, previous, bundle_dir, check} =>
+            crate::bundle_upgrade::run(&state_dir, &serve_id, &previous, &bundle_dir, check),
         Command::RecoverBackupClosure {archive,manifest_digest,bundle_digest,state_reader_id,output,bundle_manifest,executable_sha256} => {
             let registered_bundle=bundle_manifest.as_deref().zip(executable_sha256.as_deref());
             let receipt = crate::backup_closure::restore(&archive, &manifest_digest, &bundle_digest, &state_reader_id, output.as_deref(),registered_bundle)?;

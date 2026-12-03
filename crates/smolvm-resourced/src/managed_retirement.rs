@@ -107,7 +107,8 @@ fn plan(
               AND s.kind='stop' AND s.phase='COMPLETED' AND n.stage='complete' AND n.disposition='EXITED' AND n.mode='managed'),
             m.devices_json FROM executions e
          JOIN managed_launches m ON m.operation_id=e.last_operation_id AND m.incarnation_id=e.incarnation_id
-         WHERE e.route_id=? AND e.bundle_digest=? AND e.instance_id=? AND e.execution_epoch=? AND e.phase='exited'
+         LEFT JOIN stopped_bundle_owners u ON u.incarnation_id=e.incarnation_id
+         WHERE e.route_id=? AND coalesce(u.bundle_digest,e.bundle_digest)=? AND e.instance_id=? AND e.execution_epoch=? AND e.phase='exited'
             AND m.machine_name=? AND json_extract(m.spec_json,'$.boot_profile')='system-debian-v1'",
         params![route, bundle, expected.instance_id, expected.execution_epoch, name],
         |row| Ok((row.get(0)?, row.get(1)?)),

@@ -25,6 +25,8 @@ mod capture_wake;
 #[cfg(target_os = "linux")]
 pub use capture_wake::Wake as LaunchEvent;
 #[cfg(target_os = "linux")]
+mod bundle_upgrade;
+#[cfg(target_os = "linux")]
 mod catalog;
 #[cfg(target_os = "linux")]
 mod disk_backup;

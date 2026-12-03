@@ -21,6 +21,14 @@ fn request(instance: &str, id: &str, epoch: i64) -> Request {
     }
 }
 
+fn address(revision: i64) -> crate::network_catalog::ReserveNetwork {
+    serde_json::from_value(
+        json!({"attachment_id":"eth0","network_id":"private","device_id":"eth0",
+        "mode":"native","rebind_revision":revision}),
+    )
+    .unwrap()
+}
+
 fn running_system(
     path: &Path,
     objects: &File,
@@ -201,4 +209,93 @@ fn restart_after_boot_recovery_reattaches_both_heads() {
     );
     assert!(restarted.devices.iter().all(|d| d.reattach));
     assert!(restarted.heads() == original.heads());
+}
+
+#[test]
+fn upgrade_hands_off_only_cold_system_disks_and_preserves_receipts() {
+    for restart in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        let objects = File::open(dir.path()).unwrap();
+        let serve = "a".repeat(32);
+        let instance = managed::machine_id(&serve, "machine");
+        let (machine, original) = running_system(&path, &objects, &instance);
+        let mut c = Catalog::open(&path, "new-boot", "next-session").unwrap();
+        let exec = c
+            .execution(original.launch.execution.incarnation_id.as_ref().unwrap())
+            .unwrap();
+        let old = exec.bundle_digest.clone();
+        let b = crate::ipc::sha256_digest(b"B");
+        let next = crate::ipc::sha256_digest(b"C");
+        let tx = c.db.transaction().unwrap();
+        assert_eq!(
+            crate::bundle_upgrade::handoff(&tx, &serve, &old, &b, &b)
+                .unwrap_err()
+                .code,
+            "E_BUNDLE_UPGRADE_BLOCKED"
+        );
+        tx.rollback().unwrap();
+        c.finalize_execution(&exec).unwrap();
+        c.complete_recovery("next-session").unwrap();
+        // A cold stop leaves the private address reserved after its TAP is retired.
+        c.register_private_network(&crate::network_catalog::RegisterNetwork {
+            network_id: "private".into(),
+            route_domain_id: "domain".into(),
+            cidr: "10.2.0.0/24".into(),
+        })
+        .unwrap();
+        c.db.execute("INSERT INTO network_attachments
+            SELECT 'eth0','launch','deep',?,'private','eth0','native',first_ipv4,first_ipv4,'reserved',1
+            FROM private_networks WHERE network_id='private'", [&instance]).unwrap();
+        for (from, to) in [(&old, &b), (&b, &next)] {
+            let tx = c.db.transaction().unwrap();
+            crate::bundle_upgrade::handoff(&tx, &serve, from, to, to).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            c.execution(&exec.incarnation_id).unwrap().bundle_digest,
+            old
+        );
+        assert_eq!(c.operation("launch").unwrap().bundle_digest, old);
+        let mut req = request(&instance, "after-upgrade", 1);
+        assert!(submit(&mut c, &req).is_err());
+        req.bundle_digest = Some(next);
+        if restart {
+            let op = managed::submit(&mut c, &req, machine).unwrap();
+            c.db.execute("UPDATE stopped_bundle_owners SET bundle_digest=?", [&b])
+                .unwrap();
+            assert_eq!(
+                c.reserve_network(&req, &address(1)).err().unwrap().code,
+                "E_IDEMPOTENCY_CONFLICT"
+            );
+            c.db.execute(
+                "UPDATE stopped_bundle_owners SET bundle_digest=?",
+                [&op.bundle_digest],
+            )
+            .unwrap();
+            assert_eq!(
+                c.reserve_network(&req, &address(2)).err().unwrap().code,
+                "E_STALE_REVISION"
+            );
+            let reservation = c.reserve_network(&req, &address(1)).unwrap();
+            assert_eq!(reservation.operation_id, op.operation_id);
+            assert_eq!(reservation.private_ipv4.to_string(), "10.2.0.2");
+            let plan = managed::plan(&c, &op).unwrap().unwrap();
+            assert!(plan.heads() == original.heads());
+            assert!(plan.devices.iter().all(|d| d.reattach));
+        } else {
+            submit(&mut c, &req).unwrap();
+            reconcile(&mut c, &objects).unwrap();
+            assert_eq!(c.operation("after-upgrade").unwrap().phase, "COMPLETED");
+            assert_eq!(
+                c.db.query_row(
+                    "SELECT state FROM product_volumes WHERE volume_id='data'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "deleted"
+            );
+        }
+    }
 }

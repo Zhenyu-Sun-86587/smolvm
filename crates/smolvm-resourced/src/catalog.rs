@@ -462,6 +462,7 @@ impl Catalog {
             }
         }
         tx.execute_batch(crate::memory_options::SCHEMA)?;
+        tx.execute_batch(crate::bundle_upgrade::SCHEMA)?;
         tx.execute_batch(include_str!("schema_network_memberships.sql"))?;
         tx.execute_batch(include_str!("schema_network_transfers.sql"))?;
         tx.execute_batch(include_str!("schema_network_overlay.sql"))?;
@@ -1154,8 +1155,7 @@ impl Catalog {
                 return Err(not_found("execution"));
             }
         } else if epoch > 0 {
-            let prior:String=self.db.query_row("SELECT bundle_digest FROM executions WHERE route_id=? AND instance_id=? AND execution_epoch=?",
-                params![route,id,epoch], |row|row.get(0))?;
+            let prior = crate::bundle_upgrade::stopped_owner(&self.db, route, id, epoch)?;
             if prior != bundle {
                 return Err(not_found("execution"));
             }
