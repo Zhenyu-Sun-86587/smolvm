@@ -95,19 +95,23 @@ fn plan(
         }
         return Ok((None, heads));
     }
-    let (stop, devices): (String, String) = tx.query_row(
-        "SELECT s.operation_id,m.devices_json FROM executions e
+    // Both reboot recovery and same-boot process exit reach 'exited' only
+    // through finalize_scoped_execution, after proving the writer and TAP fences.
+    // A manual Stop receipt is additional provenance when one exists.
+    let (stop, devices): (Option<String>, String) = tx.query_row(
+        "SELECT (SELECT s.operation_id FROM operations s
+            JOIN native_stop_commits c USING(operation_id)
+            JOIN native_transitions n ON n.operation_id=s.operation_id AND n.incarnation_id=e.incarnation_id
+            WHERE s.expected_incarnation_id=e.incarnation_id AND s.instance_id=e.instance_id
+              AND s.route_id=e.route_id AND s.bundle_digest=e.bundle_digest AND s.expected_execution_epoch=e.execution_epoch
+              AND s.kind='stop' AND s.phase='COMPLETED' AND n.stage='complete' AND n.disposition='EXITED' AND n.mode='managed'),
+            m.devices_json FROM executions e
          JOIN managed_launches m ON m.operation_id=e.last_operation_id AND m.incarnation_id=e.incarnation_id
-         JOIN operations s ON s.expected_incarnation_id=e.incarnation_id AND s.instance_id=e.instance_id
-            AND s.route_id=e.route_id AND s.bundle_digest=e.bundle_digest AND s.expected_execution_epoch=e.execution_epoch
-         JOIN native_stop_commits c ON c.operation_id=s.operation_id
-         JOIN native_transitions n ON n.operation_id=s.operation_id AND n.incarnation_id=e.incarnation_id
          WHERE e.route_id=? AND e.bundle_digest=? AND e.instance_id=? AND e.execution_epoch=? AND e.phase='exited'
-            AND m.machine_name=? AND json_extract(m.spec_json,'$.boot_profile')='system-debian-v1'
-            AND s.kind='stop' AND s.phase='COMPLETED' AND n.stage='complete' AND n.disposition='EXITED' AND n.mode='managed'",
+            AND m.machine_name=? AND json_extract(m.spec_json,'$.boot_profile')='system-debian-v1'",
         params![route, bundle, expected.instance_id, expected.execution_epoch, name],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?.ok_or_else(|| state_conflict("retirement requires a confirmed manual System Stop on this epoch"))?;
+    ).optional()?.ok_or_else(|| state_conflict("retirement requires a fenced System execution on this epoch"))?;
     let mut query = tx.prepare(
         "SELECT json_extract(d.value,'$.volume_id'),h.head_resource_id FROM json_each(?) d
          LEFT JOIN volume_heads h ON h.volume_id=json_extract(d.value,'$.volume_id')
@@ -119,7 +123,7 @@ fn plan(
         let head_resource_id = head.ok_or_else(|| state_conflict("machine-private disk no longer has its writable head"))?;
         heads.push(VolumeHead { volume_id, head_resource_id });
     }
-    Ok((Some(stop), heads))
+    Ok((stop, heads))
 }
 
 pub(crate) fn submit(catalog: &mut Catalog, request: &Request) -> Result<Operation> {
@@ -306,3 +310,7 @@ mod tests {
         assert_eq!(recovered.begin(&wake, "launch").unwrap_err().code, "E_STALE_EXECUTION");
     }
 }
+
+#[cfg(test)]
+#[path = "managed_retirement_tests.rs"]
+mod fenced_exit_tests;
