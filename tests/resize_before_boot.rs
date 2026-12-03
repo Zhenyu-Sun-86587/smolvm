@@ -82,6 +82,14 @@ impl Fixture {
             .join("smolvm/vms")
             .join(smolvm::agent::vm_dir_hash(NAME))
     }
+    fn assert_no_disk_images(&self) {
+        // A successful creation lease leaves just its ownership marker until first boot.
+        let entries: Vec<_> = std::fs::read_dir(self.disks())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("name")]);
+    }
     fn sizes(&self) -> (Option<u64>, Option<u64>) {
         let record = self.db().get_vm(NAME).unwrap().unwrap();
         (record.storage_gb, record.overlay_gb)
@@ -110,7 +118,7 @@ impl Drop for Fixture {
 #[test]
 fn create_update_and_resize_plan_disks_without_allocating_them() {
     let f = Fixture::new();
-    assert!(!f.disks().exists());
+    f.assert_no_disk_images();
     let output = f.update("2", "3");
     assert!(
         output.status.success(),
@@ -119,10 +127,7 @@ fn create_update_and_resize_plan_disks_without_allocating_them() {
     );
     assert_eq!(f.sizes(), (Some(2), Some(3)));
     assert_eq!(f.db().get_vm(NAME).unwrap().unwrap().mem, 768);
-    assert!(
-        !f.disks().exists(),
-        "editing a fresh machine must not allocate disks"
-    );
+    f.assert_no_disk_images();
     f.ok(&[
         "machine",
         "resize",
@@ -151,7 +156,7 @@ fn create_update_and_resize_plan_disks_without_allocating_them() {
         (Some(3), Some(4)),
         "invalid combined resize must not partially save"
     );
-    assert!(!f.disks().exists());
+    f.assert_no_disk_images();
 }
 
 #[test]
@@ -238,7 +243,7 @@ fn first_boot_uses_planned_sizes_and_later_growth_preserves_data() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!f.disks().exists());
+    f.assert_no_disk_images();
     f.ok(&["machine", "start", "--name", NAME]);
     assert_eq!(
         std::fs::metadata(f.disks().join(smolvm::storage::STORAGE_DISK_FILENAME))
