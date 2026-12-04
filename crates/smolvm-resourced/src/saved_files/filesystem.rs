@@ -69,7 +69,7 @@ fn parent(path: &[u8]) -> &[u8] {
         .map_or(b"/", |i| &path[..i])
 }
 fn not_found() -> Fault {
-    Fault::new("E_NOT_FOUND", "path does not exist in this saved view")
+    Fault::new("E_FILE_NOT_FOUND", "path does not exist in this saved view")
 }
 fn path_error(error: io::Error) -> Fault {
     match error.kind() {
