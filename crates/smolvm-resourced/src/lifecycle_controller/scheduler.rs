@@ -294,7 +294,7 @@ pub(super) fn status(c: &Catalog, expected: &Expected) -> Result<Value> {
     Ok(
         json!({"host_boot_id":boot,"collectors":collectors,"instance_id":expected.instance_id,"incarnation_id":expected.incarnation_id,"execution_epoch":expected.execution_epoch,
         "binding_revision":protections::revision(expected)?,"power":o.power,"statepoint":m.saved(&c.db)?,"applied_revision":m.rev,"effective_policy":m.policy,"activity_seq":m.seq,
-        "first_launch_supported":true,"collector_generation":generation,
+        "first_launch_supported":true,"raw_standby_wake_supported":true,"collector_generation":generation,
         "blockers":o.blockers,"controlled_suspended":o.gate.is_some() && o.gate==m.freeze_session && m.freeze==Some(m.seq),"idle_ms":m.idle.map(|v|now.saturating_sub(v)),
         "stop_reason":pressure_stop_reason(&c.db, &m.expected)?,
         "last_decision":decision,"next_action":next,"pressure":pressure.map(|(held,raw)|json!({"admission_throttled":held,"sample":serde_json::from_str::<Value>(&raw).ok(),"last_balloon":balloon}))}),
@@ -767,6 +767,14 @@ impl Controller {
         if let Some(d) = pending(&c.db, id)? {
             return step(c, &m, &d, boot, p);
         }
+        // A raw socket admitted for a parked execution cannot revive a saved or
+        // replacement execution, even if its binding changed after admission.
+        c.db.execute(
+            "UPDATE lifecycle_protections SET state='released',reason='raw_ingress_execution_ended',revision=revision+1
+             WHERE instance_id=?1 AND kind='wake' AND state='pending' AND reason='raw_ingress'
+               AND (incarnation_id IS NOT ?2 OR epoch<>?3)",
+            params![id, m.expected.incarnation_id, m.expected.execution_epoch],
+        )?;
         let now = monotonic()?;
         let new_epoch=c.db.execute("UPDATE lifecycle_policies SET last_incarnation=?,grace_until=?,idle_since=NULL,freeze_seq=NULL,activity_seq=activity_seq+1
             WHERE instance_id=? AND last_incarnation IS NOT ?",params![m.expected.incarnation_id,now+i64::from(m.policy.min_running_after_wake_seconds)*1000,id,m.expected.incarnation_id])?;

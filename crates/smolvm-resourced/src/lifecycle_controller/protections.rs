@@ -55,8 +55,12 @@ fn deadline(input: &Input) -> Result<i64> {
 }
 
 fn running_access(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Result<bool> {
+    Ok(access_power(tx, route, expected)?.as_deref() == Some("RUNNING"))
+}
+
+fn access_power(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Result<Option<String>> {
     let Some(incarnation) = expected.incarnation_id.as_deref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let changing: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_bindings b JOIN operations o ON o.operation_id=b.active_operation_id
@@ -65,13 +69,13 @@ fn running_access(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Res
     if changing
         || crate::managed_fork::source_is_pivoting(tx, route, &expected.instance_id, incarnation)?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let boot: String = tx.query_row("SELECT host_boot_id FROM worker_state", [], |row| {
         row.get(0)
     })?;
     let inventory = crate::native_control::Endpoint::load(tx, incarnation, &boot)?.inventory()?;
-    Ok(inventory.source_disposition == "RUNNING")
+    Ok(Some(inventory.source_disposition))
 }
 
 pub(super) fn receipt(db: &Connection, instance: &str, id: &str, principal: &str) -> Result<Value> {
@@ -179,7 +183,13 @@ pub(crate) fn mutate(tx: &Transaction<'_>, r: &Request, expected: &Expected) -> 
                     if expected.execution_epoch == 0 && first_launch.is_none() {
                         return Err(conflict("a fresh System binding needs its first launch plan"));
                     }
-                    if matches!(trigger, "api_access" | "service_access")
+                    if trigger == "raw_ingress" {
+                        match access_power(tx, r.scope()?.0, expected)?.as_deref() {
+                            Some("RUNNING") => "hold",
+                            Some("STANDBY") if policy.permits_wake("service_access") => "wake",
+                            _ => return Err(conflict("raw ingress requires a running or standby execution")),
+                        }
+                    } else if matches!(trigger, "api_access" | "service_access")
                         && running_access(tx, r.scope()?.0, expected)?
                     {
                         "hold"
