@@ -75,10 +75,7 @@ impl BlockSpec {
             return Err(Fault::invalid("invalid managed block ID or capacity"));
         }
         if import {
-            if self.volume_id.is_some()
-                || self.backing_id.is_some()
-                || !self.content_sha256.as_deref().is_some_and(valid_digest)
-            {
+            if !self.is_imported_root() {
                 return Err(Fault::invalid(
                     "import requires a raw immutable digest and no writable head",
                 ));
@@ -99,6 +96,11 @@ impl BlockSpec {
 
     pub fn mutable(&self) -> bool {
         self.volume_id.is_some() && !self.sealed
+    }
+
+    pub(crate) fn is_imported_root(&self) -> bool {
+        !self.sealed && self.volume_id.is_none() && self.backing_id.is_none()
+            && self.content_sha256.as_deref().is_some_and(valid_digest)
     }
 }
 

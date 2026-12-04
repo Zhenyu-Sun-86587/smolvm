@@ -78,6 +78,7 @@ struct LiveCatalogRow {
 fn live_protected_block(
     catalog: &Catalog,
     resource_id: &str,
+    reader_bundle: &str,
     allow_new_op: bool,
 ) -> Result<Option<LiveCatalogRow>> {
     let row: Option<(String, String, String, String)> = catalog
@@ -87,6 +88,7 @@ fn live_protected_block(
              FROM resources r
              JOIN operations o ON o.operation_id = r.created_by_operation
              JOIN managed_blocks m USING (resource_id)
+             JOIN runtime_bundles reader ON reader.bundle_digest = ?3
              WHERE r.resource_id = ?1
                AND r.kind = 'descriptor'
                AND r.state = 'available'
@@ -102,7 +104,7 @@ fn live_protected_block(
                    SELECT 1 FROM root_refs
                    WHERE owner_kind = 'block_seal' AND resource_id = ?1 AND state = 'active'
                )",
-            params![resource_id, i64::from(allow_new_op)],
+            params![resource_id, i64::from(allow_new_op), reader_bundle],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -112,6 +114,12 @@ fn live_protected_block(
     let Ok(spec) = serde_json::from_str::<BlockSpec>(&spec_json) else {
         return Ok(None);
     };
+    // A raw template root is identified by its imported content hash. Later
+    // bundles can use that same disk, but its proof always belongs to the
+    // original import. Writable heads and sealed overlays remain bundle-local.
+    if creator_bundle != reader_bundle && (allow_new_op || !spec.is_imported_root()) {
+        return Ok(None);
+    }
     Ok(Some(LiveCatalogRow {
         descriptor_digest,
         creator_bundle,
@@ -162,13 +170,10 @@ pub(crate) fn lookup(
     {
         return Ok(None);
     }
-    let Some(live) = live_protected_block(catalog, &object.spec.resource_id, false)? else {
+    let Some(live) = live_protected_block(catalog, &object.spec.resource_id, expected_bundle, false)? else {
         return Ok(None);
     };
-    if live.creator_bundle != expected_bundle
-        || live.spec != object.spec
-        || live.backing_identity != object.backing_identity
-    {
+    if live.spec != object.spec || live.backing_identity != object.backing_identity {
         return Ok(None);
     }
     let Some((stamp, live_durable, live_mount)) = live_fd_verified(objects, object, file) else {
@@ -224,7 +229,7 @@ pub(crate) fn lookup(
                 mtime_nsec,
             )) = stored
             {
-                if bundle == expected_bundle
+                if bundle == live.creator_bundle
                     && spec == expected_spec
                     && desc == live.descriptor_digest
                     && cap as u64 == object.spec.capacity_bytes
@@ -253,7 +258,7 @@ pub(crate) fn lookup(
     // Tier B: process-local volatile proof bound to live mount, inode, and stamps.
     let cache = catalog.verified_digests.entries.borrow();
     if let Some(entry) = cache.get(&object.spec.resource_id) {
-        if entry.bundle_digest == expected_bundle
+        if entry.bundle_digest == live.creator_bundle
             && entry.spec_digest == expected_spec
             && entry.descriptor_digest == live.descriptor_digest
             && entry.capacity_bytes == object.spec.capacity_bytes
@@ -310,13 +315,10 @@ pub(crate) fn record(
     {
         return Ok(());
     }
-    let Some(live) = live_protected_block(catalog, &object.spec.resource_id, allow_new_op)? else {
+    let Some(live) = live_protected_block(catalog, &object.spec.resource_id, bundle_digest, allow_new_op)? else {
         return Ok(());
     };
-    if live.creator_bundle != bundle_digest
-        || live.spec != object.spec
-        || live.backing_identity != object.backing_identity
-    {
+    if live.spec != object.spec || live.backing_identity != object.backing_identity {
         return Ok(());
     }
     let Some((stamp, live_durable, live_mount)) = live_fd_verified(objects, object, file) else {
@@ -356,7 +358,7 @@ pub(crate) fn record(
                      mtime_nsec = excluded.mtime_nsec",
                 params![
                     object.spec.resource_id,
-                    bundle_digest,
+                    live.creator_bundle,
                     spec_hash,
                     live.descriptor_digest,
                     object.spec.capacity_bytes as i64,
@@ -376,7 +378,7 @@ pub(crate) fn record(
     catalog.verified_digests.entries.borrow_mut().insert(
         object.spec.resource_id.clone(),
         VolatileProof {
-            bundle_digest: bundle_digest.to_owned(),
+            bundle_digest: live.creator_bundle,
             spec_digest: spec_hash,
             descriptor_digest: live.descriptor_digest,
             capacity_bytes: object.spec.capacity_bytes,
@@ -515,7 +517,7 @@ mod tests {
         assert_eq!(hit.bytes, 4096);
         assert_eq!(hit.digest, content_digest);
 
-        // Wrong bundle -> falls back (None).
+        // An unregistered bundle cannot reuse a proof.
         assert!(lookup(&catalog, &objects, &object, &file, &other_bundle).unwrap().is_none());
 
         // Changed spec/capacity -> falls back (None).
@@ -604,6 +606,52 @@ mod tests {
         let reopened = blocks::open_object(&objects, &object, false).unwrap();
         // ctime/mtime changed -> BOTH Tier A and Tier B reject and force full SHA fallback!
         assert!(lookup(&catalog, &objects, &object, &reopened, &bundle).unwrap().is_none());
+    }
+
+    #[test]
+    fn upgraded_bundle_uses_the_import_proof_for_capture_and_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = format!("sha256:{}", "1".repeat(64));
+        let current = format!("sha256:{}", "2".repeat(64));
+        let (catalog, objects, root, digest) = setup_catalog(temp.path(), &original);
+        catalog.register_bundle(&current, &format!("sha256:{}", "c".repeat(64))).unwrap();
+        let file = blocks::open_object(&objects, &root, false).unwrap();
+        record(&catalog, &objects, &root, &file, &original, 4096, &digest, false).unwrap();
+        let ids = [root.spec.resource_id.clone()];
+        let (_, capture) = crate::statepoint_capture::open_disks_verified(&catalog, &objects, &ids, &current).unwrap();
+        let (_, _, restore) = crate::statepoint_capture::open_restore_disks(&catalog, &objects, &ids, &current).unwrap();
+        assert_eq!(capture[&ids[0]].digest, digest);
+        assert_eq!(restore[&ids[0]], capture[&ids[0]]);
+
+        // A full verification by the new reader can repair a missing proof,
+        // without changing the bundle recorded as the owner of the proof.
+        catalog.verified_digests.clear();
+        catalog.db.execute("DELETE FROM verified_block_digests", []).unwrap();
+        assert!(lookup(&catalog, &objects, &root, &file, &current).unwrap().is_none());
+        record_all(&catalog, &objects, &current, &[capture[&ids[0]].clone()]);
+        assert!(lookup(&catalog, &objects, &root, &file, &original).unwrap().is_some());
+        assert!(lookup(&catalog, &objects, &root, &file, &current).unwrap().is_some());
+        catalog.verified_digests.clear();
+        let durable = backing_identity::durable(&file).unwrap().is_some();
+        assert_eq!(lookup(&catalog, &objects, &root, &file, &current).unwrap().is_some(), durable);
+        if durable {
+            catalog.db.execute("UPDATE verified_block_digests SET bundle_digest=?", [&current]).unwrap();
+            assert!(lookup(&catalog, &objects, &root, &file, &current).unwrap().is_none());
+        }
+
+        // A sealed machine disk with the same bytes has no imported content
+        // pin. Its proof remains usable only by its own bundle.
+        let mut sealed = root;
+        sealed.spec.volume_id = Some("machine-volume".into());
+        sealed.spec.content_sha256 = None;
+        sealed.spec.sealed = true;
+        catalog.db.execute(
+            "UPDATE managed_blocks SET spec_json=? WHERE resource_id=?",
+            params![serde_json::to_string(&sealed.spec).unwrap(), ids[0]],
+        ).unwrap();
+        record(&catalog, &objects, &sealed, &file, &original, 4096, &digest, false).unwrap();
+        assert!(lookup(&catalog, &objects, &sealed, &file, &original).unwrap().is_some());
+        assert!(lookup(&catalog, &objects, &sealed, &file, &current).unwrap().is_none());
     }
 
     #[test]
