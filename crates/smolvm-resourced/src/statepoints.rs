@@ -99,6 +99,12 @@ pub(crate) fn terminal_backing_fault(error: &Fault) -> bool {
     )
 }
 
+pub(crate) fn terminal_restore_fault(error: &Fault) -> bool {
+    terminal_backing_fault(error) || matches!(error.code,
+        "E_STATEPOINT_CORRUPT" | "E_VOLUME_GENERATION_MISMATCH" | "E_RESOURCE_UNAVAILABLE" |
+        "E_BUNDLE_UNAVAILABLE" | "E_FENCE_UNPROVEN" | "E_IDEMPOTENCY_CONFLICT")
+}
+
 fn statepoint_backing_fault(error: Fault) -> Fault {
     if matches!(error.code, "E_BLOCK_BACKING_CHANGED" | "E_BLOCK_BACKING_MISSING" | "E_NOT_FOUND") {
         Fault::new("E_STATEPOINT_CORRUPT", &error.message)
@@ -665,14 +671,13 @@ impl StatePoints {
         let (point, source) = self.valid_restore(catalog, request, &input.capture_id)?;
         let operation = catalog.active_operation(request)?;
         let imported = crate::backup_import::imported(catalog, &input.capture_id)?;
+        let changes_instance = source.instance_id != target.instance_id;
         if !valid_id(&input.lease_id)
             || operation.kind != "restore_target"
+            || operation.operation_id != target.last_operation_id
             || target.incarnation_id == point.point.incarnation_id
-            || (!imported
-                && point.export.purpose != Purpose::Checkpoint
-                && source.instance_id != target.instance_id)
             || (imported
-                && (source.instance_id == target.instance_id
+                && (!changes_instance
                     || target.execution_epoch != 1
                     || input.volume_restore_policy != VolumePolicy::CloneConflicts))
         {
@@ -681,10 +686,12 @@ impl StatePoints {
                 "StatePoint restore requires an authorized replacement execution",
             ));
         }
-        if let Some(restore) = managed_state_restore::plan(catalog, &operation)? {
+        let managed = managed_state_restore::plan(catalog, &operation)?;
+        if let Some(restore) = &managed {
             if restore.capture_id != input.capture_id
                 || restore
                     .durable
+                    .as_ref()
                     .is_none_or(|durable| durable.mode != input.volume_restore_policy)
                 || input.lease_id
                     != crate::managed::key(&operation.operation_id, "statepoint-lease", 0)
@@ -693,6 +700,13 @@ impl StatePoints {
                     "managed restore capture, volume policy or lease changed",
                 ));
             }
+        }
+        if !imported && changes_instance && point.export.purpose == Purpose::Hibernate
+            && (managed.is_none() || target.execution_epoch != 1 || !managed_state_restore::retained_hibernation_branch(
+                catalog, &source, &input.capture_id, operation.expected_execution_epoch, input.volume_restore_policy, None,
+            )?)
+        {
+            return Err(Fault::new("E_FENCE_UNPROVEN", "hibernated StatePoint requires a managed, fresh fork target and the retained stopped source"));
         }
         if input.volume_restore_policy == VolumePolicy::Exact {
             managed_state_restore::exact_heads(

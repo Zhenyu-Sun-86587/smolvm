@@ -843,9 +843,20 @@ impl Worker {
             }
             "AcquireStatePointRestore" => {
                 let execution = self.authenticated_execution(request, peer)?;
-                let restore =
-                    self.statepoints
-                        .acquire_restore(&mut self.catalog, &self.objects, request, &execution)?;
+                let restore = self.statepoints.acquire_restore(&mut self.catalog, &self.objects, request, &execution)
+                    .map_err(|error| {
+                        if crate::statepoints::terminal_restore_fault(&error) {
+                            let op = self.catalog.active_operation_head(request).ok().filter(|op| {
+                                op.kind == "restore_target" && op.operation_id == execution.last_operation_id
+                            });
+                            if let Some(op) = op {
+                                if let Err(record) = crate::managed_state_restore::fail(&self.catalog, &op.operation_id, &error) {
+                                    eprintln!("resourced could not record restore failure for {}: {record}", op.operation_id);
+                                }
+                            }
+                        }
+                        error
+                    })?;
                 return Ok(Reply::delivered(
                     restore.result,
                     restore.table,
@@ -1299,9 +1310,7 @@ impl Worker {
                     "capture_id":restore.capture_id,"volume_restore_policy":durable.mode
                 }));
                 match self.statepoints.prepare_restore(&self.catalog, &self.objects, &prepare) {
-                    Err(error) if crate::statepoints::terminal_backing_fault(&error)
-                        || matches!(error.code, "E_STATEPOINT_CORRUPT" | "E_VOLUME_GENERATION_MISMATCH"
-                            | "E_RESOURCE_UNAVAILABLE" | "E_BUNDLE_UNAVAILABLE" | "E_FENCE_UNPROVEN") => {
+                    Err(error) if crate::statepoints::terminal_restore_fault(&error) => {
                         crate::managed_state_restore::fail(&self.catalog, &op.operation_id, &error)?;
                         self.catalog.finish(request, true, op.revision)?;
                         Ok(json!({"phase":"aborted"}))
@@ -1666,6 +1675,11 @@ impl Worker {
             if let Err(error) = self.network.fence(&self.catalog, &prior) {
                 if error.code != "E_NOT_FOUND" { return Err(error); }
             }
+        }
+        if plan.restore.as_ref().is_some_and(|restore| restore.durable.is_some()) {
+            crate::managed_state_restore::fail(&self.catalog, &op.operation_id, &Fault::new(
+                "E_MANAGED_RESTORE_EXITED", "the target VMM exited before the saved execution was released",
+            ))?;
         }
         self.finish_operation(request, true, op.revision)
     }
