@@ -19,7 +19,16 @@ use std::{
 
 const DEFAULT_LIMIT: u64 = 32 << 30;
 const FILESYSTEM_RESERVE: u64 = 128 << 20;
-static RESERVED: Mutex<u64> = Mutex::new(0);
+
+struct Usage {
+    pending: u64,
+    allocated: u64,
+}
+
+static USAGE: Mutex<Usage> = Mutex::new(Usage { pending: 0, allocated: 0 });
+
+#[cfg(test)]
+pub(super) static SCRATCH_TEST: Mutex<()> = Mutex::new(());
 
 pub(super) struct Control {
     cancelled: AtomicBool,
@@ -68,7 +77,7 @@ pub(super) struct Scratch {
     pub(super) root: PathBuf,
     path: CString,
     limit: u64,
-    reserved: Cell<u64>,
+    allocated: Cell<u64>,
 }
 
 impl Scratch {
@@ -100,7 +109,7 @@ impl Scratch {
             root,
             path,
             limit,
-            reserved: Cell::new(0),
+            allocated: Cell::new(0),
         })
     }
 
@@ -113,39 +122,67 @@ impl Scratch {
         Ok(info.f_bavail.saturating_mul(info.f_frsize))
     }
 
-    pub(super) fn reserve(&self, bytes: u64) -> io::Result<()> {
-        let mut total = RESERVED
+    #[cfg(test)]
+    pub(super) fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub(super) fn reserve(&self, bytes: u64) -> io::Result<Reservation<'_>> {
+        let mut usage = USAGE
             .lock()
             .map_err(|_| io::Error::other("saved file scratch budget unavailable"))?;
+        // statvfs already counts allocations made by finished writes.
         let headroom = self
             .available()?
-            .saturating_sub(FILESYSTEM_RESERVE.saturating_add(*total));
-        if bytes > self.limit.saturating_sub(*total) || bytes > headroom {
+            .saturating_sub(FILESYSTEM_RESERVE.saturating_add(usage.pending));
+        let total = usage.allocated.saturating_add(usage.pending);
+        if bytes > self.limit.saturating_sub(total) || bytes > headroom {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "saved file scratch budget exhausted",
             ));
         }
-        *total += bytes;
-        self.reserved.set(self.reserved.get() + bytes);
-        Ok(())
+        usage.pending += bytes;
+        Ok(Reservation { scratch: self, bytes })
+    }
+}
+
+pub(super) struct Reservation<'a> {
+    scratch: &'a Scratch,
+    bytes: u64,
+}
+
+impl Reservation<'_> {
+    fn settle(&mut self, allocated: u64) {
+        if let Ok(mut usage) = USAGE.lock() {
+            usage.pending -= self.bytes;
+            usage.allocated += allocated;
+            self.scratch.allocated.set(self.scratch.allocated.get() + allocated);
+        }
+        self.bytes = 0;
     }
 
-    pub(super) fn check_space(&self, bytes: u64) -> io::Result<()> {
-        if bytes > self.available()?.saturating_sub(FILESYSTEM_RESERVE) {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "saved file scratch filesystem is too full",
-            ));
+    pub(super) fn commit(mut self, allocated: u64) {
+        assert!(allocated <= self.bytes);
+        self.settle(allocated);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        // A failed write may have allocated some blocks. Until scratch is
+        // cleaned up, keep its full reservation charged.
+        if self.bytes != 0 {
+            self.settle(self.bytes);
         }
-        Ok(())
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Ok(mut total) = RESERVED.lock() {
-            *total -= self.reserved.get();
+        if let Ok(mut usage) = USAGE.lock() {
+            usage.allocated -= self.allocated.get();
         }
     }
 }
@@ -164,18 +201,20 @@ mod tests {
 
     #[test]
     fn scratch_admits_work_only_within_the_shared_budget() {
+        let _guard = SCRATCH_TEST.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let mut first = Scratch::new(directory.path().join("first")).unwrap();
         let mut second = Scratch::new(directory.path().join("second")).unwrap();
         first.limit = 1024;
         second.limit = 1024;
-        first.reserve(600).unwrap();
+        let pending = first.reserve(600).unwrap();
         assert_eq!(
-            second.reserve(600).unwrap_err().kind(),
-            io::ErrorKind::StorageFull
+            second.reserve(600).err().unwrap().kind(), io::ErrorKind::StorageFull
         );
+        pending.commit(300);
+        second.reserve(600).unwrap().commit(0);
         drop(first);
-        second.reserve(600).unwrap();
+        second.reserve(600).unwrap().commit(600);
     }
 
     #[test]

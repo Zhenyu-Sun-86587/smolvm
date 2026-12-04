@@ -2,7 +2,7 @@ use super::budget::{scratch_error, Control, Scratch};
 use super::{host, topology, unavailable, Disk, Input, Operation, MAX_TRANSFER, STANDARD};
 use crate::ipc::{Fault, Result};
 use base64::Engine;
-use imago::{file::File as ImageFile, qcow2::Qcow2, raw::Raw, DynStorage, FormatAccess};
+use imago::{file::File as ImageFile, qcow2::Qcow2, raw::Raw, DynStorage, FormatAccess, Mapping};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,6 +10,7 @@ use std::{
     ffi::{CString, OsStr, OsString},
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
     os::{
         fd::AsRawFd,
         unix::{
@@ -295,15 +296,15 @@ fn command(program: &str, args: &[&OsStr]) -> io::Result<Output> {
 }
 fn mount_disk(disk: &Disk, image: &Path, target: &Path, scratch: &Scratch, control: &Control) -> Result<()> {
     control.check()?;
-    scratch.reserve(disk.capacity).map_err(scratch_error)?;
     let output = File::options()
         .write(true)
         .create_new(true)
         .open(image)
         .map_err(host)?;
     flatten(disk, &output, scratch, control)?;
+    output.sync_all().map_err(scratch_error)?;
     drop(output);
-    replay_journal(image, control)?;
+    replay_journal(image, scratch, control)?;
     control.check()?;
     fs::create_dir(target).map_err(host)?;
     let result = command(
@@ -356,7 +357,56 @@ fn mount_disk(disk: &Disk, image: &Path, target: &Path, scratch: &Scratch, contr
     Ok(())
 }
 
-fn replay_journal(image: &Path, control: &Control) -> Result<()> {
+fn replay_journal(image: &Path, scratch: &Scratch, control: &Control) -> Result<()> {
+    control.check()?;
+    let before = fs::metadata(image).map_err(host)?.blocks();
+    let reserve = journal_replay_budget(image)?;
+    // The journal can populate holes in the flattened image. Hold its write
+    // allowance during replay, then keep only the resulting allocation.
+    let reservation = scratch.reserve(reserve).map_err(scratch_error)?;
+    run_journal_replay(image, control)?;
+    let file = File::open(image).map_err(host)?;
+    file.sync_all().map_err(scratch_error)?;
+    let growth = file.metadata().map_err(host)?.blocks()
+        .saturating_sub(before).saturating_mul(512);
+    if growth > reserve {
+        return Err(Fault::new("E_RESOURCE_LIMIT", "saved ext4 journal replay exceeded its scratch allowance"));
+    }
+    reservation.commit(growth);
+    Ok(())
+}
+
+fn journal_replay_budget(image: &Path) -> Result<u64> {
+    let info = command("/usr/sbin/dumpe2fs", &[OsStr::new("-h"), image.as_os_str()]).map_err(host)?;
+    if !info.status.success() {
+        return Err(unavailable("captured ext4 journal size could not be read"));
+    }
+    let output = String::from_utf8_lossy(&info.stdout);
+    let mut block_size = None;
+    let mut journal_blocks = None;
+    let mut has_journal = false;
+    for (key, value) in output.lines().filter_map(|line| line.split_once(':')) {
+        match key {
+            "Block size" => block_size = value.trim().parse::<u64>().ok(),
+            "Total journal blocks" => journal_blocks = value.trim().parse::<u64>().ok(),
+            "Filesystem features" => has_journal = value.split_whitespace().any(|feature| feature == "has_journal"),
+            _ => (),
+        }
+    }
+    let block_size = block_size.filter(|size| size.is_power_of_two())
+        .ok_or_else(|| unavailable("captured ext4 block size could not be read"))?;
+    let journal_blocks = if has_journal {
+        journal_blocks.ok_or_else(|| unavailable("captured ext4 journal size could not be read"))?
+    } else {
+        0
+    };
+    // Each replayed data block consumes one journal block. Replay may also
+    // update the filesystem and journal superblocks.
+    journal_blocks.checked_add(2).and_then(|blocks| blocks.checked_mul(block_size))
+        .ok_or_else(|| unavailable("captured ext4 journal size is invalid"))
+}
+
+fn run_journal_replay(image: &Path, control: &Control) -> Result<()> {
     control.check()?;
     let mut child = Command::new("/usr/sbin/e2fsck")
         .args(["-p", "-E", "journal_only"])
@@ -391,22 +441,9 @@ fn replay_journal(image: &Path, control: &Control) -> Result<()> {
 }
 
 fn flatten(disk: &Disk, output: &File, scratch: &Scratch, control: &Control) -> Result<()> {
-    if let [(layer, data)] = &disk.layers[..] {
-        if layer.format == "raw"
-            && data.metadata().map_err(host)?.len() == disk.capacity
-            && unsafe {
-                libc::ioctl(
-                    output.as_raw_fd(),
-                    0x4004_9409 as libc::c_ulong,
-                    data.as_raw_fd(),
-                )
-            } == 0
-        {
-            return Ok(());
-        }
-    }
     type Storage = Box<dyn DynStorage>;
     let mut prior: Option<(&str, &str, Arc<FormatAccess<Storage>>)> = None;
+    let mut raw_base = None;
     for (layer, file) in disk.layers.iter().rev() {
         control.check()?;
         let storage: Storage =
@@ -414,6 +451,9 @@ fn flatten(disk: &Disk, output: &File, scratch: &Scratch, control: &Control) -> 
         let format = layer.format.as_str();
         let read = match format {
             "raw" if prior.is_none() => {
+                // Keep the identity of the boxed backing storage so we can ask
+                // the original file for its physical extents.
+                raw_base = Some((file, &*storage as *const dyn DynStorage));
                 FormatAccess::new(Raw::open_image_sync(storage, false).map_err(host)?)
             }
             "qcow2" => {
@@ -451,18 +491,75 @@ fn flatten(disk: &Disk, output: &File, scratch: &Scratch, control: &Control) -> 
     let mut offset = 0;
     while offset < disk.capacity {
         control.check()?;
-        let size = (disk.capacity - offset).min(buffer.len() as u64) as usize;
-        let bytes = &mut buffer[..size];
-        runtime
-            .block_on(read.read(&mut *bytes, offset))
+        let (mapping, length) = runtime
+            .block_on(read.get_mapping(offset, disk.capacity - offset))
             .map_err(host)?;
-        if bytes.iter().any(|&byte| byte != 0) {
-            scratch.check_space(bytes.len() as u64).map_err(scratch_error)?;
-            output.write_all_at(bytes, offset).map_err(scratch_error)?;
+        if length == 0 {
+            return Err(unavailable("captured disk mapping ended before its capacity"));
         }
-        offset += size as u64;
+        let end = offset + length;
+        let range = match mapping {
+            Mapping::Zero { .. } => end..end,
+            Mapping::Raw { storage, offset: physical, .. }
+                if raw_base.is_some_and(|(_, base)| std::ptr::addr_eq(&**storage, base)) =>
+            {
+                let (base, _) = raw_base.unwrap();
+                let data = raw_data_range(base, physical..physical + length).map_err(host)?;
+                offset + (data.start - physical)..offset + (data.end - physical)
+            }
+            _ => offset..end,
+        };
+        if range.is_empty() {
+            offset = end;
+            continue;
+        }
+        offset = range.start;
+        while offset < range.end {
+            control.check()?;
+            let size = (range.end - offset).min(buffer.len() as u64) as usize;
+            let bytes = &mut buffer[..size];
+            runtime
+                .block_on(read.read(&mut *bytes, offset))
+                .map_err(host)?;
+            if bytes.iter().any(|&byte| byte != 0) {
+                let reservation = scratch.reserve(bytes.len() as u64).map_err(scratch_error)?;
+                output.write_all_at(bytes, offset).map_err(scratch_error)?;
+                reservation.commit(bytes.len() as u64);
+            }
+            offset += size as u64;
+        }
     }
     Ok(())
+}
+
+fn raw_data_range(file: &File, range: Range<u64>) -> io::Result<Range<u64>> {
+    // The same extent walk used by disk compaction. A filesystem that
+    // cannot report holes falls back to reading the mapped range.
+    let data = unsafe { libc::lseek(file.as_raw_fd(), range.start as i64, libc::SEEK_DATA) };
+    if data < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENXIO) => Ok(range.end..range.end),
+            Some(libc::EINVAL | libc::ENOTSUP) => Ok(range),
+            _ => Err(error),
+        };
+    }
+    let start = (data as u64).min(range.end);
+    if start == range.end {
+        return Ok(start..start);
+    }
+    let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
+    if hole < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOTSUP) => Ok(start..range.end),
+            _ => Err(error),
+        };
+    }
+    if hole <= data {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid saved file extent"));
+    }
+    Ok(start..(hole as u64).min(range.end))
 }
 
 fn entry(path: &[u8], name: &[u8], stat: &Metadata) -> Value {
@@ -580,8 +677,9 @@ impl<W: Write> Write for Limited<'_, W> {
                 "saved archive exceeds its byte limit",
             ));
         }
-        self.scratch.reserve(buf.len() as u64)?;
+        let reservation = self.scratch.reserve(buf.len() as u64)?;
         let wrote = self.output.write(buf)?;
+        reservation.commit(wrote as u64);
         self.remaining -= wrote as u64;
         Ok(wrote)
     }
@@ -797,10 +895,79 @@ pub(super) fn serve(
 mod tests {
     use super::*;
     use crate::blocks::{BlockObject, BlockSpec};
+    use imago::FormatCreateBuilder;
+
+    #[test]
+    fn saved_sparse_qcow_materializes_only_the_visible_data() {
+        let _guard = super::super::budget::SCRATCH_TEST.lock().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let base = tempfile::tempfile_in(fixture.path()).unwrap();
+        let overlay = tempfile::tempfile_in(fixture.path()).unwrap();
+        let capacity = 50_u64 << 30;
+        let cluster = 64_u64 << 10;
+        base.set_len(capacity).unwrap();
+        base.write_all_at(b"hidden by the overlay", 0).unwrap();
+        base.write_all_at(b"inherited bytes", capacity - cluster).unwrap();
+
+        type Storage = Box<dyn DynStorage>;
+        let layer: Storage = Box::new(ImageFile::try_from(overlay.try_clone().unwrap()).unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(
+            Qcow2::<Storage, Arc<FormatAccess<Storage>>>::create_builder(layer)
+                .size(capacity)
+                .backing("base".into(), "raw".into())
+                .create(),
+        ).unwrap();
+        let base_storage: Storage = Box::new(ImageFile::try_from(base.try_clone().unwrap()).unwrap());
+        let backing = Arc::new(FormatAccess::new(Raw::open_image_sync(base_storage, false).unwrap()));
+        let layer: Storage = Box::new(ImageFile::try_from(overlay.try_clone().unwrap()).unwrap());
+        let mut qcow = Qcow2::open_image_sync(layer, true).unwrap();
+        qcow.set_backing(Some(backing));
+        let qcow = FormatAccess::new(qcow);
+        runtime.block_on(qcow.write_zeroes(0, cluster)).unwrap();
+        runtime.block_on(qcow.write(b"overlay bytes".as_slice(), 16 * cluster)).unwrap();
+        runtime.block_on(qcow.flush()).unwrap();
+        drop(qcow);
+
+        let layer = |id: &str, format: &str, backing_id, file| {
+            (BlockObject {
+                spec: BlockSpec {
+                    resource_id: id.into(), capacity_bytes: capacity, backing_id,
+                    volume_id: None, content_sha256: None, sealed: true,
+                },
+                format: format.into(), backing_identity: String::new(), verified_identity: None,
+            }, file)
+        };
+        let disk = Disk {
+            layers: vec![layer("overlay", "qcow2", Some("base".into()), overlay), layer("base", "raw", None, base)],
+            volume: "root".into(), generation: "overlay".into(), capacity,
+        };
+        let control = Control::new();
+        let scratch = Scratch::new(fixture.path().join("sparse-scratch")).unwrap().with_limit(2 << 20);
+        let output = tempfile::tempfile_in(&scratch.root).unwrap();
+        flatten(&disk, &output, &scratch, &control).unwrap();
+        assert_eq!(output.metadata().unwrap().len(), capacity);
+        assert!(output.metadata().unwrap().blocks() * 512 < 2 << 20);
+        let mut first = [1; 21];
+        output.read_exact_at(&mut first, 0).unwrap();
+        assert_eq!(first, [0; 21]);
+        let mut layer = [0; 13];
+        output.read_exact_at(&mut layer, 16 * cluster).unwrap();
+        assert_eq!(&layer, b"overlay bytes");
+        let mut inherited = [0; 15];
+        output.read_exact_at(&mut inherited, capacity - cluster).unwrap();
+        assert_eq!(&inherited, b"inherited bytes");
+        drop(scratch);
+
+        let scratch = Scratch::new(fixture.path().join("limited-scratch")).unwrap().with_limit(1);
+        let output = tempfile::tempfile_in(&scratch.root).unwrap();
+        assert_eq!(flatten(&disk, &output, &scratch, &control).unwrap_err().code, "E_RESOURCE_LIMIT");
+    }
 
     #[test]
     #[ignore = "requires root, mount namespace support, free loop devices and e2fsprogs"]
     fn saved_ext4_mounts_read_original_root_and_attached_data() {
+        let _guard = super::super::budget::SCRATCH_TEST.lock().unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let mut inputs = Vec::new();
         let capacity = 16 << 20;
