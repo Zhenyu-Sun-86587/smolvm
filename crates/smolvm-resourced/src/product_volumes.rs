@@ -54,6 +54,12 @@ enum Action {
     },
 }
 
+impl Action {
+    fn reads_original(&self) -> bool {
+        matches!(self, Self::Attach { mode, snapshot_id: None, .. } if mode == "ro")
+    }
+}
+
 fn include() -> String { "include".into() }
 fn missing() -> Fault { Fault::new("E_NOT_FOUND", "product volume does not exist in this scope") }
 fn busy(message: &str) -> Fault { Fault::new("E_VOLUME_BUSY", message) }
@@ -692,7 +698,7 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
             let (lifecycle, revision, state, _) = metadata(catalog, route, bundle, &lookup)?;
             let drop_snapshot = matches!(input.command, Action::DropSnapshot { .. });
             let detach = matches!(input.command, Action::Detach { .. });
-            let attach_immutable = matches!(&input.command, Action::Attach { mode, .. } if mode == "ro");
+            let attach_immutable = matches!(&input.command, Action::Attach { mode, snapshot_id: Some(_), .. } if mode == "ro");
             let preserves_snapshot = drop_snapshot || (lifecycle == "machine" && (detach || attach_immutable));
             if input.expected_revision != revision || (state != "available" && !preserves_snapshot) {
                 return Err(mismatch("volume has a different current revision"));
@@ -751,7 +757,7 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
                 return Err(error);
             }
         }
-        Action::Snapshot { .. } => {
+        action if matches!(action, Action::Snapshot { .. }) || action.reads_original() => {
             let old = old.as_deref().unwrap();
             seal(catalog, old)?;
             let spec = replacement(&input.volume_id, op, prior_capacity.unwrap(), Some(old.into()));
@@ -848,7 +854,8 @@ fn preflight(
                 || !matches!(capture_policy.as_str(), "include" | "external")
                 || !matches!(
                     (mode.as_str(), snapshot_id, fork_policy.as_str()),
-                    ("rw", None, "clone" | "reject") | ("ro", Some(_), "share_immutable" | "reject")
+                    ("rw", None, "clone" | "reject") | ("ro", None, "reject") |
+                    ("ro", Some(_), "share_immutable" | "reject")
                 )
             {
                 return Err(Fault::invalid("unsupported volume attachment configuration"));
@@ -859,13 +866,24 @@ fn preflight(
                     return Err(missing());
                 }
             }
+            let reads_original = input.command.reads_original();
+            if reads_original {
+                let (lifecycle, _, _, _) = metadata(catalog, route, bundle, &Lookup {
+                    volume_id: input.volume_id.clone(), owner_id: input.owner_id.clone(),
+                })?;
+                if lifecycle != "persistent" {
+                    return Err(Fault::invalid("an original read-only attachment needs a persistent volume"));
+                }
+                exclusive(catalog, &input.volume_id, route, false)?;
+            }
             if catalog.exists(
-                "SELECT EXISTS(SELECT 1 FROM product_volume_attachments WHERE
-                attachment_id=?1 OR (state='reserved' AND ((instance_id=?2 AND device_key=?3)
-                OR (volume_id=?4 AND mode='rw' AND ?5='rw'))))",
-                params![attachment_id, instance_id, device_key, input.volume_id, mode],
+                "SELECT EXISTS(SELECT 1 FROM product_volume_attachments a
+                 LEFT JOIN product_volume_original_reads r USING(attachment_id)
+                 WHERE a.attachment_id=?1 OR (a.state='reserved' AND ((a.instance_id=?2 AND a.device_key=?3)
+                 OR (a.volume_id=?4 AND (a.mode='rw' OR r.attachment_id IS NOT NULL) AND ?5))))",
+                params![attachment_id, instance_id, device_key, input.volume_id, mode == "rw" || reads_original],
             )? {
-                return Err(busy("device slot or writable volume already reserved"));
+                return Err(busy("device slot or original volume already reserved"));
             }
             if mode == "rw"
                 && catalog.exists(
@@ -959,9 +977,14 @@ fn apply_metadata(
             execution_epoch,
             ..
         } => {
-            let generation: Option<String> = snapshot_id.as_ref().map(|snapshot| tx.query_row(
-                "SELECT generation_id FROM product_volume_snapshots WHERE snapshot_id=? AND state='available'", [snapshot], |row| row.get(0),
-            )).transpose()?;
+            let reads_original = input.command.reads_original();
+            let generation: Option<String> = if reads_original {
+                Some(prior.ok_or_else(|| Fault::new("E_CATALOG", "original read has no sealed generation"))?.into())
+            } else {
+                snapshot_id.as_ref().map(|snapshot| tx.query_row(
+                    "SELECT generation_id FROM product_volume_snapshots WHERE snapshot_id=? AND state='available'", [snapshot], |row| row.get(0),
+                )).transpose()?
+            };
             tx.execute(
                 "INSERT INTO product_volume_attachments VALUES(?,?,?,?,?,?,?,?,?,'reserved',1)",
                 params![
@@ -982,6 +1005,10 @@ fn apply_metadata(
             }
             if let Some(generation) = generation {
                 insert_pin(tx, "product_attachment", attachment_id, &generation, op)?;
+                if reads_original {
+                    tx.execute("INSERT INTO product_volume_original_reads VALUES(?)", [attachment_id])?;
+                    drop_pin(tx, "operation", op, &generation)?;
+                }
             }
         }
         Action::Detach { attachment_id, .. } => {

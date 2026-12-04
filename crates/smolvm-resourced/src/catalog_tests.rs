@@ -1,4 +1,4 @@
-use super::{Catalog, NewExecution};
+use super::{Catalog, NewExecution, CATALOG_SCHEMA_VERSION};
 use crate::ipc::{Expected, Fault, Request};
 use serde_json::json;
 
@@ -122,7 +122,7 @@ fn upgrades_both_version_30_capture_journals_without_losing_their_rows() {
             assert_eq!(journal.2, i64::from(cow));
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_backings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             assert_eq!(current.db.query_row("SELECT count(*) FROM verified_block_digests", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 45);
+            assert_eq!(current.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), CATALOG_SCHEMA_VERSION);
         }
     }
 }
@@ -144,7 +144,7 @@ fn upgrades_version_41_catalog_with_verified_digests_and_exact_reader_leases() {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        44
+        CATALOG_SCHEMA_VERSION
     );
     assert_eq!(
         upgraded
@@ -157,6 +157,49 @@ fn upgrades_version_41_catalog_with_verified_digests_and_exact_reader_leases() {
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statepoint_restore_leases') WHERE name='reader_identity')",
         [], |row| row.get::<_, bool>(0),
     ).unwrap());
+}
+
+#[test]
+fn upgrades_original_volume_read_schema_after_network_isolation() {
+    for version in [44_i64, 45] {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("catalog.sqlite");
+        let old = Catalog::open(&path, "boot", "initial").unwrap();
+        old.db.execute_batch(
+            "DROP TABLE product_volume_original_reads;
+             INSERT INTO runtime_bundles VALUES('bundle','reader',1);
+             INSERT INTO product_volumes VALUES('volume','deep','bundle','owner','persistent',2,'available');
+             INSERT INTO product_volume_attachments VALUES('legacy','volume','machine','data','rw',NULL,'clone','include',0,'reserved',1);
+             INSERT INTO network_memberships(instance_id,policy_revision,networks,isolated) VALUES('machine',3,'[\"reserved\"]',1);",
+        ).unwrap();
+        if version == 44 {
+            old.db.execute_batch(
+                "ALTER TABLE network_memberships DROP COLUMN isolated;
+                 ALTER TABLE managed_fork_children DROP COLUMN network_policy;",
+            ).unwrap();
+        }
+        old.db.pragma_update(None, "user_version", version).unwrap();
+        drop(old);
+        for session in ["upgrade", "reopen"] {
+            let current = Catalog::open(&path, "boot", session).unwrap();
+            let (mode, state, new_leases): (String, String, i64) = current.db.query_row(
+                "SELECT mode,state,(SELECT count(*) FROM product_volume_original_reads)
+                 FROM product_volume_attachments WHERE attachment_id='legacy'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!((mode.as_str(), state.as_str(), new_leases), ("rw", "reserved", 0));
+            let membership: (i64, String, bool) = current.db.query_row(
+                "SELECT policy_revision,networks,isolated FROM network_memberships WHERE instance_id='machine'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!((membership.0, membership.1.as_str(), membership.2), (3, "[\"reserved\"]", version == 45));
+            assert!(current.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('managed_fork_children') WHERE name='network_policy')",
+                [], |row| row.get::<_, bool>(0),
+            ).unwrap());
+            assert_eq!(current.db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), CATALOG_SCHEMA_VERSION);
+        }
+    }
 }
 
 #[test]

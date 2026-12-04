@@ -9,6 +9,8 @@ use std::path::Path;
 #[path = "catalog_tests.rs"]
 mod tests;
 
+const CATALOG_SCHEMA_VERSION: i64 = 46;
+
 const OP_COLUMNS: &str = "operation_id,kind,request_digest,route_id,instance_id,bundle_digest,
     expected_execution_epoch,expected_incarnation_id,phase,decision,revision";
 const EXEC_COLUMNS: &str = "incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,
@@ -335,7 +337,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=45 => {
+            1..=CATALOG_SCHEMA_VERSION => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -493,6 +495,9 @@ impl Catalog {
         tx.execute_batch(include_str!("schema_migration_volume_returns.sql"))?;
         tx.execute_batch(include_str!("schema_migration_prewarm.sql"))?;
         tx.execute_batch(include_str!("schema_verified_block_digests.sql"))?;
+        if version < 46 {
+            tx.execute_batch(include_str!("schema_product_original_reads.sql"))?;
+        }
         if version < 37 {
             tx.execute_batch(include_str!("schema_boot_environment.sql"))?;
         }
@@ -533,7 +538,7 @@ impl Catalog {
                 tx.execute("ALTER TABLE managed_fork_children ADD COLUMN hostname TEXT", [])?;
             }
         }
-        tx.pragma_update(None, "user_version", 45)?;
+        tx.pragma_update(None, "user_version", CATALOG_SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -639,7 +644,7 @@ impl Catalog {
                    AND f.resource_id IS NULL AND k.capture_id=b.capture_id AND k.operation_id=o.operation_id
                    AND k.source_incarnation=e.incarnation_id AND k.source_epoch=e.execution_epoch
                    AND k.source_session=b.session AND k.host_boot_id=e.host_boot_id
-                 WHERE o.kind IN ('independent_fork','fork_batch') AND o.phase='NEW'
+                 WHERE o.kind IN ('independent_fork','fork_batch','disk_backup_live') AND o.phase='NEW'
                    AND o.route_id=e.route_id AND o.bundle_digest=e.bundle_digest AND o.instance_id=e.instance_id
                    AND o.expected_incarnation_id=e.incarnation_id AND o.expected_execution_epoch=e.execution_epoch
                    AND ((e.host_boot_id=(SELECT host_boot_id FROM worker_state) AND e.phase='registered' AND n.incarnation_id IS NOT NULL)
@@ -929,7 +934,7 @@ impl Catalog {
                 "the Worker owns the managed CPU limit outcome",
             ));
         }
-        if matches!(operation.kind.as_str(), "independent_fork" | "fork_batch" | "vm_snapshot" | "hibernate" | "vm_rollback") {
+        if matches!(operation.kind.as_str(), "independent_fork" | "fork_batch" | "vm_snapshot" | "hibernate" | "vm_rollback" | crate::disk_backup::LIVE_KIND) {
             return Err(conflict(
                 "E_OPERATION_HAS_EFFECTS",
                 "a managed fork is owned by the capture actor",
