@@ -359,8 +359,10 @@ fn mount_disk(disk: &Disk, image: &Path, target: &Path, scratch: &Scratch, contr
 
 fn replay_journal(image: &Path, scratch: &Scratch, control: &Control) -> Result<()> {
     control.check()?;
+    let Some(reserve) = journal_replay_budget(image)? else {
+        return Ok(());
+    };
     let before = fs::metadata(image).map_err(host)?.blocks();
-    let reserve = journal_replay_budget(image)?;
     // The journal can populate holes in the flattened image. Hold its write
     // allowance during replay, then keep only the resulting allocation.
     let reservation = scratch.reserve(reserve).map_err(scratch_error)?;
@@ -376,33 +378,48 @@ fn replay_journal(image: &Path, scratch: &Scratch, control: &Control) -> Result<
     Ok(())
 }
 
-fn journal_replay_budget(image: &Path) -> Result<u64> {
+fn journal_replay_budget(image: &Path) -> Result<Option<u64>> {
     let info = command("/usr/sbin/dumpe2fs", &[OsStr::new("-h"), image.as_os_str()]).map_err(host)?;
     if !info.status.success() {
         return Err(unavailable("captured ext4 journal size could not be read"));
     }
-    let output = String::from_utf8_lossy(&info.stdout);
+    parse_journal_replay_budget(&String::from_utf8_lossy(&info.stdout))
+}
+
+fn parse_journal_replay_budget(output: &str) -> Result<Option<u64>> {
     let mut block_size = None;
     let mut journal_blocks = None;
+    let mut journal_start = None;
     let mut has_journal = false;
+    let mut needs_recovery = false;
+    let mut clean = false;
     for (key, value) in output.lines().filter_map(|line| line.split_once(':')) {
         match key {
             "Block size" => block_size = value.trim().parse::<u64>().ok(),
             "Total journal blocks" => journal_blocks = value.trim().parse::<u64>().ok(),
-            "Filesystem features" => has_journal = value.split_whitespace().any(|feature| feature == "has_journal"),
+            "Journal start" => journal_start = value.trim().parse::<u64>().ok(),
+            "Filesystem state" => clean = value.trim() == "clean",
+            "Filesystem features" => {
+                has_journal = value.split_whitespace().any(|feature| feature == "has_journal");
+                needs_recovery = value.split_whitespace().any(|feature| feature == "needs_recovery");
+            }
             _ => (),
         }
     }
     let block_size = block_size.filter(|size| size.is_power_of_two())
         .ok_or_else(|| unavailable("captured ext4 block size could not be read"))?;
-    let journal_blocks = if has_journal {
+    let pending = if has_journal && journal_start != Some(0) {
         journal_blocks.ok_or_else(|| unavailable("captured ext4 journal size could not be read"))?
     } else {
         0
     };
+    if pending == 0 && clean && !needs_recovery {
+        return Ok(None);
+    }
     // Each replayed data block consumes one journal block. Replay may also
     // update the filesystem and journal superblocks.
-    journal_blocks.checked_add(2).and_then(|blocks| blocks.checked_mul(block_size))
+    pending.checked_add(2).and_then(|blocks| blocks.checked_mul(block_size))
+        .map(Some)
         .ok_or_else(|| unavailable("captured ext4 journal size is invalid"))
 }
 
@@ -898,6 +915,18 @@ mod tests {
     use imago::FormatCreateBuilder;
 
     #[test]
+    fn saved_ext4_reserves_journal_writes_only_as_needed() {
+        let budget = |features, start| {
+            parse_journal_replay_budget(&format!(
+                "Filesystem state: clean\nFilesystem features: {features}\nBlock size: 4096\nTotal journal blocks: 4096\nJournal start: {start}\n"
+            )).unwrap()
+        };
+        assert_eq!(budget("has_journal extent", 0), None);
+        assert_eq!(budget("has_journal needs_recovery", 0), Some(2 * 4096));
+        assert_eq!(budget("has_journal needs_recovery", 12), Some((4096 + 2) * 4096));
+    }
+
+    #[test]
     fn saved_sparse_qcow_materializes_only_the_visible_data() {
         let _guard = super::super::budget::SCRATCH_TEST.lock().unwrap();
         let fixture = tempfile::tempdir().unwrap();
@@ -994,6 +1023,7 @@ mod tests {
             .unwrap()
             .status
             .success());
+            assert_eq!(journal_replay_budget(&image).unwrap(), None);
             let digest = Sha256::digest(fs::read(&image).unwrap());
             inputs.push((tag, image, digest));
         }
