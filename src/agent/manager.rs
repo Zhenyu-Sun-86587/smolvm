@@ -695,6 +695,9 @@ pub fn apply_live_egress_policy(
         record.allowed_cidrs.as_deref().unwrap_or(&[]),
         record.dns_filter_hosts.as_deref().unwrap_or(&[]),
     );
+    if record.dns_filter_hosts.as_ref().is_some_and(Vec::is_empty) {
+        rendered.push_str("dns deny\n");
+    }
     if with_rules {
         let rules = smolvm_network::egress::render_live_rules(&record.egress_rules)
             .map_err(|reason| Error::config("egress policy", reason))?;

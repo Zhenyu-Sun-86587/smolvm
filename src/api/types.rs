@@ -510,6 +510,9 @@ pub struct UpdateEgressRequest {
     /// Keep networking and its live filter, with no allow-list entries.
     #[serde(default)]
     pub deny_all: bool,
+    /// With no allowed hostnames, refuse DNS requests instead of forwarding them.
+    #[serde(default)]
+    pub deny_unlisted_dns: bool,
     #[allow(missing_docs)]
     #[serde(default)]
     pub allow_udp: Vec<String>,
