@@ -48,9 +48,10 @@ impl Apply {
         if self.hosts.len() > 32
             || !self.hosts.windows(2).all(|pair| pair[0] < pair[1])
             || !self.hosts.iter().all(|host| {
-                crate::network_dns::valid_name(host)
-                    && !host.ends_with(".private")
-                    && host.parse::<std::net::IpAddr>().is_err()
+                let name = host.strip_prefix("*.").unwrap_or(host);
+                crate::network_dns::valid_name(name)
+                    && !name.ends_with(".private")
+                    && name.parse::<std::net::IpAddr>().is_err()
             })
             || !(1..=900).contains(&self.lease_seconds)
             || self.http_port < 1024
@@ -95,10 +96,10 @@ pub(crate) struct Routes(Arc<RwLock<HashMap<Ipv4Addr, Arc<Route>>>>);
 impl Routes {
     pub(crate) fn covers(&self, source: Ipv4Addr, host: &str) -> bool {
         self.route(source).is_some_and(|route| {
-            route
-                .hosts
-                .binary_search_by(|item| item.as_str().cmp(host))
-                .is_ok()
+            route.hosts.iter().any(|pattern| match pattern.strip_prefix("*.") {
+                Some(suffix) => host.split_once('.').is_some_and(|(_, parent)| parent == suffix),
+                None => pattern == host,
+            })
         })
     }
 
@@ -168,6 +169,37 @@ impl Routes {
                 prior.revoked.store(true, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dns_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn host_bound_dns_routes_only_the_approved_source_and_subdomains() {
+        let routes = Routes::default();
+        let source = Ipv4Addr::new(10, 0, 0, 2);
+        routes
+            .set(
+                source,
+                Apply {
+                    catalog_revision: 1,
+                    machine_revision: 1,
+                    hosts: vec!["*.approved.example".into(), "exact.example".into()],
+                    http_port: 8080,
+                    https_port: 8443,
+                    token: "11".repeat(32),
+                    lease_seconds: 60,
+                },
+            )
+            .unwrap();
+        assert!(routes.covers(source, "api.approved.example"));
+        assert!(routes.covers(source, "exact.example"));
+        assert!(!routes.covers(source, "approved.example"));
+        assert!(!routes.covers(source, "deep.api.approved.example"));
+        assert!(!routes.covers(source, "api.unapproved.example"));
+        assert!(!routes.covers(Ipv4Addr::new(10, 0, 0, 3), "api.approved.example"));
     }
 }
 

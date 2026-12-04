@@ -507,6 +507,9 @@ pub struct UpdateEgressRequest {
     /// combined with removals. Mirrors `--reset-allow-list` on `machine update`.
     #[serde(default)]
     pub reset_allow_list: bool,
+    /// Keep networking and its live filter, with no allow-list entries.
+    #[serde(default)]
+    pub deny_all: bool,
     #[allow(missing_docs)]
     #[serde(default)]
     pub allow_udp: Vec<String>,
