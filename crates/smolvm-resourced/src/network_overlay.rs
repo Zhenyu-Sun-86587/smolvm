@@ -81,6 +81,8 @@ pub(crate) struct Route {
     pub(crate) attachment_revision: i64,
     policy_revision: i64,
     networks: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    isolated: bool,
     pub(crate) private_ipv4: Ipv4Addr,
     dns_name: String,
 }
@@ -96,6 +98,7 @@ impl Route {
         Membership {
             policy_revision: self.policy_revision,
             networks: self.networks.clone(),
+            isolated: self.isolated,
         }
     }
 }
@@ -249,6 +252,7 @@ impl Overlay {
             "ready": ready,
             "worker_id": settings.worker_id,
             "attachment_state_digest": attachment_state_digest,
+            "isolated_membership": true,
             "network_id": settings.network_id,
             "route_domain_id": settings.route_domain_id,
             "cidr": settings.cidr,

@@ -9,9 +9,11 @@ use std::net::Ipv4Addr;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Membership {
+pub struct Membership {
     pub policy_revision: i64,
     pub networks: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
 }
 
 impl Default for Membership {
@@ -19,6 +21,7 @@ impl Default for Membership {
         Self {
             policy_revision: 1,
             networks: Vec::new(),
+            isolated: false,
         }
     }
 }
@@ -26,7 +29,7 @@ impl Default for Membership {
 impl Membership {
     pub(crate) fn valid(&self) -> bool {
         self.policy_revision >= 1
-            && (self.policy_revision > 1 || self.networks.is_empty())
+            && (self.policy_revision > 1 || self.networks.is_empty() && !self.isolated)
             && self.networks.len() <= 32
             && self.networks.windows(2).all(|pair| pair[0] < pair[1])
             && self.networks.iter().all(|label| {
@@ -40,7 +43,7 @@ impl Membership {
     }
 
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
-        self.networks.is_empty() && other.networks.is_empty()
+        !self.isolated && !other.isolated && self.networks.is_empty() && other.networks.is_empty()
             || self
                 .networks
                 .iter()
@@ -50,19 +53,20 @@ impl Membership {
 
 pub(crate) fn lookup(db: &Connection, instance: &str) -> rusqlite::Result<Membership> {
     db.query_row(
-        "SELECT policy_revision, networks FROM network_memberships WHERE instance_id=?",
+        "SELECT policy_revision, networks, isolated FROM network_memberships WHERE instance_id=?",
         [instance],
-        |row| from_json(row.get(0)?, &row.get::<_, String>(1)?),
+        |row| from_json(row.get(0)?, &row.get::<_, String>(1)?, row.get(2)?),
     )
     .optional()
     .map(Option::unwrap_or_default)
 }
 
-fn from_json(revision: i64, raw: &str) -> rusqlite::Result<Membership> {
+fn from_json(revision: i64, raw: &str, isolated: bool) -> rusqlite::Result<Membership> {
     let parse = || {
         let membership = Membership {
             policy_revision: revision,
             networks: serde_json::from_str(raw)?,
+            isolated,
         };
         Ok::<_, serde_json::Error>(membership)
     };
@@ -82,9 +86,9 @@ pub(crate) fn allowed(db: &Connection, source: &str, target: &str) -> rusqlite::
     }
     // The caller may hold a read-only connection shared with another thread's
     // mutation. Read both labels in a single SQLite statement.
-    let (left_revision, left, right_revision, right) = db.query_row(
+    let (left_revision, left, left_isolated, right_revision, right, right_isolated) = db.query_row(
         "SELECT coalesce(l.policy_revision,1),coalesce(l.networks,'[]'),
-                coalesce(r.policy_revision,1),coalesce(r.networks,'[]')
+                coalesce(l.isolated,0),coalesce(r.policy_revision,1),coalesce(r.networks,'[]'),coalesce(r.isolated,0)
          FROM (SELECT 1) LEFT JOIN network_memberships l ON l.instance_id=?1
                          LEFT JOIN network_memberships r ON r.instance_id=?2",
         [source, target],
@@ -93,11 +97,13 @@ pub(crate) fn allowed(db: &Connection, source: &str, target: &str) -> rusqlite::
                 row.get(0)?,
                 row.get::<_, String>(1)?,
                 row.get(2)?,
-                row.get::<_, String>(3)?,
+                row.get(3)?,
+                row.get::<_, String>(4)?,
+                row.get(5)?,
             ))
         },
     )?;
-    Ok(from_json(left_revision, &left)?.overlaps(&from_json(right_revision, &right)?))
+    Ok(from_json(left_revision, &left, left_isolated)?.overlaps(&from_json(right_revision, &right, right_isolated)?))
 }
 
 pub(crate) fn allowed_attachments(
@@ -135,7 +141,7 @@ impl Catalog {
         if desired == &current {
             return Ok(false);
         }
-        if desired.policy_revision <= current.policy_revision {
+        if desired.policy_revision <= current.policy_revision || current.isolated && !desired.isolated {
             return Err(Fault::new(
                 "E_STALE_REVISION",
                 "network policy revision changed",
@@ -149,16 +155,31 @@ impl Catalog {
         instance: &str,
         desired: &Membership,
     ) -> Result<()> {
-        let raw = serde_json::to_string(&desired.networks)
-            .map_err(|_| Fault::invalid("invalid network labels"))?;
-        self.db.execute(
-            "INSERT INTO network_memberships(instance_id,policy_revision,networks)
-             VALUES(?1,?2,?3) ON CONFLICT(instance_id) DO UPDATE SET
-             policy_revision=excluded.policy_revision,networks=excluded.networks",
-            params![instance, desired.policy_revision, raw],
-        )?;
-        Ok(())
+        store(&self.db, instance, desired)
     }
+}
+
+fn store(db: &Connection, instance: &str, desired: &Membership) -> Result<()> {
+    let raw = serde_json::to_string(&desired.networks).map_err(|_| Fault::invalid("invalid network labels"))?;
+    db.execute(
+        "INSERT INTO network_memberships(instance_id,policy_revision,networks,isolated)
+         VALUES(?1,?2,?3,?4) ON CONFLICT(instance_id) DO UPDATE SET
+         policy_revision=excluded.policy_revision,networks=excluded.networks,isolated=excluded.isolated",
+        params![instance, desired.policy_revision, raw, desired.isolated],
+    )?;
+    Ok(())
+}
+
+// Install the policy before the accepted operation can reserve or open a tap.
+pub(crate) fn seed(db: &Connection, instance: &str, desired: &Membership) -> Result<()> {
+    let current = lookup(db, instance)?;
+    if desired == &current {
+        return Ok(());
+    }
+    if !desired.valid() || desired.policy_revision <= current.policy_revision || current.isolated && !desired.isolated {
+        return Err(Fault::new("E_STALE_REVISION", "initial network policy differs from the current instance policy"));
+    }
+    store(db, instance, desired)
 }
 
 pub(crate) struct Endpoint {
@@ -170,7 +191,7 @@ pub(crate) struct Endpoint {
 pub(crate) fn endpoints(db: &Connection) -> rusqlite::Result<BTreeMap<String, Vec<Endpoint>>> {
     let mut query = db.prepare(
         "SELECT a.network_id,a.instance_id,a.private_ipv4,
-                coalesce(m.policy_revision,1),coalesce(m.networks,'[]')
+                coalesce(m.policy_revision,1),coalesce(m.networks,'[]'),coalesce(m.isolated,0)
          FROM network_attachments a LEFT JOIN network_memberships m USING(instance_id)
          WHERE a.state='reserved' ORDER BY a.network_id,a.private_ipv4",
     )?;
@@ -180,7 +201,7 @@ pub(crate) fn endpoints(db: &Connection) -> rusqlite::Result<BTreeMap<String, Ve
             Endpoint {
                 instance: row.get(1)?,
                 address: Ipv4Addr::from(row.get::<_, u32>(2)?),
-                membership: from_json(row.get(3)?, &row.get::<_, String>(4)?)?,
+                membership: from_json(row.get(3)?, &row.get::<_, String>(4)?, row.get(5)?)?,
             },
         ))
     })?;
@@ -221,7 +242,7 @@ mod tests {
         ];
         for (instance, networks) in rows {
             db.execute(
-                "INSERT INTO network_memberships VALUES(?,2,?)",
+                "INSERT INTO network_memberships(instance_id,policy_revision,networks) VALUES(?,2,?)",
                 [instance, networks],
             )
             .unwrap();
@@ -234,5 +255,11 @@ mod tests {
         db.execute("UPDATE network_memberships SET networks='[]',policy_revision=3 WHERE instance_id='red'", []).unwrap();
         assert!(!allowed(&db, "red", "red-blue").unwrap());
         assert!(allowed(&db, "red", "default").unwrap());
+        seed(&db, "isolated", &Membership { policy_revision: 2, networks: Vec::new(), isolated: true }).unwrap();
+        assert!(allowed(&db, "isolated", "isolated").unwrap());
+        assert!(!allowed(&db, "isolated", "default").unwrap());
+        seed(&db, "isolated", &Membership { policy_revision: 3, networks: vec!["blue".into()], isolated: true }).unwrap();
+        assert!(allowed(&db, "isolated", "blue").unwrap());
+        assert!(!allowed(&db, "isolated", "default").unwrap());
     }
 }

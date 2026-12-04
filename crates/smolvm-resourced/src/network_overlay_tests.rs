@@ -608,6 +608,7 @@ fn overlay_commit_requires_real_source_tap_fence_and_withdrawal() {
         attachment_revision: opened.revision,
         policy_revision: 1,
         networks: Vec::new(),
+        isolated: false,
         private_ipv4: transfer.private_ipv4,
         dns_name: "moving.private".into(),
     };
@@ -768,7 +769,7 @@ fn overlay_proof_state_tracks_exact_attachment_and_broker() {
     catalog.db.execute_batch("UPDATE network_tap_leases SET revision=revision+1;").unwrap();
     let revised = digest();
     assert_ne!(revised, open);
-    catalog.db.execute_batch("INSERT INTO network_memberships VALUES ('instance',2,'[\"blue\"]');").unwrap();
+    catalog.db.execute_batch("INSERT INTO network_memberships(instance_id,policy_revision,networks) VALUES ('instance',2,'[\"blue\"]');").unwrap();
     let relabelled = digest();
     assert_ne!(relabelled, revised);
     // Overlay publication itself is not an attachment change.

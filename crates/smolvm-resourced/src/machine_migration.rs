@@ -1133,6 +1133,7 @@ fn hold_source(
         crate::managed_fork::Input {
             children: Vec::new(),
             child_hostnames: None,
+            child_network_policies: None,
             capture_id: Some(capture.clone()),
             mode: None,
             admission: None,
@@ -1732,6 +1733,7 @@ fn prepare_target(
             capture_id: hold["capture_id"].as_str().unwrap().into(),
             mode: crate::managed_state_restore::RestoreMode::CloneConflicts,
             network_id: None,
+            network_policy: None,
         };
         let restore = crate::managed_state_restore::submit_migration(catalog, &native, restore)?;
         let aborted = restore.phase == "ABORTED";

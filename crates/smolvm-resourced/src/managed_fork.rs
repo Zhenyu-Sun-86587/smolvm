@@ -28,6 +28,7 @@ pub(crate) struct Input {
     #[serde(default)]
     pub children: Vec<String>,
     pub child_hostnames: Option<Vec<String>>,
+    pub child_network_policies: Option<Vec<Option<crate::network_memberships::Membership>>>,
     pub capture_id: Option<String>,
     pub mode: Option<String>,
     pub admission: Option<String>,
@@ -275,12 +276,18 @@ pub(crate) fn submit(
         }
     } else if !matches!(kind,"vm_snapshot"|"hibernate"|"vm_rollback")
         || input.child_hostnames.is_some()
+        || input.child_network_policies.is_some()
         || input.memory_fork_backend.is_some() || !input.children.is_empty() || input.capture_id.as_deref().is_some_and(|id|!valid_id(id))
         || rollback && input.capture_id.is_none() || !rollback && input.mode.is_some()
         || input.mode.as_deref().is_some_and(|m| !matches!(m,"exact"|"clone_conflicts")) {
         return Err(invalid("invalid StatePoint operation parameters"));
     }
     let hostnames = input.hostnames()?;
+    if input.child_network_policies.as_ref().is_some_and(|policies| {
+        policies.len() != input.children.len() || policies.iter().flatten().any(|policy| !policy.valid())
+    }) {
+        return Err(invalid("child_network_policies must describe the target children"));
+    }
     let names = serde_json::to_string(&input.children).map_err(invalid)?;
     let capture = if fork {key(id,"ram",0)} else if rollback {key(id,"rollback-source",0)}
         else {input.capture_id.clone().unwrap_or_else(||key(id,"point",0))};
@@ -463,6 +470,7 @@ pub(crate) fn submit(
             params![id,incarnation,namespace,capture,template_bytes,names,session,token,anchor,network,
                 inv.source_disposition,initial,pivot,target,mode,admission,requested.as_str(),selected,relay_hold])?;
         if fork {
+            let source_policy = crate::network_memberships::lookup(tx, &expected.instance_id)?;
             let instances: Vec<_> = input.children.iter().map(|name| machine_id(&namespace, name)).collect();
             for instance in &instances {
                 let present: bool = tx.query_row(
@@ -476,8 +484,14 @@ pub(crate) fn submit(
             let refusal = admission::reserve_forks(tx, id, &instances, capacity, admission == "best_effort")?;
             for (ordinal, (name, instance)) in input.children.iter().zip(instances).enumerate() {
                 let code = refusal.and_then(|(admitted, code)| (ordinal >= admitted).then_some(code));
-                tx.execute("INSERT INTO managed_fork_children(batch_id,ordinal,name,hostname,instance_id,operation_id,prior_epoch,admission_error) VALUES(?,?,?,?,?,?,0,?)",
-                    params![id, ordinal as i64, name, hostnames[ordinal], instance, key(id,"fork",ordinal), code])?;
+                let policy = input.child_network_policies.as_ref().and_then(|values| values[ordinal].as_ref())
+                    .or((source_policy.isolated || !source_policy.networks.is_empty()).then_some(&source_policy));
+                if source_policy.isolated && policy.is_some_and(|value| !value.isolated) {
+                    return Err(invalid("fork cannot remove the source's isolation"));
+                }
+                let policy = policy.map(serde_json::to_string).transpose().map_err(invalid)?;
+                tx.execute("INSERT INTO managed_fork_children(batch_id,ordinal,name,hostname,instance_id,operation_id,prior_epoch,admission_error,network_policy) VALUES(?,?,?,?,?,?,0,?,?)",
+                    params![id, ordinal as i64, name, hostnames[ordinal], instance, key(id,"fork",ordinal), code, policy])?;
             }
         }
         Ok(())
@@ -1693,14 +1707,14 @@ fn release(c: &mut Catalog, j: &Job) -> Result<()> {
 }
 fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
     let mut pending = c.query_vec(
-        "SELECT ch.operation_id,ch.name,ch.hostname,ch.instance_id,ch.prior_epoch FROM managed_fork_children ch
+        "SELECT ch.operation_id,ch.name,ch.hostname,ch.instance_id,ch.prior_epoch,ch.network_policy FROM managed_fork_children ch
          LEFT JOIN operations o ON o.operation_id=ch.operation_id
          WHERE ch.batch_id=? AND o.operation_id IS NULL AND ch.cancelled=0 AND ch.capture_lost=0
            AND ch.admission_error IS NULL ORDER BY ch.ordinal",
         [&j.id],
         |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
+            r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?,
         )),
     )?;
     if j.kernel_cow && !pending.is_empty() {
@@ -1746,9 +1760,10 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
                 .ok_or_else(|| conflict("capture omits declared disk"))?.0.clone();
         }
         let mut launches = Vec::with_capacity(pending.len());
-        for (op, name, hostname, instance, epoch) in pending {
+        for (op, name, hostname, instance, epoch, policy) in pending {
             base.name = name.clone();
             base.hostname = hostname;
+            base.network_policy = policy.as_ref().map(|value| serde_json::from_str(value)).transpose().map_err(invalid)?;
             let expected = crate::ipc::Expected { instance_id: instance.clone(), incarnation_id: None, execution_epoch: epoch };
             let mut devices = base.devices(c, &op, &parent.route_id, &parent.bundle_digest, &expected)?;
             for device in devices.iter_mut().filter(|device| device.disk.read_only) {
@@ -1757,11 +1772,11 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
             }
             let inc = key(&op, "vmm", 0);
             let digest = sha256_digest(format!("{}:{}:{name}", parent.request_digest, j.resource).as_bytes());
-            launches.push((op, name, instance, epoch, inc, digest,
+            launches.push((op, name, instance, epoch, inc, digest, base.network_policy.clone(),
                 serde_json::to_string(&base).map_err(invalid)?, serde_json::to_string(&devices).map_err(invalid)?));
         }
         let mut tx = c.db.transaction()?;
-        for (op, name, instance, epoch, inc, digest, spec, devices) in launches {
+        for (op, name, instance, epoch, inc, digest, policy, spec, devices) in launches {
             let child = tx.savepoint()?;
             child.execute(
                 "INSERT INTO operations VALUES(?,'restore_target',?,?,?,?,?,NULL,'NEW','NONE',1)",
@@ -1786,6 +1801,9 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
                     params![j.id, instance],
                 )?;
                 continue;
+            }
+            if let Some(policy) = policy.as_ref() {
+                crate::network_memberships::seed(&child, &instance, policy)?;
             }
             child.execute(
                 "INSERT INTO managed_launches(operation_id,incarnation_id,serve_instance,machine_name,spec_json,devices_json,vcpus,memory_mib)

@@ -196,6 +196,7 @@ fn cut(
         crate::managed_fork::Input {
             children: vec![],
             child_hostnames: None,
+            child_network_policies: None,
             capture_id: None,
             mode: None,
             admission: None,

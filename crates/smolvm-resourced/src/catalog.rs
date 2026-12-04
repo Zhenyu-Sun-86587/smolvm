@@ -335,7 +335,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=44 => {
+            1..=45 => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -464,6 +464,22 @@ impl Catalog {
         tx.execute_batch(crate::memory_options::SCHEMA)?;
         tx.execute_batch(crate::bundle_upgrade::SCHEMA)?;
         tx.execute_batch(include_str!("schema_network_memberships.sql"))?;
+        if version < 45 {
+            let has_isolated: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('network_memberships') WHERE name='isolated')",
+                [], |row| row.get(0),
+            )?;
+            if !has_isolated {
+                tx.execute("ALTER TABLE network_memberships ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0 CHECK(isolated IN (0,1))", [])?;
+            }
+            let has_fork_policy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('managed_fork_children') WHERE name='network_policy')",
+                [], |row| row.get(0),
+            )?;
+            if !has_fork_policy {
+                tx.execute("ALTER TABLE managed_fork_children ADD COLUMN network_policy TEXT CHECK(network_policy IS NULL OR json_valid(network_policy))", [])?;
+            }
+        }
         tx.execute_batch(include_str!("schema_network_transfers.sql"))?;
         tx.execute_batch(include_str!("schema_network_overlay.sql"))?;
         tx.execute_batch(include_str!("schema_saved_files.sql"))?;
@@ -516,7 +532,7 @@ impl Catalog {
                 tx.execute("ALTER TABLE managed_fork_children ADD COLUMN hostname TEXT", [])?;
             }
         }
-        tx.pragma_update(None, "user_version", 44)?;
+        tx.pragma_update(None, "user_version", 45)?;
         tx.commit()?;
         Ok(Self {
             db,

@@ -67,6 +67,8 @@ pub struct Machine {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<crate::network_memberships::Membership>,
     /// Opt into the existing hot-add devices. This execution geometry has no
     /// compatible managed StatePoint reader in the parked runtime.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -559,6 +561,9 @@ pub(crate) fn submit_with_environment(c: &mut Catalog, r: &Request, mut machine:
     let incarnation = key(id, "vmm", 0);
     c.begin_with(r,"launch",|tx|{
         crate::admission::reserve(tx,id,&expected.instance_id,capacity)?;
+        if let Some(policy) = &machine.network_policy {
+            crate::network_memberships::seed(tx, &expected.instance_id, policy)?;
+        }
         if let Some(environment) = environment.as_ref() {
             crate::boot_environment::record(tx, id, environment)?;
         }

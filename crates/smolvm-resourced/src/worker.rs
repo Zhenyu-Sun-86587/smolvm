@@ -1490,7 +1490,8 @@ impl Worker {
                 let (network_id, dns_name) = self.catalog.tap_network_metadata(lease)?;
                 let policy = crate::network_memberships::lookup(&self.catalog.db, &execution.instance_id)?;
                 Ok(
-                    json!({"lease": lease, "request_digest": operation.request_digest, "network_id": network_id, "dns_name": dns_name, "policy_revision": policy.policy_revision}),
+                    json!({"lease": lease, "request_digest": operation.request_digest, "network_id": network_id, "dns_name": dns_name,
+                        "policy_revision": policy.policy_revision, "isolated": policy.isolated}),
                 )
             }
             "FenceNetworkAttachment" => {

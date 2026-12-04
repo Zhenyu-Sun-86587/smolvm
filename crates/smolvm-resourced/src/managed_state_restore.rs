@@ -45,6 +45,8 @@ wire_payload! {
         pub mode: RestoreMode,
         #[serde(default)]
         pub network_id: Option<String>,
+        #[serde(default)]
+        pub network_policy: Option<crate::network_memberships::Membership>,
     }
 }
 
@@ -188,7 +190,7 @@ pub(crate) fn queue_rollback(
         }),
         json!({}),
     );
-    queue(catalog, &request, Input { name: name.into(), hostname: None, capture_id: restore_capture_id.into(), mode, network_id: None }, Some(&parent.operation_id), false)
+    queue(catalog, &request, Input { name: name.into(), hostname: None, capture_id: restore_capture_id.into(), mode, network_id: None, network_policy: None }, Some(&parent.operation_id), false)
 }
 
 fn queue(
@@ -280,6 +282,15 @@ fn queue(
         BTreeMap::new()
     };
     let mut machine = source_plan.machine;
+    if let Some(policy) = input.network_policy {
+        if machine.network_policy.as_ref().is_some_and(|source| source.isolated) && !policy.isolated {
+            return Err(invalid("restore cannot remove the captured isolation"));
+        }
+        machine.network_policy = Some(policy);
+    } else if machine.network_policy.as_ref().is_some_and(|source| !source.isolated) {
+        machine.network_policy = None;
+    }
+    let seed_policy = !migration && expected.execution_epoch == 0;
     if let Some(hostname) = input.hostname {
         if input.mode == RestoreMode::Exact && point.export.purpose == Purpose::Hibernate
             && machine.hostname.as_ref() != Some(&hostname)
@@ -415,6 +426,9 @@ fn queue(
     let devices_json = serde_json::to_string(&devices).map_err(invalid)?;
     let volume_map_json = serde_json::to_string(&volume_map).map_err(invalid)?;
     catalog.begin_with_handoff(request, "restore_target", predecessor, |tx| {
+        if let Some(policy) = machine.network_policy.as_ref().filter(|_| seed_policy) {
+            crate::network_memberships::seed(tx, &expected.instance_id, policy)?;
+        }
         if migration {
             crate::machine_migration::consume_prewarm_budget(tx, id, capacity)?;
         }
