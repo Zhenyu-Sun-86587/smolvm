@@ -395,6 +395,8 @@ pub struct EgressUpdate {
     /// egress; it cannot be combined with removals, which would have nothing
     /// to remove.
     pub reset_allow_list: bool,
+    /// Keep an empty filter in force instead of lifting it.
+    pub deny_all: bool,
     #[allow(missing_docs)]
     pub allow_udp: Vec<smolvm_protocol::EgressRule>,
     #[allow(missing_docs)]
@@ -416,6 +418,7 @@ impl EgressUpdate {
             && self.remove_allow_hosts.is_empty()
             && self.remove_allow_cidrs.is_empty()
             && !self.reset_allow_list
+            && !self.deny_all
             && !self.changes_udp_rules()
     }
 }
@@ -1636,7 +1639,7 @@ impl VmRecord {
         } else {
             Vec::new()
         };
-        self.replace_egress_and_rules(network, cidrs, hosts, rules)
+        self.replace_egress_and_rules(network, cidrs, hosts, rules, false)
     }
 
     fn replace_egress_and_rules(
@@ -1645,10 +1648,11 @@ impl VmRecord {
         cidrs: Vec<String>,
         hosts: Vec<String>,
         rules: Vec<smolvm_protocol::EgressRule>,
+        deny_all: bool,
     ) -> Result<()> {
         let mut next = self.clone();
         next.network = network;
-        next.allowed_cidrs = (!cidrs.is_empty()).then_some(cidrs);
+        next.allowed_cidrs = (deny_all || !cidrs.is_empty()).then_some(cidrs);
         next.dns_filter_hosts = (!hosts.is_empty()).then_some(hosts);
         let adds_rules = !rules.is_empty() && rules != self.egress_rules;
         next.egress_rules = rules;
@@ -1827,7 +1831,15 @@ impl VmRecord {
             }
         }
 
-        if was_restricted && hosts.is_empty() && cidrs.is_empty() && !update.allow_all {
+        if update.deny_all
+            && (!update.reset_allow_list || update.allow_all || !hosts.is_empty() || !cidrs.is_empty())
+        {
+            return Err(crate::Error::config(
+                "egress policy",
+                "denyAll requires resetAllowList with no host or CIDR entries",
+            ));
+        }
+        if was_restricted && hosts.is_empty() && cidrs.is_empty() && !update.allow_all && !update.deny_all {
             return Err(crate::Error::config(
                 "update",
                 "removing the last allowed host or CIDR would allow egress to every host; \
@@ -1836,7 +1848,7 @@ impl VmRecord {
             ));
         }
         let mut next = self.clone();
-        next.replace_egress_and_rules(true, cidrs, hosts, rules)?;
+        next.replace_egress_and_rules(true, cidrs, hosts, rules, update.deny_all)?;
         Ok(Some(next))
     }
 
@@ -2075,6 +2087,18 @@ mod tests {
             .unwrap_or_default()
             .is_empty());
         assert!(open.allowed_cidrs.as_deref().unwrap_or_default().is_empty());
+
+        let blocked = record
+            .updated_egress(&EgressUpdate {
+                reset_allow_list: true,
+                deny_all: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.allowed_cidrs, Some(Vec::new()));
+        assert!(blocked.dns_filter_hosts.is_none());
+        assert!(record.check_live_egress(&blocked).is_ok());
 
         // Reset and removal contradict each other.
         let err = record
