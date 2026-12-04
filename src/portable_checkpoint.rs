@@ -1158,15 +1158,16 @@ fn remember_verification(artifact: &Path, verified: &VerifiedSidecar) {
     remembered.push((verified.identity, verified.footer));
 }
 
-/// The exact inode a verification read, as the kernel reports it. `ctime` is
-/// kernel-maintained and moves on every content write, relink, unlink or
-/// timestamp change, so an equal identity means the same unchanged bytes.
+/// The exact inode a verification read, as the kernel reports it. Filesystem
+/// timestamps can coincide across rapid changes, so also compare the link
+/// count to detect links added or removed within the same timestamp.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SidecarIdentity {
     dev: u64,
     ino: u64,
     len: u64,
+    nlink: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
 }
@@ -1182,6 +1183,7 @@ impl SidecarIdentity {
             dev: metadata.dev(),
             ino: metadata.ino(),
             len: metadata.len(),
+            nlink: metadata.nlink(),
             mtime: (metadata.mtime(), metadata.mtime_nsec()),
             ctime: (metadata.ctime(), metadata.ctime_nsec()),
         })
@@ -1355,8 +1357,8 @@ impl VerifiedSidecar {
     }
 
     /// Whether `path` currently names exactly the inode this verification read,
-    /// and that inode is unchanged since (device, inode, length, mtime and ctime
-    /// all equal, for both the pinned descriptor and a fresh open of `path`).
+    /// and that inode is unchanged since (device, inode, length, link count,
+    /// mtime and ctime all equal for the pinned descriptor and a fresh open of `path`).
     /// A replacement at `path`, an in-place write, a relink, an unlink of any
     /// other name (eviction) or a timestamp change all make this false, and the
     /// caller must then verify `path` afresh. Never true off Unix.
