@@ -9,6 +9,8 @@ use std::path::Path;
 #[path = "catalog_tests.rs"]
 mod tests;
 
+const CATALOG_SCHEMA_VERSION: i64 = 46;
+
 const OP_COLUMNS: &str = "operation_id,kind,request_digest,route_id,instance_id,bundle_digest,
     expected_execution_epoch,expected_incarnation_id,phase,decision,revision";
 const EXEC_COLUMNS: &str = "incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,
@@ -335,7 +337,7 @@ impl Catalog {
                 tx.execute_batch(include_str!("schema_product_machine_volumes.sql"))?;
                 migrate_capture_journal(&tx)?;
             }
-            1..=45 => {
+            1..=CATALOG_SCHEMA_VERSION => {
                 if version == 1 {
                     tx.execute_batch(include_str!("schema_escrow.sql"))?;
                 }
@@ -492,6 +494,9 @@ impl Catalog {
         tx.execute_batch(include_str!("schema_migration_volume_returns.sql"))?;
         tx.execute_batch(include_str!("schema_migration_prewarm.sql"))?;
         tx.execute_batch(include_str!("schema_verified_block_digests.sql"))?;
+        if version < 46 {
+            tx.execute_batch(include_str!("schema_product_original_reads.sql"))?;
+        }
         if version < 37 {
             tx.execute_batch(include_str!("schema_boot_environment.sql"))?;
         }
@@ -532,7 +537,7 @@ impl Catalog {
                 tx.execute("ALTER TABLE managed_fork_children ADD COLUMN hostname TEXT", [])?;
             }
         }
-        tx.pragma_update(None, "user_version", 45)?;
+        tx.pragma_update(None, "user_version", CATALOG_SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
             db,
