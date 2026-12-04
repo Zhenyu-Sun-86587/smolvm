@@ -21,6 +21,7 @@ const UPLINK: &str = "df-out";
 const PUBLIC_DNS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 245, 1)), 53);
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const DNS_WORKERS: usize = 4;
+const DNS_RCODE_REFUSED: u16 = 5;
 const MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -153,7 +154,7 @@ impl Firewall {
         policy: Policy,
         recovering: bool,
     ) -> io::Result<()> {
-        let dns_port = if policy.hosts.is_empty() {
+        let dns_port = if policy.open() || policy.policy_revision == 0 {
             None
         } else {
             let mut resolver = self.resolver.lock().map_err(|_| poisoned())?;
@@ -209,12 +210,14 @@ fn rules(gateway: Ipv4Addr, source: Ipv4Addr, policy: &Policy, dns_port: Option<
     writeln!(script, "add table ip {table}").unwrap();
     let dns = PUBLIC_DNS.ip();
     let peer = format!("p{:08x}", u32::from(source));
-    if let Some(port) = dns_port {
+    if !policy.hosts.is_empty() {
         writeln!(
             script,
             "add set ip {table} learned {{ type ipv4_addr; flags timeout; }}"
         )
         .unwrap();
+    }
+    if let Some(port) = dns_port {
         writeln!(script, "add chain ip {table} dns {{ type nat hook prerouting priority dstnat; policy accept; }}").unwrap();
         for transport in ["udp", "tcp"] {
             writeln!(script, "add rule ip {table} dns iifname \"{peer}\" ip saddr {source} ip daddr {dns} {transport} dport 53 dnat to {gateway}:{port}").unwrap();
@@ -245,7 +248,7 @@ fn rules(gateway: Ipv4Addr, source: Ipv4Addr, policy: &Policy, dns_port: Option<
             .unwrap();
         }
     }
-    if dns_port.is_some() {
+    if !policy.hosts.is_empty() {
         writeln!(script, "{scope} ip daddr @learned accept").unwrap();
     }
     writeln!(script, "{scope} counter drop").unwrap();
@@ -352,7 +355,7 @@ impl DnsProxy {
             return dns::error_response(packet, dns::DNS_RCODE_SERVFAIL);
         };
         let IpAddr::V4(source) = peer.ip() else {
-            return dns::error_response(packet, dns::DNS_RCODE_NXDOMAIN);
+            return dns::error_response(packet, DNS_RCODE_REFUSED);
         };
         let revision = self.policies.lock().ok().and_then(|policies| {
             let installed = policies.get(&source)?;
@@ -360,7 +363,7 @@ impl DnsProxy {
                 .then_some(installed.policy.policy_revision)
         });
         let Some(revision) = revision else {
-            return dns::error_response(packet, dns::DNS_RCODE_NXDOMAIN);
+            return dns::error_response(packet, DNS_RCODE_REFUSED);
         };
         match self.upstream(packet, tcp) {
             Ok(answer) if query.answered_by(&answer) => {
@@ -523,6 +526,36 @@ mod tests {
         assert!(Prefix::parse("192.0.2.3/24").is_none());
         assert!(Prefix::parse("0.0.0.0/0").is_some());
         assert!(Prefix::parse("::/0").is_some());
+    }
+
+    #[test]
+    fn public_dns_refuses_a_name_with_only_static_addresses_allowed() {
+        let gateway = "10.1.0.1".parse().unwrap();
+        let source = "10.1.0.4".parse().unwrap();
+        let policy = Policy {
+            policy_revision: 2,
+            cidrs: vec!["192.0.2.0/24".into()],
+            ..Default::default()
+        };
+        let nft = rules(gateway, source, &policy, Some(5300));
+        assert!(nft.contains("ip daddr 169.254.245.1 udp dport 53 dnat to 10.1.0.1:5300"));
+        assert!(!nft.contains("learned"));
+        let policies = Arc::new(Mutex::new(HashMap::from([(
+            source,
+            Installed {
+                policy,
+                learned: Default::default(),
+            },
+        )])));
+        let proxy = DnsProxy {
+            namespace: File::open("/proc/self/ns/net").unwrap(),
+            gateway,
+            policies,
+        };
+        let query =
+            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
+        let answer = proxy.answer(SocketAddr::new(IpAddr::V4(source), 1053), query, false);
+        assert_eq!(answer[3] & 0x0f, 5);
     }
 
     #[test]
