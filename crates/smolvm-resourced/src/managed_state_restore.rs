@@ -193,7 +193,7 @@ pub(crate) fn queue_rollback(
     queue(catalog, &request, Input { name: name.into(), hostname: None, capture_id: restore_capture_id.into(), mode, network_id: None, network_policy: None }, Some(&parent.operation_id), false)
 }
 
-fn retained_hibernation_branch(
+pub(crate) fn retained_hibernation_branch(
     catalog: &Catalog,
     original: &Operation,
     capture_id: &str,
