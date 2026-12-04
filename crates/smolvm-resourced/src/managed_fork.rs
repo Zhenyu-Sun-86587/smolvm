@@ -257,6 +257,17 @@ pub(crate) fn submit(
     kind: &str,
     input: Input,
 ) -> Result<Operation> {
+    submit_with(c, boot, r, kind, input, |_| Ok(()))
+}
+
+pub(crate) fn submit_with(
+    c: &mut Catalog,
+    boot: &str,
+    r: &Request,
+    kind: &str,
+    input: Input,
+    record: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+) -> Result<Operation> {
     let (id, _) = r.operation()?;
     let (route, bundle, expected) = r.scope()?;
     let unique: HashSet<_> = input.children.iter().collect();
@@ -274,7 +285,7 @@ pub(crate) fn submit(
             || input.capture_id.is_some() || input.mode.is_some() {
             return Err(invalid("invalid fork parameters or child set"));
         }
-    } else if !matches!(kind,"vm_snapshot"|"hibernate"|"vm_rollback")
+    } else if !matches!(kind,"vm_snapshot"|"hibernate"|"vm_rollback"|crate::disk_backup::LIVE_KIND)
         || input.child_hostnames.is_some()
         || input.child_network_policies.is_some()
         || input.memory_fork_backend.is_some() || !input.children.is_empty() || input.capture_id.as_deref().is_some_and(|id|!valid_id(id))
@@ -344,7 +355,7 @@ pub(crate) fn submit(
             "source lacks managed block provenance",
         )
     })?;
-    if template.machine.live_compute_growth {
+    if template.machine.live_compute_growth && kind != crate::disk_backup::LIVE_KIND {
         return Err(Fault::new(
             "E_CAPABILITY_UNSUPPORTED",
             "the managed StatePoint reader cannot preserve this live CPU and RAM topology",
@@ -364,11 +375,13 @@ pub(crate) fn submit(
             "source inventory is ineligible for parked capture",
         ));
     }
-    if inv.devices.iter().any(|dev|dev["virtio_type"]==19 && dev["parked_vsock_rebind"]!=true) {
+    if kind != crate::disk_backup::LIVE_KIND &&
+        inv.devices.iter().any(|dev|dev["virtio_type"]==19 && dev["parked_vsock_rebind"]!=true) {
         return Err(Fault::new("E_CAPABILITY_UNSUPPORTED","this source vsock has no verified parked rebind contract"));
     }
     let (native, kernel, _) = memory_fork_backends(&inv, Some(&template.machine), bundle);
-    let disk_only = rollback || crate::machine_migration::cold_source_operation(c, id)?;
+    let disk_only = rollback || kind == crate::disk_backup::LIVE_KIND ||
+        crate::machine_migration::cold_source_operation(c, id)?;
     let selected = if disk_only { "native" } else { requested.select(fork, native, kernel)? };
     let (session, token, anchor) = if inv.source_disposition == "STANDBY" {
         let (standby_session, standby_token, anchor) = standby_scope(c, incarnation)?;
@@ -494,7 +507,7 @@ pub(crate) fn submit(
                     params![id, ordinal as i64, name, hostnames[ordinal], instance, key(id,"fork",ordinal), code, policy])?;
             }
         }
-        Ok(())
+        record(tx)
     })?;
     c.capture_wakeup = true;
     Ok(operation)
@@ -1358,7 +1371,7 @@ impl Actor {
                 FROM managed_fork_batches b JOIN operations o USING(operation_id)
                 WHERE stage IN ('failure_return','cancel_preflight','children','cancel_gate','arming','parking','standby','holding',
                                 'pivoting','pivot_aborting','source_return','waking','kernel_confirming','kernel_abandon')
-                OR (stage='exporting' AND o.kind IN ('independent_fork','fork_batch'))
+                OR (stage='exporting' AND o.kind IN ('independent_fork','fork_batch','disk_backup_live'))
                 OR (o.kind IN ('vm_snapshot','hibernate','vm_rollback') AND stage IN ('restore_preflight','exporting',
                         'checkpoint_export','durable_hold','cold_hold','rollback_target','rollback_activating'))
                 ORDER BY CASE
@@ -1539,7 +1552,8 @@ impl Actor {
                 let started = Instant::now();
                 let mut command = if j.kernel_cow {
                     format!("CAPTURE_KERNEL_PREPARE {scope}")
-                } else if j.kind == "vm_rollback" || crate::machine_migration::cold_source_operation(c, &j.id)? {
+                } else if matches!(j.kind.as_str(), "vm_rollback" | crate::disk_backup::LIVE_KIND) ||
+                    crate::machine_migration::cold_source_operation(c, &j.id)? {
                     format!("CAPTURE_PREPARE {scope} parked-disks")
                 } else {
                     format!("CAPTURE_PREPARE {scope} parked")
@@ -1609,6 +1623,11 @@ impl Actor {
             }
             "exporting" | "kernel_confirming" if j.kernel_cow => j.kernel_export(c, objects, escrow, &ep, self.prepared(&j.id))?,
             "kernel_abandon" => j.kernel_abandon(c, &ep)?,
+            "exporting" if j.kind == crate::disk_backup::LIVE_KIND => {
+                if let Err(error) = crate::disk_backup::pin_live_cut(c, &j.id, &j.inc, &j.token) {
+                    j.fail_capture(c, &error.message)?;
+                }
+            }
             "exporting" => j.capture(c, objects, escrow, &ep, None)?,
             _ => return Err(conflict("unknown source capture stage")),
         }
@@ -1700,7 +1719,14 @@ fn release(c: &mut Catalog, j: &Job) -> Result<()> {
         "UPDATE instance_bindings SET active_operation_id=NULL WHERE active_operation_id=?",
         [&j.id],
     )?;
-    let next=if j.kind=="vm_snapshot" {"checkpoint_export"} else {"children"};
+    let next = match j.kind.as_str() {
+        "vm_snapshot" => "checkpoint_export",
+        crate::disk_backup::LIVE_KIND => {
+            tx.execute("UPDATE operations SET phase='COMPLETED',revision=revision+1 WHERE operation_id=? AND phase='NEW'", [&j.id])?;
+            "complete"
+        }
+        _ => "children",
+    };
     tx.execute("UPDATE managed_fork_batches SET source_released=1,stage=?,error=NULL WHERE operation_id=?",params![next,j.id])?;
     tx.commit()?;
     Ok(())

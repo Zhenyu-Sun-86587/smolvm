@@ -811,7 +811,7 @@ impl Worker {
             }
             "DiskBackup" => {
                 self.require_admin(peer, "disk backup requires the Worker administrator")?;
-                crate::disk_backup::apply(&mut self.catalog, &self.objects, request)
+                crate::disk_backup::apply(&mut self.catalog, &self.objects, request, &self.boot)
             }
             "PrepareSavedFiles" | "ReadSavedFiles" | "CancelSavedFiles" => {
                 self.require_admin(peer, "saved files require the Worker administrator")?;

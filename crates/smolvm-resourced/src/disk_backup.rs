@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::Seek;
 
 const KIND: &str = "disk_backup";
+pub(crate) const LIVE_KIND: &str = "disk_backup_live";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -111,12 +112,12 @@ impl<'a> Attempt<'a> {
             || input.owner_epoch < 1
             || input.binding_generation < 1
             || expected.execution_epoch < 1
-            || expected.incarnation_id.is_some()
+            || expected.incarnation_id.is_some() && input.action != "capture"
             || !matches!(input.action.as_str(), "capture" | "restore" | "delete")
             || (input.action == "capture"
                 && input.backup_id != format!("backup_{}", input.attempt_id))
         {
-            return Err(Fault::invalid("invalid stopped disk backup scope"));
+            return Err(Fault::invalid("invalid disk backup scope"));
         }
         let digest = sha256_digest(json!([route, bundle, expected, input]).to_string().as_bytes());
         // The public operation ID remains available for the ordinary System launch.
@@ -168,7 +169,7 @@ impl<'a> Attempt<'a> {
     }
 }
 
-pub(crate) fn apply(catalog: &mut Catalog, objects: &File, request: &Request) -> Result<Value> {
+pub(crate) fn apply(catalog: &mut Catalog, objects: &File, request: &Request, boot: &str) -> Result<Value> {
     let attempt = Attempt::new(request)?;
     let prior = catalog.db.query_row(
         "SELECT intent_digest,selection_json,receipt_json FROM disk_backup_attempts WHERE attempt_id=?",
@@ -193,6 +194,10 @@ pub(crate) fn apply(catalog: &mut Catalog, objects: &File, request: &Request) ->
     }
     if attempt.input.action == "delete" {
         return delete(catalog, &attempt);
+    }
+
+    if attempt.scope.scope()?.2.incarnation_id.is_some() {
+        return live_capture(catalog, objects, &attempt, prior.as_ref().and_then(|(_, selection, _)| selection.as_deref()), boot);
     }
 
     let selection = stopped_selection(catalog, &attempt);
@@ -311,6 +316,11 @@ fn stopped_selection(catalog: &Catalog, attempt: &Attempt<'_>) -> Result<Vec<Sel
     let plan = managed::plan(catalog, &op)?
         .filter(|plan| op.phase == "COMPLETED" && plan.machine.boot_profile == "system-debian-v1")
         .ok_or_else(|| unsupported("disk backup requires a completed managed System disk plan"))?;
+    select_disks(catalog, attempt, plan, false)
+}
+
+fn select_disks(catalog: &Catalog, attempt: &Attempt<'_>, plan: managed::Plan, live: bool) -> Result<Vec<Selection>> {
+    let (route, bundle, expected) = attempt.scope.scope()?;
     let mut selection = Vec::with_capacity(plan.devices.len());
     let mut product_count = 0;
     let mut volumes = BTreeSet::new();
@@ -373,7 +383,7 @@ fn stopped_selection(catalog: &Catalog, attempt: &Attempt<'_>) -> Result<Vec<Sel
             };
             if current.spec.volume_id.as_deref() != Some(&device.volume_id)
                 || catalog.volume_identity(&head)? != current.backing_identity
-                || catalog.exists("SELECT EXISTS(SELECT 1 FROM writer_reservations WHERE volume_id=?)", [&device.volume_id])?
+                || !live && catalog.exists("SELECT EXISTS(SELECT 1 FROM writer_reservations WHERE volume_id=?)", [&device.volume_id])?
             {
                 return Err(fenced("the disk still has a writer or its current generation changed"));
             }
@@ -401,6 +411,207 @@ fn stopped_selection(catalog: &Catalog, attempt: &Attempt<'_>) -> Result<Vec<Sel
     }
     product_volumes::require_launch_set(catalog, route, &expected.instance_id, product_count)?;
     Ok(selection)
+}
+
+fn live_capture(
+    catalog: &mut Catalog,
+    objects: &File,
+    attempt: &Attempt<'_>,
+    selection: Option<&str>,
+    boot: &str,
+) -> Result<Value> {
+    let (route, bundle, expected) = attempt.scope.scope()?;
+    let native_id = attempt.native.operation()?.0;
+    if let Some(selection) = selection {
+        let native = catalog.operation(native_id)?;
+        return match native.phase.as_str() {
+            "COMPLETED" => publish_live(
+                catalog,
+                objects,
+                attempt,
+                &decode::<Vec<Selection>>(selection)?,
+            ),
+            "ABORTED" => {
+                let reason: Option<String> = catalog.db.query_row(
+                    "SELECT error FROM managed_fork_batches WHERE operation_id=?",
+                    [native_id],
+                    |row| row.get(0),
+                )?;
+                let receipt = attempt.failure(Fault::new(
+                    "DISK_BACKUP_CAPTURE_FAILED",
+                    reason
+                        .as_deref()
+                        .unwrap_or("could not capture the running disk writer"),
+                ));
+                catalog.db.execute(
+                    "UPDATE disk_backup_attempts SET receipt_json=? WHERE attempt_id=?",
+                    params![receipt.to_string(), attempt.input.attempt_id],
+                )?;
+                Ok(receipt)
+            }
+            _ => Ok(attempt.receipt("pending")),
+        };
+    }
+    let source = catalog.execution(expected.incarnation_id.as_deref().unwrap())?;
+    if !source.matches(route, bundle, expected)
+        || source.phase != "registered"
+        || source.host_boot_id != boot
+    {
+        return reject_unstarted(catalog, attempt, fenced("the running disk writer changed"));
+    }
+    let launch = catalog.operation(&source.last_operation_id)?;
+    let Some(plan) = managed::plan(catalog, &launch)?.filter(|plan| {
+        launch.phase == "COMPLETED" && plan.machine.boot_profile == "system-debian-v1"
+    }) else {
+        return reject_unstarted(
+            catalog,
+            attempt,
+            unsupported("disk backup requires a managed System disk plan"),
+        );
+    };
+    let selection = match select_disks(catalog, attempt, plan, true) {
+        Ok(selection) => selection,
+        Err(error) => return reject_unstarted(catalog, attempt, error),
+    };
+    let spec = crate::managed_fork::Input {
+        children: Vec::new(),
+        child_hostnames: None,
+        child_network_policies: None,
+        capture_id: None,
+        mode: None,
+        admission: None,
+        memory_fork_backend: None,
+    };
+    let begun =
+        crate::managed_fork::submit_with(catalog, boot, &attempt.native, LIVE_KIND, spec, |tx| {
+            tx.execute(
+                "INSERT INTO disk_backup_attempts VALUES(?,?,?,?,NULL)",
+                params![
+                    attempt.input.attempt_id,
+                    attempt.digest,
+                    native_id,
+                    json!(selection).to_string()
+                ],
+            )?;
+            Ok(())
+        });
+    match begun {
+        Ok(_) => Ok(attempt.receipt("pending")),
+        Err(error) if matches!(error.code, "E_OPERATION_IN_PROGRESS" | "E_RECOVERING") => {
+            Ok(attempt.receipt("pending"))
+        }
+        Err(error) => reject_unstarted(catalog, attempt, error),
+    }
+}
+
+// The writer pivot already sealed the old heads under the VMM hold. Pin the
+// exact disk set before returning the source, with no hashing in the pause.
+pub(crate) fn pin_live_cut(
+    catalog: &mut Catalog,
+    operation: &str,
+    incarnation: &str,
+    token: &str,
+) -> Result<()> {
+    let selection: String = catalog.db.query_row(
+        "SELECT selection_json FROM disk_backup_attempts WHERE native_operation_id=?",
+        [operation],
+        |row| row.get(0),
+    )?;
+    let selection: Vec<Selection> = decode(&selection)?;
+    let execution = catalog.execution(incarnation)?;
+    let old = crate::pivots::captured_heads(catalog, &execution, operation, token)?;
+    let expected: BTreeSet<_> = selection
+        .iter()
+        .filter(|disk| !disk.slot.read_only)
+        .map(|disk| (&disk.slot.volume_id, &disk.top))
+        .collect();
+    if old
+        .iter()
+        .map(|head| (&head.volume_id, &head.head_resource_id))
+        .collect::<BTreeSet<_>>()
+        != expected
+    {
+        return Err(fenced(
+            "the captured writer set differs from the backup selection",
+        ));
+    }
+    for disk in &selection {
+        let closure = catalog.block_closure(&disk.top)?;
+        if closure[0].spec.mutable() || closure[0].backing_identity != disk.backing_identity {
+            return Err(fenced(
+                "the captured disk is not the original sealed generation",
+            ));
+        }
+    }
+    let tx = catalog.db.transaction()?;
+    for disk in &selection {
+        tx.execute(
+            "INSERT OR IGNORE INTO root_refs VALUES('fork_capture',?,?,'active',1,?)",
+            params![operation, disk.top, operation],
+        )?;
+    }
+    tx.execute("UPDATE managed_fork_batches SET stage='source_return',error=NULL WHERE operation_id=? AND stage='exporting'",
+        [operation])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn publish_live(
+    catalog: &mut Catalog,
+    objects: &File,
+    attempt: &Attempt<'_>,
+    selection: &[Selection],
+) -> Result<Value> {
+    let (_, bundle, expected) = attempt.scope.scope()?;
+    let operation = attempt.native.operation()?.0;
+    let mut disks = Vec::with_capacity(selection.len());
+    for disk in selection {
+        let closure = catalog.block_closure(&disk.top)?;
+        if closure[0].spec.mutable() {
+            return Err(fenced("the disk backup generation is no longer sealed"));
+        }
+        let layers = closure
+            .iter()
+            .map(|layer| layer_digest(objects, layer))
+            .collect::<Result<Vec<_>>>()?;
+        disks.push(SavedDisk {
+            slot: disk.slot.clone(),
+            layers,
+        });
+    }
+    let mut receipt = attempt.receipt("ready");
+    receipt["disks"] = json!(
+        disks
+            .iter()
+            .map(SavedDisk::receipt)
+            .collect::<Result<Vec<_>>>()?
+    );
+    let tx = catalog.db.transaction()?;
+    tx.execute(
+        "INSERT INTO disk_backups VALUES(?,?,?,?,?,?,?,0)",
+        params![
+            attempt.input.backup_id,
+            bundle,
+            expected.instance_id,
+            expected.execution_epoch,
+            attempt.input.owner_epoch,
+            attempt.input.binding_generation,
+            json!(disks).to_string()
+        ],
+    )?;
+    for disk in &disks {
+        tx.execute(
+            "INSERT OR IGNORE INTO root_refs VALUES('disk_backup',?,?,'active',1,?)",
+            params![attempt.input.backup_id, disk.generation()?, operation],
+        )?;
+    }
+    tx.execute(
+        "UPDATE disk_backup_attempts SET receipt_json=? WHERE attempt_id=?",
+        params![receipt.to_string(), attempt.input.attempt_id],
+    )?;
+    crate::managed_fork::drop_capture_pins(&tx, operation)?;
+    tx.commit()?;
+    Ok(receipt)
 }
 
 fn run(

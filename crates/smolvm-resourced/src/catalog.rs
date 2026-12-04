@@ -643,7 +643,7 @@ impl Catalog {
                    AND f.resource_id IS NULL AND k.capture_id=b.capture_id AND k.operation_id=o.operation_id
                    AND k.source_incarnation=e.incarnation_id AND k.source_epoch=e.execution_epoch
                    AND k.source_session=b.session AND k.host_boot_id=e.host_boot_id
-                 WHERE o.kind IN ('independent_fork','fork_batch') AND o.phase='NEW'
+                 WHERE o.kind IN ('independent_fork','fork_batch','disk_backup_live') AND o.phase='NEW'
                    AND o.route_id=e.route_id AND o.bundle_digest=e.bundle_digest AND o.instance_id=e.instance_id
                    AND o.expected_incarnation_id=e.incarnation_id AND o.expected_execution_epoch=e.execution_epoch
                    AND ((e.host_boot_id=(SELECT host_boot_id FROM worker_state) AND e.phase='registered' AND n.incarnation_id IS NOT NULL)
@@ -933,7 +933,7 @@ impl Catalog {
                 "the Worker owns the managed CPU limit outcome",
             ));
         }
-        if matches!(operation.kind.as_str(), "independent_fork" | "fork_batch" | "vm_snapshot" | "hibernate" | "vm_rollback") {
+        if matches!(operation.kind.as_str(), "independent_fork" | "fork_batch" | "vm_snapshot" | "hibernate" | "vm_rollback" | crate::disk_backup::LIVE_KIND) {
             return Err(conflict(
                 "E_OPERATION_HAS_EFFECTS",
                 "a managed fork is owned by the capture actor",
