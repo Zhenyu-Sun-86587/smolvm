@@ -1489,10 +1489,21 @@ impl Worker {
                 let operation = self.catalog.operation(&execution.last_operation_id)?;
                 let (network_id, dns_name) = self.catalog.tap_network_metadata(lease)?;
                 let policy = crate::network_memberships::lookup(&self.catalog.db, &execution.instance_id)?;
+                let machine_dns_name = crate::network_dns::machine_name(&self.catalog.db, &execution.instance_id, &execution.incarnation_id)?;
                 Ok(
                     json!({"lease": lease, "request_digest": operation.request_digest, "network_id": network_id, "dns_name": dns_name,
-                        "policy_revision": policy.policy_revision, "isolated": policy.isolated}),
+                        "policy_revision": policy.policy_revision, "isolated": policy.isolated, "machine_dns_name":machine_dns_name}),
                 )
+            }
+            "SetPrivateMachineDNS" => {
+                let execution = self.scoped_execution(request)?;
+                self.verify_live_execution(&execution)?;
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PrivateMachineDNS { name: String }
+                let input: PrivateMachineDNS = request.payload()?;
+                crate::network_dns::set_machine_name(&self.catalog.db, &execution.instance_id, &input.name)?;
+                Ok(json!({"machine_dns_name":input.name}))
             }
             "FenceNetworkAttachment" => {
                 self.network.fence(&self.catalog, request)?;

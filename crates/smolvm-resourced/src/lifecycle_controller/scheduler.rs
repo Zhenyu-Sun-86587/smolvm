@@ -291,10 +291,14 @@ pub(super) fn status(c: &Catalog, expected: &Expected) -> Result<Value> {
         let rows=query.query_map(params![expected.instance_id,expected.incarnation_id],|r|Ok((r.get::<_,String>(0)?,json!({"session":r.get::<_,String>(1)?,"seq":r.get::<_,i64>(2)?,"fresh":r.get::<_,i64>(3)?>=now}))))?.collect::<rusqlite::Result<BTreeMap<_,_>>>()?;
         rows
     };
+    let machine_dns_name = expected.incarnation_id.as_deref().map(|incarnation| {
+        crate::network_dns::machine_name(&c.db, &expected.instance_id, incarnation)
+    }).transpose()?.flatten();
     Ok(
         json!({"host_boot_id":boot,"collectors":collectors,"instance_id":expected.instance_id,"incarnation_id":expected.incarnation_id,"execution_epoch":expected.execution_epoch,
         "binding_revision":protections::revision(expected)?,"power":o.power,"statepoint":m.saved(&c.db)?,"applied_revision":m.rev,"effective_policy":m.policy,"activity_seq":m.seq,
-        "first_launch_supported":true,"raw_standby_wake_supported":true,"collector_generation":generation,
+        "first_launch_supported":true,"raw_standby_wake_supported":true,"private_machine_dns_supported":true,
+        "machine_dns_name":machine_dns_name,"collector_generation":generation,
         "blockers":o.blockers,"controlled_suspended":o.gate.is_some() && o.gate==m.freeze_session && m.freeze==Some(m.seq),"idle_ms":m.idle.map(|v|now.saturating_sub(v)),
         "stop_reason":pressure_stop_reason(&c.db, &m.expected)?,
         "last_decision":decision,"next_action":next,"pressure":pressure.map(|(held,raw)|json!({"admission_throttled":held,"sample":serde_json::from_str::<Value>(&raw).ok(),"last_balloon":balloon}))}),

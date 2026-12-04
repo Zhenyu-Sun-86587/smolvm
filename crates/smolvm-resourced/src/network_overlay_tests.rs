@@ -611,6 +611,7 @@ fn overlay_commit_requires_real_source_tap_fence_and_withdrawal() {
         isolated: false,
         private_ipv4: transfer.private_ipv4,
         dns_name: "moving.private".into(),
+        machine_dns_name: None,
     };
     let apply = |revision, routes| Apply {
         route_domain_id: "domain".into(),
@@ -772,12 +773,15 @@ fn overlay_proof_state_tracks_exact_attachment_and_broker() {
     catalog.db.execute_batch("INSERT INTO network_memberships(instance_id,policy_revision,networks) VALUES ('instance',2,'[\"blue\"]');").unwrap();
     let relabelled = digest();
     assert_ne!(relabelled, revised);
+    crate::network_dns::set_machine_name(&catalog.db, "instance", "new-name.machine.private").unwrap();
+    let renamed = digest();
+    assert_ne!(renamed, relabelled);
     // Overlay publication itself is not an attachment change.
     catalog.db.execute(
         "INSERT INTO network_overlay_revisions VALUES ('domain',1,?)",
         ["1".repeat(64)],
     ).unwrap();
-    assert_eq!(relabelled, digest());
+    assert_eq!(renamed, digest());
     catalog.db.execute_batch("DELETE FROM initial_network_activations;").unwrap();
     assert_eq!(empty, digest());
     drop(catalog);

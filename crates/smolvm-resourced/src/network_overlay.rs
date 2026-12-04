@@ -85,6 +85,8 @@ pub(crate) struct Route {
     isolated: bool,
     pub(crate) private_ipv4: Ipv4Addr,
     dns_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_dns_name: Option<String>,
 }
 
 impl Route {
@@ -253,6 +255,7 @@ impl Overlay {
             "worker_id": settings.worker_id,
             "attachment_state_digest": attachment_state_digest,
             "isolated_membership": true,
+            "machine_dns_names": true,
             "network_id": settings.network_id,
             "route_domain_id": settings.route_domain_id,
             "cidr": settings.cidr,
@@ -506,6 +509,7 @@ impl Overlay {
             .collect();
         let mut pairs = Vec::new();
         let mut answers = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
         for (source, source_membership, source_generation) in &local {
             for (target, target_membership, target_generation) in &remote {
                 if source_membership.overlaps(target_membership) {
@@ -517,9 +521,15 @@ impl Overlay {
                         (source.private_ipv4, target.dns_name.clone()),
                         target.private_ipv4,
                     );
+                    if let Some(name) = &target.machine_dns_name {
+                        aliases.entry((source.private_ipv4, name.clone()))
+                            .and_modify(|value| *value = None)
+                            .or_insert(Some(target.private_ipv4));
+                    }
                 }
             }
         }
+        answers.extend(aliases.into_iter().filter_map(|(key, address)| address.map(|value| (key, value))));
         if local.is_empty() {
             // A snapshot may arrive before any local Guest becomes eligible.
             return self.revoke();
@@ -598,7 +608,8 @@ fn attachment_state_digest(
         };
         let operation = catalog.operation(&execution.last_operation_id)?;
         let policy = network_memberships::lookup(&catalog.db, &execution.instance_id)?;
-        let row = json!([lease, metadata, operation.request_digest, policy]);
+        let machine_name = crate::network_dns::machine_name(&catalog.db, &execution.instance_id, &execution.incarnation_id)?;
+        let row = json!([lease, metadata, operation.request_digest, policy, machine_name]);
         digest.update(row.to_string().as_bytes());
     }
     Ok(format!("sha256:{:x}", digest.finalize()))
@@ -625,6 +636,8 @@ fn route_is_published(catalog: &Catalog, domain: &str, route: &Route) -> Result<
     }
     let reservation = catalog.tap_network_reservation(&lease)?;
     if reservation.dns_name.as_deref() != Some(route.dns_name.as_str())
+        || (route.machine_dns_name.is_some()
+            && crate::network_dns::machine_name(&catalog.db, &lease.instance_id, &route.incarnation_id)? != route.machine_dns_name)
         || network_memberships::lookup(&catalog.db, &route.instance_id)? != route.membership()
     {
         return Ok(false);
@@ -774,6 +787,9 @@ impl Config {
                 || !route.membership().valid()
                 || !(self.first..=self.last).contains(&u32::from(route.private_ipv4))
                 || !crate::network_dns::valid_name(&route.dns_name)
+                || route.machine_dns_name.as_ref().is_some_and(|name| {
+                    !crate::network_dns::valid_name(name) || !name.ends_with(".machine.private")
+                })
                 || !machines.insert(&route.machine_id)
                 || !addresses.insert(route.private_ipv4)
                 || !names.insert(&route.dns_name)

@@ -464,6 +464,7 @@ impl Catalog {
         tx.execute_batch(crate::memory_options::SCHEMA)?;
         tx.execute_batch(crate::bundle_upgrade::SCHEMA)?;
         tx.execute_batch(include_str!("schema_network_memberships.sql"))?;
+        tx.execute_batch(include_str!("schema_machine_dns_aliases.sql"))?;
         if version < 45 {
             let has_isolated: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('network_memberships') WHERE name='isolated')",
