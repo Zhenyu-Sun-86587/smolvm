@@ -68,7 +68,7 @@ pub(crate) struct Allocation {
     pub(crate) last: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Route {
     pub(crate) machine_id: String,
@@ -92,7 +92,12 @@ pub(crate) struct Route {
 impl Route {
     fn fingerprint(&self) -> u64 {
         let mut hash = DefaultHasher::new();
-        self.hash(&mut hash);
+        // Publishing a new DNS name does not change existing packet flows.
+        (
+            &self.machine_id, &self.worker_id, self.owner_epoch, &self.instance_id,
+            &self.incarnation_id, self.execution_epoch, &self.attachment_id, self.attachment_revision,
+            self.policy_revision, &self.networks, self.isolated, self.private_ipv4,
+        ).hash(&mut hash);
         hash.finish()
     }
 
@@ -103,6 +108,33 @@ impl Route {
             isolated: self.isolated,
         }
     }
+}
+
+type RouteProof<'a> = (&'a Route, Membership, u64);
+
+fn authorized_routes(
+    local: &[RouteProof<'_>],
+    remote: &[RouteProof<'_>],
+) -> (Vec<(Pair, Generations)>, BTreeMap<(Ipv4Addr, String), Ipv4Addr>) {
+    let mut pairs = Vec::new();
+    let mut answers = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    for (source, source_membership, source_generation) in local {
+        for (target, target_membership, target_generation) in remote {
+            if !source_membership.overlaps(target_membership) {
+                continue;
+            }
+            pairs.push(((source.private_ipv4, target.private_ipv4), (*source_generation, *target_generation)));
+            answers.insert((source.private_ipv4, target.dns_name.clone()), target.private_ipv4);
+            if let Some(name) = &target.machine_dns_name {
+                aliases.entry((source.private_ipv4, name.clone()))
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(target.private_ipv4));
+            }
+        }
+    }
+    answers.extend(aliases.into_iter().filter_map(|(key, address)| address.map(|value| (key, value))));
+    (pairs, answers)
 }
 
 struct Snapshot {
@@ -507,33 +539,11 @@ impl Overlay {
             .iter()
             .map(|(route, _, _)| (route.worker_id.clone(), route.private_ipv4))
             .collect();
-        let mut pairs = Vec::new();
-        let mut answers = BTreeMap::new();
-        let mut aliases = BTreeMap::new();
-        for (source, source_membership, source_generation) in &local {
-            for (target, target_membership, target_generation) in &remote {
-                if source_membership.overlaps(target_membership) {
-                    pairs.push((
-                        (source.private_ipv4, target.private_ipv4),
-                        (*source_generation, *target_generation),
-                    ));
-                    answers.insert(
-                        (source.private_ipv4, target.dns_name.clone()),
-                        target.private_ipv4,
-                    );
-                    if let Some(name) = &target.machine_dns_name {
-                        aliases.entry((source.private_ipv4, name.clone()))
-                            .and_modify(|value| *value = None)
-                            .or_insert(Some(target.private_ipv4));
-                    }
-                }
-            }
-        }
-        answers.extend(aliases.into_iter().filter_map(|(key, address)| address.map(|value| (key, value))));
         if local.is_empty() {
             // A snapshot may arrive before any local Guest becomes eligible.
             return self.revoke();
         }
+        let (pairs, answers) = authorized_routes(&local, &remote);
         let result = (|| {
             let link = match &mut self.link {
                 Some(link) => link,
@@ -636,8 +646,6 @@ fn route_is_published(catalog: &Catalog, domain: &str, route: &Route) -> Result<
     }
     let reservation = catalog.tap_network_reservation(&lease)?;
     if reservation.dns_name.as_deref() != Some(route.dns_name.as_str())
-        || (route.machine_dns_name.is_some()
-            && crate::network_dns::machine_name(&catalog.db, &lease.instance_id, &route.incarnation_id)? != route.machine_dns_name)
         || network_memberships::lookup(&catalog.db, &route.instance_id)? != route.membership()
     {
         return Ok(false);

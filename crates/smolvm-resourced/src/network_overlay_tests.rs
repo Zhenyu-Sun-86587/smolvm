@@ -134,6 +134,53 @@ fn dns_query(peer: &UdpSocket, gateway: Ipv4Addr, name: &str) -> (u8, Vec<IpAddr
     )
 }
 
+fn private_route(worker: &str, machine: &str, address: Ipv4Addr, network: &str) -> Route {
+    Route {
+        machine_id: machine.into(),
+        worker_id: worker.into(),
+        owner_epoch: 1,
+        instance_id: format!("instance-{machine}"),
+        incarnation_id: format!("execution-{machine}"),
+        execution_epoch: 1,
+        attachment_id: format!("attachment-{machine}"),
+        attachment_revision: 1,
+        policy_revision: 2,
+        networks: vec![network.into()],
+        isolated: true,
+        private_ipv4: address,
+        dns_name: format!("{machine}.private"),
+        machine_dns_name: Some(format!("{machine}.machine.private")),
+    }
+}
+
+fn route_proof(route: &Route) -> RouteProof<'_> {
+    (route, route.membership(), route.fingerprint())
+}
+
+#[test]
+fn named_overlay_routes_follow_membership_and_current_address() {
+    let a = "10.88.0.2".parse().unwrap();
+    let b = "10.88.0.130".parse().unwrap();
+    let next = "10.88.0.140".parse().unwrap();
+    let source = private_route("worker-a", "a", a, "team");
+    let mut target = private_route("worker-b", "b", b, "other");
+    let build = |route: &Route| authorized_routes(&[route_proof(&source)], &[route_proof(route)]);
+    let (pairs, names) = build(&target);
+    assert!(pairs.is_empty() && names.is_empty());
+    target.networks[0] = "team".into();
+    let (previous_flows, names) = build(&target);
+    assert_eq!(names.get(&(a, "b.machine.private".into())), Some(&b));
+    target.machine_dns_name = Some("renamed.machine.private".into());
+    let (flows, names) = build(&target);
+    assert_eq!(flows, previous_flows);
+    assert!(!names.contains_key(&(a, "b.machine.private".into())));
+    assert_eq!(names.get(&(a, "renamed.machine.private".into())), Some(&b));
+    target.private_ipv4 = next;
+    let (flows, names) = build(&target);
+    assert_ne!(flows, previous_flows);
+    assert_eq!(names.get(&(a, "renamed.machine.private".into())), Some(&next));
+}
+
 #[test]
 #[ignore = "requires isolated Linux Worker namespaces with iproute2, nft and WireGuard"]
 fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
@@ -196,21 +243,15 @@ fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
     let a_remote = vec![("worker-b".to_owned(), b)];
     let b_remote = vec![("worker-a".to_owned(), a)];
     let deadline = || Instant::now() + Duration::from_secs(12);
+    let source = private_route("worker-a", "a", a, "team");
+    let mut target = private_route("worker-b", "b", b, "team");
+    let (right_pairs, answers) = authorized_routes(&[route_proof(&source)], &[route_proof(&target)]);
+    let (left_pairs, _) = authorized_routes(&[route_proof(&target)], &[route_proof(&source)]);
     a_link
-        .apply(
-            &a_config,
-            a_remote.clone(),
-            vec![((a, b), (1, 2))],
-            deadline(),
-        )
+        .apply(&a_config, a_remote.clone(), right_pairs.clone(), deadline())
         .unwrap();
     b_link
-        .apply(
-            &b_config,
-            b_remote.clone(),
-            vec![((b, a), (2, 1))],
-            deadline(),
-        )
+        .apply(&b_config, b_remote.clone(), left_pairs.clone(), deadline())
         .unwrap();
 
     let udp_client = inside(guest_a.as_fd(), || UdpSocket::bind((a, 0)).unwrap());
@@ -229,13 +270,14 @@ fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
     let dns = DnsView::default();
     dns.replace(Some(DnsEntries {
         deadline: deadline(),
-        answers: BTreeMap::from([((a, "b.private".to_owned()), b)]),
+        answers,
     }));
     router_a.ensure_dns(&db, "managed", dns.clone()).unwrap();
     assert_eq!(
         dns_query(&udp_client, gateway, "b.private"),
         (0, vec![IpAddr::V4(b)])
     );
+    assert_eq!(dns_query(&udp_client, gateway, "b.machine.private"), (0, vec![IpAddr::V4(b)]));
 
     let listener = inside(guest_b.as_fd(), || TcpListener::bind((b, 0)).unwrap());
     let service = listener.local_addr().unwrap();
@@ -262,15 +304,28 @@ fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
     let count = udp_client.recv(&mut packet).unwrap();
     assert_eq!(&packet[..count], b"return datagram");
 
-    dns.replace(None);
+    target.machine_dns_name = Some("new-b.machine.private".into());
+    let (renamed_pairs, answers) = authorized_routes(&[route_proof(&source)], &[route_proof(&target)]);
+    assert_eq!(renamed_pairs, right_pairs);
+    a_link.apply(&a_config, a_remote.clone(), renamed_pairs, deadline()).unwrap();
+    dns.replace(Some(DnsEntries { deadline: deadline(), answers }));
+    assert_eq!(dns_query(&udp_client, gateway, "b.machine.private"), (3, Vec::new()));
+    assert_eq!(dns_query(&udp_client, gateway, "new-b.machine.private"), (0, vec![IpAddr::V4(b)]));
+    client.write_all(b"C").unwrap();
+    backend.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"C");
+
+    target.networks[0] = "other".into();
+    let (denied_pairs, answers) = authorized_routes(&[route_proof(&source)], &[route_proof(&target)]);
+    dns.replace(Some(DnsEntries { deadline: deadline(), answers }));
     a_link
-        .apply(&a_config, a_remote.clone(), vec![], deadline())
+        .apply(&a_config, a_remote.clone(), denied_pairs, deadline())
         .unwrap();
     b_link
         .apply(&b_config, b_remote.clone(), vec![], deadline())
         .unwrap();
     assert_eq!(
-        dns_query(&udp_client, gateway, "b.private"),
+        dns_query(&udp_client, gateway, "new-b.machine.private"),
         (3, Vec::new())
     );
     client.write_all(b"N").unwrap();
@@ -285,15 +340,10 @@ fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
     assert!(udp_server.recv_from(&mut packet).is_err());
 
     a_link
-        .apply(
-            &a_config,
-            a_remote.clone(),
-            vec![((a, b), (1, 2))],
-            deadline(),
-        )
+        .apply(&a_config, a_remote.clone(), right_pairs, deadline())
         .unwrap();
     b_link
-        .apply(&b_config, b_remote, vec![((b, a), (2, 1))], deadline())
+        .apply(&b_config, b_remote, left_pairs, deadline())
         .unwrap();
     stale_client.write_all(b"X").unwrap();
     stale_client
