@@ -8,7 +8,7 @@ use super::{Input, fenced, ram::{Cut, Round}, source_plan, state};
 use crate::ipc::{Fault, Request, Result, sha256_digest, valid_digest, valid_id};
 use crate::native_control::{Endpoint as NativeEndpoint, VmmPrecopyRegion};
 use crate::statepoint_capture::PrecopyFinal;
-use crate::statepoint_store::{self, DiskStamp, Region};
+use crate::statepoint_store::{self, DiskStamp, Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smolvm_checkpoint::store::{self as checkpoint_store, CHUNK_SIZE};
@@ -54,7 +54,7 @@ struct ActiveSourcePrecopy {
     execution_epoch: i64,
     session: u32,
     hold_token: String,
-    regions: Vec<Region>,
+    regions: Vec<VmmPrecopyRegion>,
     total_ram_bytes: u64,
     total_chunks: usize,
     round: u32,
@@ -88,21 +88,27 @@ impl SourcePrecopyState {
     pub(crate) fn take_verified_for_capture(
         &mut self,
         migration_id: &str,
-        incarnation_id: &str,
-        execution_epoch: i64,
+        point: &Point,
         acknowledged: u32,
         final_delta: Option<&PrecopyFinal>,
-        point_regions: &[Region],
     ) -> Option<Cut> {
         let active = self.active.take()?;
         let delta = final_delta?;
-        if acknowledged == 0 || active.round != acknowledged || delta.epoch != acknowledged.checked_add(1)?
-            || !delta.coverage_verified || delta.taint_reason.is_some() || !delta.manual_protect
-            || active.migration_id != migration_id || active.incarnation_id != incarnation_id || active.execution_epoch != execution_epoch
-            || active.session != delta.session || active.hold_token != delta.hold_token
-            || active.total_ram_bytes != delta.total_ram_bytes || active.regions != point_regions
+        if acknowledged == 0
+            || active.round != acknowledged
+            || delta.epoch != acknowledged.checked_add(1)?
+            || !delta.coverage_verified
+            || delta.taint_reason.is_some()
+            || !delta.manual_protect
+            || active.migration_id != migration_id
+            || active.incarnation_id != point.incarnation_id
+            || active.execution_epoch != point.execution_epoch
+            || active.session != delta.session
+            || active.hold_token != delta.hold_token
+            || active.total_ram_bytes != delta.total_ram_bytes
+            || active.regions != delta.regions
             || !delta.regions.iter().map(|region| (region.gpa, region.length))
-                .eq(point_regions.iter().map(|region| (region.gpa, region.length)))
+                .eq(point.regions.iter().map(|region| (region.gpa, region.length)))
         {
             return None;
         }
@@ -111,7 +117,7 @@ impl SourcePrecopyState {
             base: Some(Round { session: active.session, hold_token: active.hold_token, round: acknowledged }),
             ranges: delta.page_ranges.clone(),
         };
-        cut.validate(active.total_ram_bytes).ok()?;
+        cut.validate(point.memory_bytes().ok()?).ok()?;
         Some(cut)
     }
 }
@@ -426,15 +432,6 @@ fn random_hold_token() -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
-fn convert_regions(raw: &[VmmPrecopyRegion]) -> Vec<Region> {
-    raw.iter()
-        .map(|r| Region {
-            gpa: r.gpa,
-            length: r.length,
-        })
-        .collect()
-}
-
 fn compress_round_chunks(
     chunk_indices: &[usize],
     payload: &[u8],
@@ -587,7 +584,10 @@ impl crate::worker::Worker {
             let session_id = 1u32;
             let hold_token = random_hold_token()?;
             let started = endpoint.precopy_start(session_id, &hold_token)?;
-            let regions = convert_regions(&started.regions);
+            if !started.manual_protect || started.page_size as u64 != super::ram::PAGE_BYTES {
+                let _ = endpoint.precopy_abort(Some((session_id, &hold_token)));
+                return Err(precopy_unavailable("source did not arm 4 KiB manual dirty protection"));
+            }
             self.statepoints.precopy.active = Some(ActiveSourcePrecopy {
                 migration_id: ticket.id.clone(),
                 ticket_digest: input.migration.ticket_digest.clone(),
@@ -595,39 +595,27 @@ impl crate::worker::Worker {
                 execution_epoch: execution.execution_epoch,
                 session: session_id,
                 hold_token,
-                regions,
+                regions: started.regions,
                 total_ram_bytes: started.total_ram_bytes,
                 total_chunks: started.total_chunks,
                 round: 0,
             });
         }
 
-        let (session_id, hold_token, total_ram_bytes, total_chunks) = {
-            let active = self
-                .statepoints
-                .precopy
-                .active
-                .as_ref()
-                .ok_or_else(|| fenced("no active source precopy session"))?;
-            if active.migration_id != ticket.id
-                || active.ticket_digest != input.migration.ticket_digest
-                || active.incarnation_id != execution.incarnation_id
-                || active.execution_epoch != execution.execution_epoch
-                || input.round != active.round + 1
-            {
-                return Err(fenced("source precopy round or execution epoch mismatch"));
-            }
-            (
-                active.session,
-                active.hold_token.clone(),
-                active.total_ram_bytes,
-                active.total_chunks,
-            )
-        };
+        let active = self.statepoints.precopy.active.as_mut()
+            .ok_or_else(|| fenced("no active source precopy session"))?;
+        if active.migration_id != ticket.id
+            || active.ticket_digest != input.migration.ticket_digest
+            || active.incarnation_id != execution.incarnation_id
+            || active.execution_epoch != execution.execution_epoch
+            || active.round.checked_add(1) != Some(input.round)
+        {
+            return Err(fenced("source precopy round or execution epoch mismatch"));
+        }
 
         let (vmm_hdr, raw_payload) = match endpoint.precopy_read_round(
-            session_id,
-            &hold_token,
+            active.session,
+            &active.hold_token,
             input.round,
             max_bytes,
         ) {
@@ -638,18 +626,29 @@ impl crate::worker::Worker {
             }
         };
 
+        if !vmm_hdr.manual_protect
+            || vmm_hdr.chunk_size != CHUNK_SIZE
+            || vmm_hdr.total_ram_bytes != active.total_ram_bytes
+            || vmm_hdr.total_chunks != active.total_chunks
+            || vmm_hdr.regions != active.regions
+            || !vmm_hdr.tainted && vmm_hdr.taint_reason.is_some()
+        {
+            self.abort_source_precopy_if_any(Some(&ticket.id));
+            return Err(precopy_unavailable("source dirty protection or RAM geometry changed during precopy"));
+        }
+
         let mut header = PrecopyStreamHeader {
             protocol: "MigrationPrecopyStream/1".into(),
             migration_id: ticket.id.clone(),
             ticket_digest: input.migration.ticket_digest.clone(),
             round: input.round,
-            session: session_id,
-            hold_token,
+            session: active.session,
+            hold_token: active.hold_token.clone(),
             manual_protect: vmm_hdr.manual_protect,
             tainted: vmm_hdr.tainted,
             taint_reason: vmm_hdr.taint_reason,
-            total_ram_bytes,
-            total_chunks,
+            total_ram_bytes: active.total_ram_bytes,
+            total_chunks: active.total_chunks,
             kvm_dirty_pages: vmm_hdr.kvm_dirty_pages,
             userspace_dirty_pages: vmm_hdr.userspace_dirty_pages,
             combined_dirty_pages: vmm_hdr.combined_dirty_pages,
@@ -677,12 +676,11 @@ impl crate::worker::Worker {
         let compressed_items = compress_round_chunks(
             &vmm_hdr.data_chunks,
             &raw_payload,
-            total_ram_bytes,
+            active.total_ram_bytes,
         )
         .map_err(|e| Fault::new("E_HOST_IO", e.to_string()))?;
         let compress_us = compress_start.elapsed().as_micros() as u64;
 
-        let active = self.statepoints.precopy.active.as_mut().unwrap();
         header.zero_indices = vmm_hdr.zero_chunks.clone();
         let mut wire_chunks: Vec<PrecopyStreamChunk> = Vec::new();
         let mut wire_payloads = Vec::new();
@@ -891,6 +889,105 @@ impl crate::worker::Worker {
 mod tests {
     use super::*;
     use std::fs::File;
+
+    #[test]
+    fn kernel_cow_held_capture_requires_the_exact_acknowledged_epoch_and_layout() {
+        use crate::catalog::Execution;
+        use crate::statepoint_capture::{acquire_kernel, Export, Purpose};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        // KernelCowHeld/1 and PRECOPY_START use different region field names.
+        // The dirty pages are in packed order across a hole in the GPA layout.
+        let active = ActiveSourcePrecopy {
+            migration_id: "migration".into(), ticket_digest: sha256_digest(b"ticket"),
+            incarnation_id: "source".into(), execution_epoch: 5, session: 1,
+            hold_token: "a".repeat(32), round: 2, total_ram_bytes: 16384, total_chunks: 1,
+            regions: vec![
+                VmmPrecopyRegion { gpa: 0, length: 8192 },
+                VmmPrecopyRegion { gpa: 0x100000, length: 8192 },
+            ],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vmm.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let endpoint = NativeEndpoint::test_current_process(path);
+        let export = Export {
+            capture_id: "capture".into(), representation_id: "image".into(),
+            purpose: Purpose::Hibernate, session: 7, hold_token: "b".repeat(32),
+        };
+        let gate = json!({"devices":[{"ParkedGuestGate":{
+            "anchor":vec![1; 16], "helper":vec![2; 32], "writer_hold_token":export.hold_token,
+        }}]}).to_string();
+        let mut checkpoint = Vec::new();
+        for n in [0u32, 1, 0, gate.len() as u32] {
+            checkpoint.extend(n.to_le_bytes());
+        }
+        checkpoint.extend(gate.bytes());
+        let header = json!({
+            "protocol":"KernelCowHeld/1", "session":export.session, "hold_token":export.hold_token,
+            "checkpoint_bytes":checkpoint.len(), "regions":[
+                {"guest_start":0, "size":8192}, {"guest_start":1048576, "size":8192}
+            ],
+            "devices":[{"device_id":"net","virtio_type":1,"mmio_address":1,"irq":1,
+                "offered_features":0,"negotiated_features":0}],
+            "precopy_final":{
+                "session":active.session, "hold_token":active.hold_token, "epoch":3,
+                "coverage_verified":true, "manual_protect":true, "regions":active.regions,
+                "total_ram_bytes":16384, "page_ranges":[[4096,4096],[12288,4096]],
+                "kvm_dirty_pages":1, "userspace_dirty_pages":1, "combined_dirty_pages":2,
+                "repeated_dirty_pages":0, "harvest_us":5
+            },
+        });
+        let capture = thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut command = String::new();
+                BufReader::new(&stream).read_line(&mut command).unwrap();
+                assert_eq!(command, format!("CAPTURE_KERNEL_EXPORT 7 {}\n", export.hold_token));
+                writeln!(stream, "OK {header}").unwrap();
+                stream.write_all(&checkpoint).unwrap();
+            });
+            acquire_kernel(&endpoint, &export).unwrap()
+        });
+        let source = Execution {
+            incarnation_id: "source".into(), execution_epoch: 5, route_id: "route".into(),
+            instance_id: "instance".into(), bundle_digest: sha256_digest(b"bundle"),
+            host_boot_id: "boot".into(), pid: 1, pid_start_time: 1, uid: 1,
+            phase: "registered".into(), last_operation_id: "op".into(),
+        };
+        let point = Point::new_kernel(&source, &export, &capture, sha256_digest(b"layout"), vec![]);
+        let delta = capture.precopy_final.unwrap();
+        let verify = |ack, proof: Option<&PrecopyFinal>, point: &Point| {
+            let mut state = SourcePrecopyState { active: Some(active.clone()) };
+            let cut = state.take_verified_for_capture("migration", point, ack, proof);
+            assert!(state.active.is_none());
+            cut
+        };
+        let cut = verify(2, Some(&delta), &point).unwrap();
+        assert_eq!(cut.base, Some(Round { session: 1, hold_token: active.hold_token.clone(), round: 2 }));
+        assert_eq!(cut.ranges, [[4096, 4096], [12288, 4096]]);
+        assert!(!cut.send_full(false));
+        assert!(cut.send_full(true));
+        assert!(verify(2, None, &point).is_none());
+        assert!(verify(1, Some(&delta), &point).is_none());
+
+        for change in [
+            (|d: &mut PrecopyFinal| d.session += 1) as fn(&mut PrecopyFinal),
+            |d| d.hold_token = "c".repeat(32), |d| d.epoch += 1,
+            |d| d.manual_protect = false, |d| d.coverage_verified = false,
+            |d| d.taint_reason = Some("untracked write".into()),
+            |d| d.regions.swap(0, 1), |d| d.regions[1].length -= 4096,
+            |d| d.total_ram_bytes += 4096, |d| d.page_ranges[0][0] = 3,
+        ] {
+            let mut bad = delta.clone();
+            change(&mut bad);
+            assert!(verify(2, Some(&bad), &point).is_none());
+        }
+        let mut other_point = point.clone();
+        other_point.regions[1].gpa += 4096;
+        assert!(verify(2, Some(&delta), &other_point).is_none());
+    }
 
     #[test]
     fn target_precopy_installs_verified_bytes_and_rejects_backing_tampering() {

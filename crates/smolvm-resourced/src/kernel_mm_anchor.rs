@@ -773,19 +773,58 @@ impl Read for RamReader {
     }
 }
 
-pub(crate) fn open_export(
+fn export_stream(
     c: &Catalog,
     operation: &str,
     capture: &str,
-) -> Result<(Receipt, RamReader)> {
+    command: u8,
+) -> Result<(Receipt, UnixStream)> {
     let record = pinned(c, operation, capture)?;
     let pidfd = stopped_or_live(c, &record)?;
-    let stream = connect(c, &record, &pidfd, b'R')?;
+    let stream = connect(c, &record, &pidfd, command)?;
     stream
         .set_read_timeout(Some(Duration::from_secs(90)))
         .map_err(unavailable)?;
-    let remaining = packed_size(&record.receipt.regions).map_err(Fault::invalid)?;
-    Ok((record.receipt, RamReader { stream, remaining }))
+    Ok((record.receipt, stream))
+}
+
+pub(crate) fn open_export(
+    c: &Catalog, operation: &str, capture: &str,
+) -> Result<(Receipt, RamReader)> {
+    let (receipt, stream) = export_stream(c, operation, capture, b'R')?;
+    let remaining = packed_size(&receipt.regions).map_err(Fault::invalid)?;
+    Ok((receipt, RamReader { stream, remaining }))
+}
+
+pub(crate) fn open_migration_export(
+    c: &Catalog, operation: &str, capture: &str, full: bool,
+) -> Result<(Receipt, crate::machine_migration::ram::ReadRam)> {
+    if full {
+        let (receipt, mut reader) = open_export(c, operation, capture)?;
+        let mut written = 0;
+        return Ok((receipt, Box::new(move |offset, bytes| {
+            if offset != written {
+                return Err(io::Error::other("held kernel CoW full export skipped RAM"));
+            }
+            reader.read_exact(bytes)?;
+            written += bytes.len() as u64;
+            Ok(())
+        })));
+    }
+    let (receipt, mut stream) = export_stream(c, operation, capture, b'D')?;
+    Ok((receipt, Box::new(move |offset, bytes| {
+        let mut request = [0; 16];
+        request[..8].copy_from_slice(&offset.to_be_bytes());
+        request[8..].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+        stream.write_all(&request)?;
+        stream.read_exact(bytes)?;
+        let mut marker = [0];
+        stream.read_exact(&mut marker)?;
+        if marker != *b"+" {
+            return Err(io::Error::other("incomplete kernel CoW range export"));
+        }
+        Ok(())
+    })))
 }
 
 pub(crate) fn require_volatile_export(c: &Catalog, capture: &str) -> Result<()> {

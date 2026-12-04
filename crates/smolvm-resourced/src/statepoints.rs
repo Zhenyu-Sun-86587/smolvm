@@ -274,16 +274,7 @@ impl StatePoints {
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
         let bundle = operation.bundle_digest;
         let commit_id = operation.operation_id;
-        let output = if let Some(cut) = live_cut {
-            let size = point.memory_bytes().map_err(host_io)?;
-            let ram = self.precopy.take_verified_for_capture(
-                &cut.migration_id, &source.incarnation_id, source.execution_epoch, cut.acknowledged,
-                capture.precopy_final.as_ref(), &point.regions,
-            ).unwrap_or_else(|| crate::machine_migration::ram::Cut::full(size));
-            MemoryOutput::Live(cut, ram)
-        } else {
-            MemoryOutput::capture(local)
-        };
+        let output = self.memory_output(local, live_cut, &point, capture.precopy_final.as_ref())?;
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
             statepoint_store::write_capture(
                 &directory, point, bundle, commit_id, &capture.checkpoint,
@@ -296,6 +287,21 @@ impl StatePoints {
         }
         self.exports.insert(export.capture_id, job);
         Ok(record)
+    }
+
+    fn memory_output(
+        &mut self,
+        local: bool,
+        live_cut: Option<crate::backup_closure::LiveCut>,
+        point: &Point,
+        final_delta: Option<&statepoint_capture::PrecopyFinal>,
+    ) -> Result<MemoryOutput> {
+        let Some(cut) = live_cut else { return Ok(MemoryOutput::capture(local)) };
+        let size = point.memory_bytes().map_err(host_io)?;
+        let ram = self.precopy.take_verified_for_capture(
+            &cut.migration_id, point, cut.acknowledged, final_delta,
+        ).unwrap_or_else(|| crate::machine_migration::ram::Cut::full(size));
+        Ok(MemoryOutput::Live(cut, ram))
     }
 
     fn begin_kernel(
@@ -319,10 +325,11 @@ impl StatePoints {
         } else {
             Some(Endpoint::load(&catalog.db, &source.incarnation_id, boot)?)
         };
-        let (record, checkpoint) = if let Some(record) = prior {
+        let (record, checkpoint, precopy_final) = if let Some(record) = prior {
             let checkpoint = catalog.kernel_statepoint_checkpoint(&export.capture_id)?;
             record.point.validate_checkpoint(&checkpoint).map_err(integrity)?;
-            (record, checkpoint)
+            // A replay has only the durable checkpoint, without its online dirty epoch.
+            (record, checkpoint, None)
         } else {
             crate::product_volumes::require_capture_policy(catalog, source, false)?;
             let ep = endpoint.as_ref().ok_or_else(|| Fault::new(
@@ -346,7 +353,7 @@ impl StatePoints {
             )?;
             let point = Point::new_kernel(source, &export, &capture, receipt.layout_digest, disks);
             let record = catalog.start_statepoint(&operation, &export, &point, Some(&capture.checkpoint))?;
-            (record, capture.checkpoint)
+            (record, capture.checkpoint, capture.precopy_final)
         };
 
         crate::activation_catalog::pin_statepoint_tap(
@@ -376,12 +383,7 @@ impl StatePoints {
         let directory = self.directory.clone();
         let point = record.point.clone();
         let mounts = crate::saved_files::mounts(&catalog.db, &operation.operation_id)?;
-        let output = if let Some(cut) = live_cut {
-            let size = point.memory_bytes().map_err(host_io)?;
-            MemoryOutput::Live(cut, crate::machine_migration::ram::Cut::full(size))
-        } else {
-            MemoryOutput::capture(local)
-        };
+        let output = self.memory_output(local, live_cut, &point, precopy_final.as_ref())?;
         let job = Job::spawn("statepoint-export", self.wake.clone(), move || {
             statepoint_store::write_capture(
                 &directory, point, operation.bundle_digest, operation.operation_id,

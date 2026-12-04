@@ -119,7 +119,7 @@ pub(crate) fn open(
         }
         if let Some((cut, readable)) = final_ram {
             let started = std::time::Instant::now();
-            let full = full_ram || cut.base.is_none();
+            let full = cut.send_full(full_ram);
             let (covered, payload) = ram::send(&mut out, &cut, full, readable)?;
             eprintln!(
                 "resourced statepoint precopy_export capture={} format=pages full={full} covered_bytes={covered} payload_bytes={payload} duration_us={} unix_ms={}",

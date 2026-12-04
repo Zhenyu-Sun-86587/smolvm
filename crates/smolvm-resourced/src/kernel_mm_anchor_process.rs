@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 type Import = unsafe extern "C" fn(libc::c_int, *const Region, usize, u32, u32) -> i32;
 type Export = unsafe extern "C" fn(libc::c_int) -> i32;
+type ExportRange = unsafe extern "C" fn(libc::c_int, u64, u64) -> i32;
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -122,7 +123,7 @@ pub(super) fn with_verified_vmm<T>(
     }
 }
 
-fn libraries(assets: &[File; 2], hugepage_2mb: bool) -> io::Result<(Import, Export)> {
+fn libraries(assets: &[File; 2], hugepage_2mb: bool) -> io::Result<(Import, Export, Option<ExportRange>)> {
     load_asset(&assets[0], libc::RTLD_LAZY | libc::RTLD_GLOBAL)?;
     let handle = load_asset(&assets[1], libc::RTLD_LAZY)?;
     // SAFETY: the bundle supplies the named, versioned C ABI.
@@ -133,6 +134,7 @@ fn libraries(assets: &[File; 2], hugepage_2mb: bool) -> io::Result<(Import, Expo
     };
     let import = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
     let export = unsafe { libc::dlsym(handle, c"krun_write_worker_kernel_cow_anchor_v1".as_ptr()) };
+    let range = unsafe { libc::dlsym(handle, c"krun_write_worker_kernel_cow_anchor_range_v1".as_ptr()) };
     if import.is_null() || export.is_null() {
         return Err(invalid("runtime bundle lacks the kernel CoW anchor ABI"));
     }
@@ -141,6 +143,7 @@ fn libraries(assets: &[File; 2], hugepage_2mb: bool) -> io::Result<(Import, Expo
         (
             std::mem::transmute::<_, Import>(import),
             std::mem::transmute::<_, Export>(export),
+            std::mem::transmute::<_, Option<ExportRange>>(range),
         )
     })
 }
@@ -194,7 +197,7 @@ fn lockdown() -> io::Result<()> {
     Ok(())
 }
 
-fn serve(socket: &mut Socket, export: Export) -> io::Result<()> {
+fn serve(socket: &mut Socket, export: Export, range: Option<ExportRange>) -> io::Result<()> {
     if ipc::peer(socket)?.uid != 0 {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
@@ -213,12 +216,29 @@ fn serve(socket: &mut Socket, export: Export) -> io::Result<()> {
             }
             Ok(())
         }
+        b'D' => {
+            let write_range = range.ok_or(io::ErrorKind::Unsupported)?;
+            socket.set_read_timeout(Some(Duration::from_secs(90)))?;
+            socket.write_all(b"+")?;
+            loop {
+                let mut request = [0; 16];
+                socket.read_exact(&mut request)?;
+                let offset = u64::from_be_bytes(request[..8].try_into().unwrap());
+                let length = u64::from_be_bytes(request[8..].try_into().unwrap());
+                // SAFETY: the fd stays open and the anchor bounds the packed range.
+                let status = unsafe { write_range(socket.as_raw_fd(), offset, length) };
+                if status != 0 {
+                    return Err(io::Error::from_raw_os_error(-status));
+                }
+                socket.write_all(b"+")?;
+            }
+        }
         _ => Err(invalid("unknown kernel CoW anchor request")),
     }
 }
 
-fn handle_connection(mut socket: Socket, export: Export) {
-    let _ = serve(&mut socket, export);
+fn handle_connection(mut socket: Socket, export: Export, range: Option<ExportRange>) {
+    let _ = serve(&mut socket, export, range);
     // OwnedFd's debug drop checks F_GETFD. The locked-down helper only
     // needs close(2) here, including when a client disconnects early.
     let fd = socket.into_raw_fd();
@@ -289,7 +309,7 @@ pub(super) fn run() -> io::Result<()> {
     }
     let (dir, address) = command_address(&init.directory, &init.helper_id)?;
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    let (import, export) = match &bootstrap {
+    let (import, export, range) = match &bootstrap {
         Bootstrap::Pinned(assets) => libraries(assets, init.hugepage_2mb)?,
         _ => libraries(&verified_assets(&init.bundle_digest, Some(&init.executable_digest))?.1, init.hugepage_2mb)?,
     };
@@ -359,7 +379,7 @@ pub(super) fn run() -> io::Result<()> {
     unsafe { libc::close(boot_fd) };
     loop {
         match listener.accept() {
-            Ok((socket, _)) => handle_connection(socket, export),
+            Ok((socket, _)) => handle_connection(socket, export, range),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
             Err(error) => return Err(error),
         }
@@ -392,23 +412,37 @@ mod tests {
         unsafe extern "C" fn unused_export(_: libc::c_int) -> i32 {
             -libc::EINVAL
         }
-        let pair = || {
-            let (mut client, server) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
-            client.write_all(b"Q").unwrap();
-            (client, server)
-        };
-        let (mut first, server1) = pair();
-        let (mut second, server2) = pair();
+        unsafe extern "C" fn range(fd: libc::c_int, offset: u64, length: u64) -> i32 {
+            let bytes = match (offset, length) {
+                (4096, 2) => &b"ab"[..],
+                (16384, 1) => &b"c"[..],
+                _ => return -libc::EINVAL,
+            };
+            if unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) } == bytes.len() as isize {
+                0
+            } else {
+                -libc::EIO
+            }
+        }
+        let (mut first, server1) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+        let (mut second, server2) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+        first.write_all(b"D").unwrap();
+        for field in [4096_u64, 2, 16384, 1] {
+            first.write_all(&field.to_be_bytes()).unwrap();
+        }
+        first.shutdown(std::net::Shutdown::Write).unwrap();
+        second.write_all(b"Q").unwrap();
         // Only the Worker UID receives a reply. Unprivileged test runs also
         // exercise two rejected connections closing under the same filter.
         let root_peer = unsafe { libc::geteuid() } == 0;
         lockdown().unwrap();
-        handle_connection(server1, unused_export);
-        handle_connection(server2, unused_export);
+        handle_connection(server1, unused_export, Some(range));
+        handle_connection(server2, unused_export, None);
+        let mut data = [0; 6];
         let mut reply = [0];
         let ok = !root_peer
-            || (first.read_exact(&mut reply).is_ok()
-                && reply == *b"+"
+            || (first.read_exact(&mut data).is_ok()
+                && data == *b"+ab+c+"
                 && second.read_exact(&mut reply).is_ok()
                 && reply == *b"+");
         // Skip test framework output and allocator teardown under the filter.

@@ -26,6 +26,10 @@ pub(crate) struct Cut {
 }
 
 impl Cut {
+    pub(crate) fn send_full(&self, requested: bool) -> bool {
+        requested || self.base.is_none()
+    }
+
     pub(crate) fn full(bytes: u64) -> Self {
         Self { bytes, base: None, ranges: vec![[0, bytes]] }
     }

@@ -3,7 +3,7 @@
 use crate::catalog::{Catalog, Execution, Operation};
 use crate::escrow::{check_backing, Backing, Descriptor};
 use crate::ipc::{self, valid_id, Fault, Result};
-use crate::native_control::Endpoint;
+use crate::native_control::{Endpoint, VmmPrecopyRegion};
 use crate::worker::pid_exited;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,12 +53,6 @@ impl Export {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct PrecopyFinalRegion {
-    pub gpa: u64,
-    pub length: u64,
-}
-
 #[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct PrecopyFinal {
@@ -69,7 +63,7 @@ pub(crate) struct PrecopyFinal {
     pub coverage_verified: bool,
     #[serde(default)]
     pub taint_reason: Option<String>,
-    pub regions: Vec<PrecopyFinalRegion>,
+    pub regions: Vec<VmmPrecopyRegion>,
     pub total_ram_bytes: u64,
     pub kvm_dirty_pages: u64,
     pub userspace_dirty_pages: u64,
@@ -164,6 +158,7 @@ pub(crate) struct KernelCapture {
     pub source_pidfd: OwnedFd,
     pub anchor: String,
     pub helper_digest: String,
+    pub precopy_final: Option<PrecopyFinal>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +169,8 @@ struct KernelHeader {
     checkpoint_bytes: usize,
     regions: Vec<KernelRegion>,
     devices: Vec<Device>,
+    #[serde(default)]
+    precopy_final: Option<PrecopyFinal>,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +374,7 @@ pub(crate) fn acquire_kernel(endpoint: &Endpoint, export: &Export) -> Result<Ker
         source_pidfd,
         anchor: hex::encode(gate.anchor),
         helper_digest: format!("sha256:{}", hex::encode(gate.helper)),
+        precopy_final: header.precopy_final,
     })
 }
 

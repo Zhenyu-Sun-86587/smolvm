@@ -2627,7 +2627,8 @@ impl crate::worker::Worker {
                     if details["cut_manifest_digest"] != hash {
                         return Err(fenced("Live stream differs from held cut"));
                     }
-                    reader = Some(held_ram_reader(&self.catalog, &self.boot, &record)?);
+                    let ram = cut.ram.as_ref().ok_or_else(|| fenced("missing held RAM cut"))?;
+                    reader = Some(held_ram_reader(&self.catalog, &self.boot, &record, ram.send_full(full_ram))?);
                     (cut, raw)
                 } else {
                     let request = input.native(input.endpoint().execution.clone(), json!({
@@ -3202,23 +3203,16 @@ impl crate::worker::Worker {
     }
 }
 
-fn held_ram_reader(catalog: &Catalog, boot: &str, record: &Record) -> Result<ram::ReadRam> {
+fn held_ram_reader(catalog: &Catalog, boot: &str, record: &Record, full: bool) -> Result<ram::ReadRam> {
     if catalog.exists("SELECT EXISTS(SELECT 1 FROM kernel_statepoint_checkpoints WHERE capture_id=?)",
         [&record.point.capture_id])? {
-        let (proof, mut reader) = crate::kernel_mm_anchor::open_export(catalog, &record.operation_id, &record.point.capture_id)?;
+        let (proof, reader) = crate::kernel_mm_anchor::open_migration_export(
+            catalog, &record.operation_id, &record.point.capture_id, full,
+        )?;
         if proof.layout_digest != record.point.source_ram_digest {
             return Err(fenced("held Kernel CoW RAM differs from its capture"));
         }
-        let mut written = 0;
-        return Ok(Box::new(move |offset, bytes| {
-            use std::io::{self, Read};
-            if offset != written {
-                return Err(io::Error::other("held Kernel CoW source requires full coverage"));
-            }
-            reader.read_exact(bytes)?;
-            written += bytes.len() as u64;
-            Ok(())
-        }));
+        return Ok(reader);
     }
     let endpoint = NativeEndpoint::load(&catalog.db, &record.point.incarnation_id, boot)?;
     let capture = crate::statepoint_capture::acquire(&endpoint, &record.export)?;
