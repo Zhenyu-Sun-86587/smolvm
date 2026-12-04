@@ -10,7 +10,7 @@ use smolvm_resourced::network_client::WorkerNetworkScope;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -363,6 +363,59 @@ fn valid_incarnation(incarnation: &str) -> Result<()> {
     Ok(())
 }
 
+fn guest_console_path(incarnation: &str) -> Result<PathBuf> {
+    valid_incarnation(incarnation)?;
+    Ok(LaunchHost::open()?.logs.join(format!("{incarnation}.console")))
+}
+
+struct GuestConsole {
+    master: File,
+    terminal: File,
+    output: File,
+}
+
+impl GuestConsole {
+    fn open(incarnation: &str) -> Result<Self> {
+        let output = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(guest_console_path(incarnation)?)?;
+        if !output.metadata()?.is_file() {
+            return Err(failed("managed console output is not a regular file"));
+        }
+
+        let (mut master, mut terminal) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors on success.
+        if unsafe {
+            libc::openpty(&mut master, &mut terminal, std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+        } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let (master, terminal) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(terminal)) };
+        for fd in [&master, &terminal] {
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(Self { master, terminal, output })
+    }
+
+    /// Keep the slave available to the VMM and drain only guest terminal output.
+    fn start(self) -> std::io::Result<File> {
+        let Self { mut master, terminal, mut output } = self;
+        thread::Builder::new().name("managed-console".into()).spawn(move || {
+            if let Err(error) = std::io::copy(&mut master, &mut output) {
+                if error.raw_os_error() != Some(libc::EIO) {
+                    eprintln!("Could not write managed Guest console: {error}");
+                }
+            }
+        })?;
+        Ok(terminal)
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct ConsoleCursor {
     #[serde(default)]
@@ -387,8 +440,7 @@ pub(super) fn console_page(incarnation: Option<String>, cursor: ConsoleCursor) -
     if page.incarnation.is_empty() {
         return Ok(page);
     }
-    valid_incarnation(&page.incarnation)?;
-    let log = LaunchHost::open()?.logs.join(format!("{}.log", page.incarnation));
+    let log = guest_console_path(&page.incarnation)?;
     let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(log) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(page),
@@ -400,10 +452,11 @@ pub(super) fn console_page(incarnation: Option<String>, cursor: ConsoleCursor) -
     }
     let after = if cursor.incarnation == page.incarnation && cursor.after <= info.len() { cursor.after } else { 0 };
     file.seek(SeekFrom::Start(after))?;
+    const PAGE_BYTES: usize = 64 * 1024;
     let mut bytes = Vec::new();
-    (&mut file).take(64 * 1024).read_to_end(&mut bytes)?;
+    (&mut file).take(PAGE_BYTES as u64).read_to_end(&mut bytes)?;
     page.next = after + bytes.len() as u64;
-    page.more = page.next < file.metadata()?.len();
+    page.more = bytes.len() == PAGE_BYTES && page.next < file.metadata()?.len();
     page.data = STANDARD.encode(bytes);
     Ok(page)
 }
@@ -816,6 +869,12 @@ pub fn boot() -> Result<()> {
     process::close_inherited_fds_from(3);
     let mut stdin = std::io::stdin().lock();
     let initial = read_boot(&mut stdin)?;
+    let incarnation = match &initial {
+        BootFrame::Start(boot) => boot.plan.launch.execution.incarnation_id.as_deref()
+            .ok_or_else(|| failed("missing incarnation"))?,
+        BootFrame::Prepare(preboot) => &preboot.preparation.incarnation_id,
+    };
+    let console = GuestConsole::open(incarnation)?;
     let lib_dir = std::env::current_exe()?
         .parent().ok_or_else(|| failed("missing installed bundle"))?.join("lib");
     // The same nonroot process owns the KVM memslots throughout precopy.
@@ -957,6 +1016,7 @@ pub fn boot() -> Result<()> {
             &boot.control,
             &boot.worker,
             &boot.bundle,
+            console.terminal.as_raw_fd(),
             network.as_ref().map(|lease| &lease.attachment),
         )
         .map_err(failed)?;
@@ -1008,7 +1068,16 @@ pub fn boot() -> Result<()> {
             return Err(error.into());
         }
     }
+    // Keep libkrun's terminal descriptor valid through start_enter.
+    let terminal = match console.start() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            unsafe { (k.free_ctx)(ctx) };
+            return Err(error.into());
+        }
+    };
     let rc = unsafe { (k.start_enter)(ctx) };
+    drop(terminal);
     if rc != 0 {
         return Err(failed(format!(
             "KVM returned {rc}: {}",

@@ -3,7 +3,7 @@ use super::KrunFunctions;
 use smolvm_resourced::managed::Plan;
 use smolvm_resourced::network_client::AttachmentDescriptor;
 use std::ffi::{c_char, CString};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
@@ -57,6 +57,7 @@ impl KrunFunctions {
         control: &Path,
         worker: &Path,
         bundle: &str,
+        console_terminal: RawFd,
         network: Option<&AttachmentDescriptor>,
     ) -> Result<(), String> {
         let mut strings = Vec::new();
@@ -209,7 +210,7 @@ impl KrunFunctions {
                     _ => return Err("unknown managed Guest CPU profile".into()),
                 }
             }
-            self.check_managed("console", (self.add_virtio_console_default)(ctx, 0, 1, 2))?;
+            self.managed_console(ctx, console_terminal)?;
             self.check_managed("kernel console", kernel_console(ctx, c"hvc0".as_ptr()))?;
             let root_flags = if plan.machine.disks[0].read_only {
                 c"ro,noload"
@@ -282,6 +283,29 @@ impl KrunFunctions {
 }
 
 impl KrunFunctions {
+    fn managed_console(&self, ctx: u32, terminal: RawFd) -> Result<(), String> {
+        type Add = unsafe extern "C" fn(u32) -> i32;
+        type Tty = unsafe extern "C" fn(u32, u32, *const c_char, RawFd) -> i32;
+        type Pipe = unsafe extern "C" fn(u32, u32, *const c_char, RawFd, RawFd) -> i32;
+        unsafe {
+            let add = self.managed_symbol::<Add>(b"krun_add_virtio_console_multiport\0")?;
+            let tty = self.managed_symbol::<Tty>(b"krun_add_console_port_tty\0")?;
+            let pipe = self.managed_symbol::<Pipe>(b"krun_add_console_port_inout\0")?;
+            let console = add(ctx);
+            let console = u32::try_from(console).map_err(|_| format!("add virtio console returned {console}"))?;
+            // Keep the default managed port order and names for restored guests.
+            self.check_managed("Guest terminal", tty(ctx, console, c"".as_ptr(), terminal))?;
+            for (name, input, output) in [
+                (c"krun-stdin", 0, -1),
+                (c"krun-stdout", -1, 1),
+                (c"krun-stderr", -1, 2),
+            ] {
+                self.check_managed("console pipe", pipe(ctx, console, name.as_ptr(), input, output))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn enable_managed_hugepage_2mb(&self, ctx: u32) -> Result<(), String> {
         unsafe {
             let enable = self.managed_symbol::<Toggle>(b"krun_set_hugepage_2mb\0")?;
