@@ -7363,6 +7363,7 @@ impl UpdateCmd {
             allow_all: self.net,
             reset_allow_list: self.reset_allow_list,
             deny_all: false,
+            deny_unlisted_dns: false,
             allow_udp: self.allow_udp.clone(),
             remove_allow_udp: self.remove_allow_udp.clone(),
         })

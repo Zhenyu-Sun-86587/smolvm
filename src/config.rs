@@ -397,6 +397,8 @@ pub struct EgressUpdate {
     pub reset_allow_list: bool,
     /// Keep an empty filter in force instead of lifting it.
     pub deny_all: bool,
+    /// Refuse DNS when an address-only allow list has no hostnames.
+    pub deny_unlisted_dns: bool,
     #[allow(missing_docs)]
     pub allow_udp: Vec<smolvm_protocol::EgressRule>,
     #[allow(missing_docs)]
@@ -419,6 +421,7 @@ impl EgressUpdate {
             && self.remove_allow_cidrs.is_empty()
             && !self.reset_allow_list
             && !self.deny_all
+            && !self.deny_unlisted_dns
             && !self.changes_udp_rules()
     }
 }
@@ -1849,6 +1852,9 @@ impl VmRecord {
         }
         let mut next = self.clone();
         next.replace_egress_and_rules(true, cidrs, hosts, rules, update.deny_all)?;
+        if update.deny_all || update.deny_unlisted_dns {
+            next.dns_filter_hosts.get_or_insert_with(Vec::new);
+        }
         Ok(Some(next))
     }
 
@@ -2097,8 +2103,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(blocked.allowed_cidrs, Some(Vec::new()));
-        assert!(blocked.dns_filter_hosts.is_none());
+        assert_eq!(blocked.dns_filter_hosts, Some(Vec::new()));
         assert!(record.check_live_egress(&blocked).is_ok());
+
+        let address_only = record
+            .updated_egress(&EgressUpdate {
+                reset_allow_list: true,
+                deny_unlisted_dns: true,
+                allow_cidrs: vec!["203.0.113.0/24".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(address_only.dns_filter_hosts, Some(Vec::new()));
+        assert!(record.check_live_egress(&address_only).is_ok());
 
         // Reset and removal contradict each other.
         let err = record

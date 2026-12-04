@@ -7648,6 +7648,7 @@ pub async fn update_machine_egress(
         allow_all: req.allow_all,
         reset_allow_list: req.reset_allow_list,
         deny_all: req.deny_all,
+        deny_unlisted_dns: req.deny_unlisted_dns,
         allow_udp: parse_udp(&req.allow_udp)?,
         remove_allow_udp: parse_udp(&req.remove_allow_udp)?,
     };

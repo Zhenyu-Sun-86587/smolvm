@@ -194,6 +194,7 @@ fn parse_live_policy(bytes: &[u8]) -> Result<LivePolicy, String> {
     let mut cidrs = Vec::new();
     let mut hosts = Vec::new();
     let mut rules = None;
+    let mut deny_unlisted_dns = false;
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -206,6 +207,7 @@ fn parse_live_policy(bytes: &[u8]) -> Result<LivePolicy, String> {
             Some(("host", value)) if !value.trim().is_empty() => {
                 hosts.push(value.trim().to_string())
             }
+            Some(("dns", "deny")) => deny_unlisted_dns = true,
             Some(("rules", value)) if rules.is_none() => {
                 let parsed: Vec<EgressRule> = serde_json::from_str(value.trim())
                     .map_err(|error| format!("line {}: invalid rules: {error}", index + 1))?;
@@ -213,7 +215,7 @@ fn parse_live_policy(bytes: &[u8]) -> Result<LivePolicy, String> {
             }
             _ => {
                 return Err(format!(
-                    "line {}: expected `cidr <range>`, `host <name>` or `rules <list>`",
+                    "line {}: expected `cidr <range>`, `host <name>`, `dns deny` or `rules <list>`",
                     index + 1
                 ))
             }
@@ -224,7 +226,7 @@ fn parse_live_policy(bytes: &[u8]) -> Result<LivePolicy, String> {
     } else {
         Rules::build(
             (!cidrs.is_empty()).then_some(cidrs.as_slice()),
-            (!hosts.is_empty()).then_some(hosts.as_slice()),
+            (deny_unlisted_dns || !hosts.is_empty()).then_some(hosts.as_slice()),
         )
     };
     Ok(LivePolicy { allow_list, rules })
@@ -1076,6 +1078,17 @@ mod tests {
         assert!(policy.is_restricted());
         assert!(!policy.allows_v4(Ipv4Addr::new(8, 8, 8, 8)));
         assert!(!policy.hostname_allowed("example.com"));
+    }
+
+    #[test]
+    fn egress_live_deny_dns_keeps_only_the_address_rule() {
+        let policy = EgressPolicy::new(Some(&["0.0.0.0/0".into()]), None);
+        policy.replace_allow_list("cidr 203.0.113.0/24\ndns deny\n").unwrap();
+        assert!(policy.allows_v4(Ipv4Addr::new(203, 0, 113, 8)));
+        assert!(!policy.allows_v4(Ipv4Addr::new(203, 0, 114, 8)));
+        assert!(!policy.hostname_allowed("example.com"));
+        policy.replace_allow_list("cidr 0.0.0.0/0\n").unwrap();
+        assert!(policy.hostname_allowed("example.com"));
     }
 
     #[test]
