@@ -186,7 +186,8 @@ pub(crate) fn check_capture_budget(catalog: &Catalog, heads: &[VolumeHead]) -> R
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CapturePivotDecision {
     NoActivePivot,
-    Pending,
+    Unoffered,
+    Offered,
     Committed,
 }
 
@@ -201,7 +202,8 @@ pub(crate) fn capture_decision(catalog: &Catalog, operation: &str) -> Result<Cap
         .optional()?;
     Ok(match state.as_deref() {
         None | Some("aborted") => CapturePivotDecision::NoActivePivot,
-        Some("preparing" | "offered") => CapturePivotDecision::Pending,
+        Some("preparing") => CapturePivotDecision::Unoffered,
+        Some("offered") => CapturePivotDecision::Offered,
         Some("commit" | "complete") => CapturePivotDecision::Committed,
         _ => return Err(Fault::new("E_CATALOG", "unrecognized writer pivot decision")),
     })
@@ -232,6 +234,7 @@ pub fn prepare(
     if !matches!(
         operation.kind.as_str(),
         "writer_pivot" | "independent_fork" | "fork_batch" | "vm_snapshot" | "hibernate" | "vm_rollback"
+            | crate::disk_backup::LIVE_KIND
     ) {
         return Err(Fault::invalid(
             "held pivot requires a writer_pivot operation",
@@ -240,8 +243,6 @@ pub fn prepare(
     let id = &operation.operation_id;
     let mut plan: Plan = request.payload()?;
     verify_plan(&mut plan)?;
-    let sources = old_closures(catalog, plan.source_heads())?;
-    let started = Instant::now();
     if operation.kind != "writer_pivot"
         && !catalog.exists(
             "SELECT EXISTS(SELECT 1 FROM managed_fork_batches
@@ -251,6 +252,8 @@ pub fn prepare(
     {
         return Err(fence_unproven("managed writer pivot is outside its held capture"));
     }
+    let sources = old_closures(catalog, plan.source_heads())?;
+    let started = Instant::now();
     let pivot = prepare_plan(catalog, root, id, execution, &plan, &sources)?;
     if pivot.state == "preparing" {
         catalog.verify_pivot_writer(id, execution, &plan)?;
@@ -1296,4 +1299,60 @@ impl Catalog {
         tx.commit()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn live_disk_backup_pivot_requires_its_exact_held_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let objects = File::open(directory.path()).unwrap();
+    let mut catalog = Catalog::open(&directory.path().join("catalog.sqlite"), "boot", "session").unwrap();
+    let token = "0123456789abcdef0123456789abcdef";
+    catalog.db.execute_batch(
+        "INSERT INTO runtime_bundles VALUES('bundle','reader',1);
+         INSERT INTO operations VALUES
+             ('launch','launch','digest','deep','machine','bundle',0,NULL,'COMPLETED','NONE',1),
+             ('backup','disk_backup_live','digest','deep','machine','bundle',1,'source','NEW','NONE',1);
+         INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
+             pid,pid_start_time,uid,phase,last_operation_id) VALUES
+             ('source','deep','machine',1,'bundle','boot',10,10,1000,'registered','launch');
+         INSERT INTO instance_bindings(route_id,instance_id,execution_epoch,incarnation_id,active_operation_id)
+             VALUES('deep','machine',1,'source','backup');",
+    ).unwrap();
+    catalog.db.execute(
+        "INSERT INTO managed_fork_batches(operation_id,source_incarnation,serve_instance,capture_id,template,children,
+              session,token,anchor,network_gate,original,stage)
+          VALUES('backup','source','serve','point','{}','[]',1,?,'anchor',0,'RUNNING','pivoting')",
+        [token],
+    ).unwrap();
+    let mut request: Request = serde_json::from_value(json!({
+        "protocol": "WorkerResource/1", "request_id": "prepare", "method": "PrepareWriterPivot",
+        "route_id": "deep", "bundle_digest": "bundle", "operation_id": "backup", "request_digest": "digest",
+        "expected": {"instance_id": "machine", "incarnation_id": "source", "execution_epoch": 1},
+        "payload": {
+            "previous_grant_id": "old-grant", "previous_grant_revision": 1,
+            "next_grant_id": "new-grant", "hold_token": token,
+            "heads": [{"volume_id": "volume", "head_resource_id": "original", "next_resource_id": "replacement"}]
+        }
+    })).unwrap();
+    let execution = catalog.execution("source").unwrap();
+    let mut parked = HashMap::new();
+    let mut attempt = |catalog: &mut Catalog, request: &Request| {
+        prepare(catalog, &objects, &mut parked, request, &execution).err().expect("the disk fixture has no registered block")
+    };
+
+    // Only the matching operation, source and hold may proceed to disk lookup.
+    let selected = attempt(&mut catalog, &request);
+    assert_eq!(selected.code, "E_NOT_FOUND", "{selected}");
+    assert_eq!(selected.message, "managed block object is absent");
+    request.payload["hold_token"] = json!("fedcba9876543210fedcba9876543210");
+    let wrong_token = attempt(&mut catalog, &request);
+    assert!(wrong_token.message.contains("outside its held capture"), "{wrong_token}");
+    request.payload["hold_token"] = json!(token);
+    catalog.db.execute("UPDATE managed_fork_batches SET stage='source_return'", []).unwrap();
+    let released = attempt(&mut catalog, &request);
+    assert!(released.message.contains("outside its held capture"), "{released}");
+    request.expected.as_mut().unwrap().execution_epoch = 2;
+    let stale = attempt(&mut catalog, &request);
+    assert_eq!(stale.code, "E_STALE_EXECUTION", "{stale}");
 }

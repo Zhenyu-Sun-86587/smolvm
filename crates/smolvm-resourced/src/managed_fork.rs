@@ -958,8 +958,8 @@ mod backend_tests {
 #[cfg(test)]
 mod relay_tests {
     use super::{
-        active_credential_relay_hold, credential_relay_fork_eligible, record_pivot_reply, source_exited, Catalog,
-        Execution, Fault, Inventory, PivotCommand,
+        active_credential_relay_hold, batch_error, credential_relay_fork_eligible, current_stage, finish_abort,
+        record_pivot_reply, source_exited, Catalog, Execution, Fault, Inventory, PivotCommand,
     };
     use serde_json::json;
 
@@ -1052,28 +1052,32 @@ mod relay_tests {
     #[test]
     fn writer_pivot_refusal_only_releases_an_uncommitted_capture() {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
         catalog.db.execute_batch(
             "INSERT INTO runtime_bundles VALUES('bundle','reader',1);
              INSERT INTO operations VALUES
                ('launch','launch','digest','deep','machine','bundle',0,NULL,'COMPLETED','NONE',1),
-               ('capture-op','vm_snapshot','digest','deep','machine','bundle',1,'source','NEW','NONE',1);
+               ('capture-op','disk_backup_live','digest','deep','machine','bundle',1,'source','NEW','NONE',1);
              INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,host_boot_id,
                  pid,pid_start_time,uid,phase,last_operation_id) VALUES
                 ('source','deep','machine',1,'bundle','boot',10,10,1000,'registered','launch');
+             INSERT INTO instance_bindings(route_id,instance_id,execution_epoch,incarnation_id,active_operation_id)
+                 VALUES('deep','machine',1,'source','capture-op');
              INSERT INTO managed_fork_batches(operation_id,source_incarnation,serve_instance,capture_id,template,children,
                  session,token,anchor,network_gate,original,stage)
                  VALUES('capture-op','source','serve','capture','{}','[]',1,'hold','gate',0,'RUNNING','pivoting');",
         ).unwrap();
-        let stage = || -> String {
-            catalog.db.query_row("SELECT stage FROM managed_fork_batches", [], |row| row.get(0)).unwrap()
-        };
+        let stage = |catalog: &Catalog| current_stage(catalog, "capture-op").unwrap();
+        let invalid = || Err(Fault::new("E_NATIVE_REFUSED", "E_INVALID_REQUEST held pivot requires a writer_pivot operation"));
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, invalid()).unwrap();
+        assert_eq!(stage(&catalog), "failure_return");
+        catalog.db.execute("UPDATE managed_fork_batches SET stage='pivoting'", []).unwrap();
         let refuse = || Err(Fault::new("E_NATIVE_REFUSED", "E_RESOURCE_LIMIT writer pivot closure exceeds one descriptor packet"));
         record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, refuse()).unwrap();
-        assert_eq!(stage(), "pivot_aborting");
+        assert_eq!(stage(&catalog), "pivot_aborting");
         let missing = || Err(Fault::new("E_NATIVE_REFUSED", "ESTALE no writer pivot is in progress"));
         record_pivot_reply(&catalog, "capture-op", PivotCommand::Abort, missing()).unwrap();
-        assert_eq!(stage(), "failure_return");
+        assert_eq!(stage(&catalog), "failure_return");
 
         catalog.db.execute_batch(
             "INSERT INTO writer_sets VALUES ('launch','[]','reserved',1);
@@ -1082,12 +1086,41 @@ mod relay_tests {
              UPDATE managed_fork_batches SET stage='pivot_aborting';",
         ).unwrap();
         record_pivot_reply(&catalog, "capture-op", PivotCommand::Abort, missing()).unwrap();
-        assert_eq!(stage(), "pivot_aborting");
-        catalog.db.execute_batch("UPDATE writer_pivots SET state='commit'").unwrap();
+        assert_eq!(stage(&catalog), "pivot_aborting");
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, invalid()).unwrap();
+        assert_eq!(stage(&catalog), "pivot_aborting");
+        catalog.db.execute_batch(
+            "UPDATE writer_pivots SET state='preparing';
+             UPDATE managed_fork_batches SET stage='pivoting';",
+        ).unwrap();
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, invalid()).unwrap();
+        assert_eq!(stage(&catalog), "failure_return");
+        catalog.db.execute_batch(
+            "UPDATE writer_pivots SET state='commit';
+             UPDATE managed_fork_batches SET stage='pivot_aborting';",
+        ).unwrap();
         record_pivot_reply(&catalog, "capture-op", PivotCommand::Abort, missing()).unwrap();
-        assert_eq!(stage(), "pivoting");
+        assert_eq!(stage(&catalog), "pivoting");
         record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, refuse()).unwrap();
-        assert_eq!(stage(), "pivoting");
+        assert_eq!(stage(&catalog), "pivoting");
+
+        catalog.db.execute_batch(
+            "UPDATE writer_pivots SET state='preparing';
+             UPDATE managed_fork_batches SET stage='pivoting';",
+        ).unwrap();
+        record_pivot_reply(&catalog, "capture-op", PivotCommand::Drive, invalid()).unwrap();
+        let before = crate::catalog::binding(&catalog.db, "deep", "machine").unwrap();
+        assert_eq!(before, (1, Some("source".into()), Some("capture-op".into())));
+        // The actor calls finish_abort only after the VMM confirms its
+        // original disposition. This must release the slot, not the writer.
+        let reason = batch_error(&catalog, "capture-op").unwrap();
+        finish_abort(&mut catalog, "capture-op", reason.as_deref()).unwrap();
+        assert_eq!(stage(&catalog), "aborted");
+        assert_eq!(catalog.operation("capture-op").unwrap().phase, "ABORTED");
+        assert_eq!(crate::catalog::binding(&catalog.db, "deep", "machine").unwrap(),
+                   (1, Some("source".into()), None));
+        assert_eq!(catalog.execution("source").unwrap().phase, "registered");
+        assert_eq!(catalog.writer_grant("old-grant").unwrap().unwrap().state, "attached");
     }
 }
 
@@ -1237,14 +1270,19 @@ fn record_pivot_reply(
             )?;
         }
         PivotCommand::Drive => {
-            let permanent = refused.is_some_and(|fault| {
-                let code = fault.message.split_ascii_whitespace().next();
-                matches!(code, Some("E_RESOURCE_LIMIT" | "E_HOST_IO" | "ENOSPC"))
-            });
-            let next = if permanent && pivots::capture_decision(catalog, id)? != CapturePivotDecision::Committed {
-                "pivot_aborting"
-            } else {
-                "pivoting"
+            let code = refused.and_then(|fault| fault.message.split_ascii_whitespace().next());
+            let next = match code {
+                Some("E_INVALID_REQUEST" | "E_CAPABILITY_UNSUPPORTED" | "E_IDEMPOTENCY_CONFLICT") => {
+                    match pivots::capture_decision(catalog, id)? {
+                        // The VMM has never received a replacement writer FD.
+                        CapturePivotDecision::NoActivePivot | CapturePivotDecision::Unoffered => "failure_return",
+                        CapturePivotDecision::Offered => "pivot_aborting",
+                        CapturePivotDecision::Committed => "pivoting",
+                    }
+                }
+                Some("E_RESOURCE_LIMIT" | "E_HOST_IO" | "ENOSPC")
+                    if pivots::capture_decision(catalog, id)? != CapturePivotDecision::Committed => "pivot_aborting",
+                _ => "pivoting",
             };
             let detail = fault.map_or("writer pivot returned an incomplete receipt", |fault| fault.message.as_str());
             catalog.db.execute(
@@ -1261,7 +1299,7 @@ fn record_pivot_reply(
                     "UPDATE managed_fork_batches SET stage='pivoting' WHERE operation_id=? AND stage='pivot_aborting'",
                     [id],
                 )?;
-            } else if decision == CapturePivotDecision::NoActivePivot
+            } else if matches!(decision, CapturePivotDecision::NoActivePivot | CapturePivotDecision::Unoffered)
                 && (matches("aborted")
                     || refused.is_some_and(|fault| fault.message == "ESTALE no writer pivot is in progress"))
             {
