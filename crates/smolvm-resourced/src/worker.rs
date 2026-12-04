@@ -1389,6 +1389,10 @@ impl Worker {
                 Ok(json!(self.abort_managed_launch(request)?))
             }
             "QueryInstanceBinding" => self.catalog.query_binding(request),
+            "QueryManagedConsole" => {
+                self.require_admin(peer, "managed console lookup requires the Worker administrator")?;
+                crate::managed::console_incarnation(&self.catalog, request).map(|value| json!(value))
+            }
             "BindNativeControl" => {
                 let binding: crate::native_control::Binding = request.payload()?;
                 let execution = self.control_execution(self.scoped_execution(request)?, &binding.control_socket)?;

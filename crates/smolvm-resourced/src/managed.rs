@@ -137,6 +137,26 @@ pub(crate) fn optional_hostname<'de, D: serde::Deserializer<'de>>(
     }
     Ok(name)
 }
+pub(crate) fn console_incarnation(catalog: &Catalog, request: &Request) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        instance_id: String,
+        name: String,
+    }
+    let input: Input = request.payload()?;
+    let serve = serve_id(&input.instance_id, &input.name)?;
+    let route = request.route_id.as_deref().ok_or_else(|| Fault::invalid("missing runtime route"))?;
+    let bundle = request.bundle_digest.as_deref().ok_or_else(|| Fault::invalid("missing runtime bundle"))?;
+    Ok(catalog.db.query_row(
+        "SELECT m.incarnation_id FROM managed_launches m JOIN operations o USING(operation_id)
+        WHERE m.serve_instance=? AND m.machine_name=? AND o.instance_id=? AND o.route_id=? AND o.bundle_digest=?
+        ORDER BY o.expected_execution_epoch DESC, o.rowid DESC LIMIT 1",
+        params![serve, input.name, input.instance_id, route, bundle],
+        |row| row.get(0),
+    ).optional()?)
+}
+
 pub(crate) fn serve_id(instance: &str, name: &str) -> Result<String> {
     let id = instance
         .strip_prefix("i-")

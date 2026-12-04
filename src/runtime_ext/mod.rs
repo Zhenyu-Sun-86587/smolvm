@@ -227,6 +227,7 @@ fn worker_routes() -> axum::Router<std::path::PathBuf> {
     #[cfg(all(target_os = "linux", feature = "deep-runtime"))]
     let router = router
         .route("/machines/{name}/binding", get(machine_binding))
+        .route("/machines/{name}/console", get(managed_console))
         .route("/boot-environment", get(boot_environment::probe).post(boot_environment::submit));
     Router::new().nest("/api/v1/runtime-ext/v1", router)
 }
@@ -473,6 +474,20 @@ async fn machine_binding(
         Ok(current)
     })
     .await
+}
+
+#[cfg(all(target_os = "linux", feature = "deep-runtime"))]
+async fn managed_console(
+    axum::extract::State(socket): axum::extract::State<std::path::PathBuf>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::Query(cursor): axum::extract::Query<managed::ConsoleCursor>,
+) -> axum::response::Response {
+    native(socket, move |client| {
+        let instance = launch::instance_id(&name)?;
+        let incarnation = client.console_incarnation(&instance, &name)?;
+        managed::console_page(incarnation, cursor)
+            .map_err(|error| fault("E_INTERNAL", error.to_string()))
+    }).await
 }
 
 #[cfg(test)]

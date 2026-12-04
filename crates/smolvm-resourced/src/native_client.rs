@@ -707,6 +707,9 @@ impl Client<'_> {
         }
         Ok(r)
     }
+    pub fn console_incarnation(&self, instance: &str, name: &str) -> Result<Option<String>, QueryError> {
+        self.call("QueryManagedConsole", None, None, json!({"instance_id":instance,"name":name}))
+    }
     pub fn inventory(&self, expected: &ExecutionRef) -> Result<Value, QueryError> {
         let r: Value = self.call("QueryNativeInventory", Some(expected), None, empty())?;
         if !self.matches_execution(&r["execution"], expected)

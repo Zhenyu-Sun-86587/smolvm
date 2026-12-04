@@ -299,3 +299,55 @@ fn upgrade_hands_off_only_cold_system_disks_and_preserves_receipts() {
         }
     }
 }
+
+#[test]
+fn hibernated_retirement_releases_only_the_exact_saved_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite");
+    let objects = File::open(directory.path()).unwrap();
+    let instance = managed::machine_id(&"a".repeat(32), "machine");
+    let (_, plan) = running_system(&path, &objects, &instance);
+    let mut catalog = Catalog::open(&path, "new-boot", "replacement").unwrap();
+    let execution = catalog.execution(plan.launch.execution.incarnation_id.as_ref().unwrap()).unwrap();
+    catalog.finalize_execution(&execution).unwrap();
+    catalog.complete_recovery("replacement").unwrap();
+    catalog.db.execute(
+        "INSERT INTO statepoints(capture_id,representation_id,volatile_id,operation_id,source_incarnation_id,export_json,point_json,phase,revision)
+         VALUES('saved','base','base','launch',?,'{\"purpose\":\"hibernate\"}','{}','hibernated',1)",
+        [&execution.incarnation_id],
+    ).unwrap();
+    catalog.db.execute("INSERT INTO root_refs VALUES('statepoint_hibernate','saved','base','active',1,'launch')", []).unwrap();
+    catalog.db.execute("INSERT INTO root_refs VALUES('statepoint_checkpoint','other','base','active',1,'launch')", []).unwrap();
+
+    let mut retirement = request(&instance, "retire-saved", 1);
+    assert_eq!(submit(&mut catalog, &retirement).unwrap_err().code, "E_STATE_CONFLICT");
+    retirement.payload["capture_id"] = json!("wrong");
+    assert_eq!(submit(&mut catalog, &retirement).unwrap_err().code, "E_STATE_CONFLICT");
+    retirement.payload["capture_id"] = json!("saved");
+    assert_eq!(submit(&mut catalog, &retirement).unwrap().phase, "NEW");
+    reconcile(&mut catalog, &objects).unwrap();
+    assert_eq!(submit(&mut catalog, &retirement).unwrap().phase, "COMPLETED");
+    let states = catalog.query_vec(
+        "SELECT state FROM root_refs WHERE owner_id IN ('saved','other') ORDER BY owner_id",
+        [],
+        |row| row.get::<_, String>(0),
+    ).unwrap();
+    assert_eq!(states, ["active", "dropped"]);
+}
+
+#[test]
+fn console_lookup_is_scoped_to_the_managed_launch_and_bundle() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite");
+    let objects = File::open(directory.path()).unwrap();
+    let instance = managed::machine_id(&"a".repeat(32), "machine");
+    let (_, plan) = running_system(&path, &objects, &instance);
+    let catalog = Catalog::open(&path, "old-boot", "replacement").unwrap();
+    let mut query = request(&instance, "query-console", 1);
+    query.payload = json!({"name":"machine","instance_id":instance});
+    assert_eq!(managed::console_incarnation(&catalog, &query).unwrap(), plan.launch.execution.incarnation_id);
+    query.bundle_digest = Some(crate::ipc::sha256_digest(b"another-bundle"));
+    assert_eq!(managed::console_incarnation(&catalog, &query).unwrap(), None);
+    query.payload["name"] = json!("another-machine");
+    assert!(managed::console_incarnation(&catalog, &query).is_err());
+}

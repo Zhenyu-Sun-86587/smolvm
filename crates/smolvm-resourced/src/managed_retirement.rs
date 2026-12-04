@@ -13,6 +13,8 @@ pub(crate) const METHOD: &str = "RetireStoppedInstance";
 #[serde(deny_unknown_fields)]
 struct Input {
     name: String,
+    #[serde(default)]
+    capture_id: Option<String>,
 }
 
 pub(crate) fn is_retired(db: &Connection, route: &str, instance: &str) -> Result<bool> {
@@ -28,7 +30,7 @@ fn state_conflict(message: &str) -> Fault {
     Fault::new("E_STATE_CONFLICT", message)
 }
 
-fn ensure_fenced(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Result<()> {
+fn ensure_fenced(tx: &Transaction<'_>, route: &str, expected: &Expected, capture_id: Option<&str>) -> Result<()> {
     let unsafe_source: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM executions e WHERE e.route_id=?1 AND e.instance_id=?2
             AND (e.phase!='exited' OR EXISTS(SELECT 1 FROM writer_reservations r WHERE r.incarnation_id=e.incarnation_id)))
@@ -42,8 +44,21 @@ fn ensure_fenced(tx: &Transaction<'_>, route: &str, expected: &Expected) -> Resu
         params![route, expected.instance_id],
         |row| row.get(0),
     )?;
-    if unsafe_source || crate::statepoint_catalog::retained_statepoint(tx, route, &expected.instance_id, expected.execution_epoch)?.is_some() {
+    let retained = crate::statepoint_catalog::retained_statepoint(tx, route, &expected.instance_id, expected.execution_epoch)?;
+    if unsafe_source || retained.as_deref() != capture_id {
         return Err(state_conflict("source execution, writers, network or saved state are not fenced"));
+    }
+    if let Some(capture) = capture_id {
+        let restoring: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_state_restores s JOIN operations o USING(operation_id)
+               WHERE s.capture_id=?1 AND o.phase='NEW')
+             OR EXISTS(SELECT 1 FROM statepoint_restore_leases s JOIN fd_leases f USING(lease_id)
+               WHERE s.capture_id=?1 AND f.state<>'released')",
+            [capture], |row| row.get(0),
+        )?;
+        if restoring {
+            return Err(Fault::new("E_OPERATION_IN_PROGRESS", "the saved execution is being restored"));
+        }
     }
     let changing_volume: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM product_volume_attachments a
@@ -66,8 +81,9 @@ fn plan(
     bundle: &str,
     expected: &Expected,
     name: &str,
+    capture_id: Option<&str>,
 ) -> Result<(Option<String>, Vec<VolumeHead>)> {
-    ensure_fenced(tx, route, expected)?;
+    ensure_fenced(tx, route, expected, capture_id)?;
     let mut heads = {
         let mut query = tx.prepare(
             "SELECT m.volume_id,h.head_resource_id FROM product_machine_volumes m
@@ -136,7 +152,10 @@ pub(crate) fn submit(catalog: &mut Catalog, request: &Request) -> Result<Operati
     }
     crate::managed::serve_id(&expected.instance_id, &input.name)?;
     catalog.begin_with(request, KIND, |tx| {
-        let (stop, heads) = plan(tx, route, bundle, expected, &input.name)?;
+        let (stop, heads) = plan(tx, route, bundle, expected, &input.name, input.capture_id.as_deref())?;
+        if let Some(capture_id) = &input.capture_id {
+            tx.execute("INSERT INTO managed_retirement_statepoints VALUES(?,?)", params![id, capture_id])?;
+        }
         let encoded = serde_json::to_string(&heads).map_err(|error| Fault::invalid(error.to_string()))?;
         tx.execute("INSERT INTO managed_retirements VALUES(?,?,?)", params![id, stop, encoded])?;
         Ok(())
@@ -192,7 +211,14 @@ fn drive(catalog: &mut Catalog, objects: &File, operation: &Operation) -> Result
     if crate::catalog::binding(&tx, route, &expected.instance_id)? != (expected.execution_epoch, None, Some(id.clone())) {
         return Err(Fault::new("E_STALE_EXECUTION", "retiring binding changed before publication"));
     }
-    ensure_fenced(&tx, route, expected)?;
+    let capture_id: Option<String> = tx.query_row(
+        "SELECT capture_id FROM managed_retirement_statepoints WHERE operation_id=?", [id], |row| row.get(0),
+    ).optional()?;
+    ensure_fenced(&tx, route, expected, capture_id.as_deref())?;
+    if let Some(capture_id) = capture_id {
+        tx.execute("UPDATE root_refs SET state='dropped',revision=revision+1
+            WHERE owner_kind='statepoint_hibernate' AND owner_id=? AND state='active'", [&capture_id])?;
+    }
     release_instance_links(&tx, route, bundle, &expected.instance_id)?;
     tx.execute("INSERT OR IGNORE INTO retired_instance_blocks SELECT b.resource_id,?1 FROM managed_blocks b
         JOIN resources r USING(resource_id) WHERE r.immutable=1 AND r.state IN ('available','deleting')

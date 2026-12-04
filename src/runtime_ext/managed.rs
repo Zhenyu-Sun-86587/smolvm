@@ -363,6 +363,51 @@ fn valid_incarnation(incarnation: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct ConsoleCursor {
+    #[serde(default)]
+    incarnation: String,
+    #[serde(default)]
+    after: u64,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct ConsolePage {
+    incarnation: String,
+    next: u64,
+    data: String,
+    more: bool,
+}
+
+pub(super) fn console_page(incarnation: Option<String>, cursor: ConsoleCursor) -> Result<ConsolePage> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::{ErrorKind, Seek, SeekFrom};
+
+    let mut page = ConsolePage { incarnation: incarnation.unwrap_or_default(), next: 0, data: String::new(), more: false };
+    if page.incarnation.is_empty() {
+        return Ok(page);
+    }
+    valid_incarnation(&page.incarnation)?;
+    let log = LaunchHost::open()?.logs.join(format!("{}.log", page.incarnation));
+    let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(log) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(page),
+        Err(error) => return Err(error.into()),
+    };
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(failed("managed console is not a regular file"));
+    }
+    let after = if cursor.incarnation == page.incarnation && cursor.after <= info.len() { cursor.after } else { 0 };
+    file.seek(SeekFrom::Start(after))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(64 * 1024).read_to_end(&mut bytes)?;
+    page.next = after + bytes.len() as u64;
+    page.more = page.next < file.metadata()?.len();
+    page.data = STANDARD.encode(bytes);
+    Ok(page)
+}
+
 pub(crate) const READY_BELL: &str = "r.sock";
 pub(super) fn pending_path(work: &Path, execution: &ExecutionRef) -> PathBuf {
     use sha2::{Digest, Sha256};
