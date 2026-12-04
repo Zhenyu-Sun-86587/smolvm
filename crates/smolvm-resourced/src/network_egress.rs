@@ -35,22 +35,44 @@ pub(crate) struct Policy {
 
 #[derive(Clone, Copy)]
 struct Prefix {
-    address: IpAddr,
+    address: Ipv4Addr,
     length: u8,
 }
 
 impl Prefix {
     fn parse(value: &str) -> Option<Self> {
         let (address, length) = value.split_once('/')?;
-        let address: IpAddr = address.parse().ok()?;
+        let address = address.parse().ok()?;
         let length: u8 = length.parse().ok()?;
-        let (bits, width): (u128, u32) = match address {
-            IpAddr::V4(address) => (u128::from(u32::from(address)), 32),
-            IpAddr::V6(address) => (u128::from(address), 128),
-        };
-        let host_bits = width.checked_sub(u32::from(length))?;
-        let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
-        (bits & !mask == 0).then_some(Self { address, length })
+        if length > 32 || u32::from(address) & !Self::mask(length) != 0 {
+            return None;
+        }
+        Some(Self { address, length })
+    }
+
+    fn mask(length: u8) -> u32 {
+        u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0)
+    }
+
+    fn is_public(self) -> bool {
+        // Match the platform's public destination validation. TEST-NET ranges can
+        // still be used as controlled destinations for isolated acceptance.
+        const NON_PUBLIC: [([u8; 4], u8); 10] = [
+            ([0, 0, 0, 0], 8),
+            ([10, 0, 0, 0], 8),
+            ([100, 64, 0, 0], 10),
+            ([127, 0, 0, 0], 8),
+            ([169, 254, 0, 0], 16),
+            ([172, 16, 0, 0], 12),
+            ([192, 0, 0, 0], 24),
+            ([192, 168, 0, 0], 16),
+            ([198, 18, 0, 0], 15),
+            ([224, 0, 0, 0], 3),
+        ];
+        NON_PUBLIC.iter().all(|&(network, length)| {
+            let mask = Self::mask(length.min(self.length));
+            u32::from(self.address) & mask != u32::from_be_bytes(network) & mask
+        })
     }
 }
 
@@ -66,7 +88,7 @@ impl Policy {
             || !self
                 .cidrs
                 .iter()
-                .all(|prefix| Prefix::parse(prefix).is_some())
+                .all(|prefix| Prefix::parse(prefix).is_some_and(Prefix::is_public))
         {
             return Err(Fault::invalid("invalid egress allowlist or revision"));
         }
@@ -239,14 +261,12 @@ fn rules(gateway: Ipv4Addr, source: Ipv4Addr, policy: &Policy, dns_port: Option<
         .iter()
         .filter_map(|prefix| Prefix::parse(prefix))
     {
-        if let IpAddr::V4(address) = prefix.address {
-            writeln!(
-                script,
-                "{scope} ip daddr {address}/{} accept",
-                prefix.length
-            )
-            .unwrap();
-        }
+        writeln!(
+            script,
+            "{scope} ip daddr {}/{} accept",
+            prefix.address, prefix.length,
+        )
+        .unwrap();
     }
     if !policy.hosts.is_empty() {
         writeln!(script, "{scope} ip daddr @learned accept").unwrap();
@@ -413,6 +433,14 @@ impl DnsProxy {
         let mut answers = BTreeMap::<_, u32>::new();
         for (address, ttl) in dns::answer_ip_records(answer) {
             if let IpAddr::V4(address) = address {
+                if !(Prefix {
+                    address,
+                    length: 32,
+                })
+                .is_public()
+                {
+                    continue;
+                }
                 answers
                     .entry(address)
                     .and_modify(|old| *old = (*old).min(ttl))
@@ -504,7 +532,7 @@ mod tests {
         let policy = Policy {
             policy_revision: 2,
             hosts: vec!["exact.example".into(), "*.allowed.example".into()],
-            cidrs: vec!["192.0.2.2/32".into(), "2001:db8::/32".into()],
+            cidrs: vec!["192.0.2.2/32".into()],
             deny_all: false,
         };
         policy.validate().unwrap();
@@ -521,11 +549,15 @@ mod tests {
         assert!(nft.contains("iifname \"p0a010004\" oifname \"df-out\" ip saddr 10.1.0.4"));
         assert!(nft.contains("ip daddr 169.254.245.1 tcp dport 53 dnat to 10.1.0.1:5300"));
         assert!(nft.contains("ip daddr 192.0.2.2/32 accept"));
-        assert!(!nft.contains("2001:"));
         assert!(!nft.contains("hook input"));
         assert!(Prefix::parse("192.0.2.3/24").is_none());
-        assert!(Prefix::parse("0.0.0.0/0").is_some());
-        assert!(Prefix::parse("::/0").is_some());
+        for blocked in ["0.0.0.0/0", "10.1.0.0/24", "198.16.0.0/12", "2001:db8::/32"] {
+            let invalid = Policy {
+                cidrs: vec![blocked.into()],
+                ..policy.clone()
+            };
+            assert!(invalid.validate().is_err(), "{blocked}");
+        }
     }
 
     #[test]
