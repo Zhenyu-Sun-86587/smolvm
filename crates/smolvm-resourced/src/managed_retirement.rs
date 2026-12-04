@@ -190,6 +190,7 @@ fn release_instance_links(tx: &Transaction<'_>, route: &str, bundle: &str, insta
         WHERE instance_id=? AND stage IN ('queued','dispatching','running')", [instance])?;
     tx.execute("UPDATE network_attachments SET state='released',revision=revision+1
         WHERE route_id=? AND instance_id=? AND state='reserved'", params![route, instance])?;
+    tx.execute("DELETE FROM network_egress_allowlists WHERE instance_id=?", [instance])?;
     Ok(())
 }
 

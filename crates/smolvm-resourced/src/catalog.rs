@@ -467,6 +467,10 @@ impl Catalog {
         tx.execute_batch(crate::bundle_upgrade::SCHEMA)?;
         tx.execute_batch(include_str!("schema_network_memberships.sql"))?;
         tx.execute_batch(include_str!("schema_machine_dns_aliases.sql"))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS network_egress_allowlists (
+            instance_id TEXT PRIMARY KEY,
+            policy_json TEXT NOT NULL CHECK (json_valid(policy_json))
+        )")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS managed_retirement_statepoints (
             operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id),
             capture_id TEXT NOT NULL

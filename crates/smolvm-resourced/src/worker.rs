@@ -1452,6 +1452,26 @@ impl Worker {
                 .network
                 .prepare(&self.catalog, request)
                 .map(|lease| json!(lease)),
+            "ApplyEgressAllowlist" | "GetEgressAllowlist" => {
+                let execution = self.scoped_execution(request)?;
+                let current = crate::catalog::binding(&self.catalog.db, &execution.route_id, &execution.instance_id)?;
+                if execution.route_id != "deep"
+                    || current != (execution.execution_epoch, Some(execution.incarnation_id.clone()), None)
+                {
+                    return Err(stale_execution());
+                }
+                self.verify_live_execution(&execution)?;
+                let applied = if request.method == "ApplyEgressAllowlist" {
+                    self.network.apply_egress(&self.catalog, &execution, request.payload()?)?
+                } else {
+                    if !request.payload.is_null() && request.payload != json!({}) {
+                        return Err(Fault::invalid("egress policy query requires an empty payload"));
+                    }
+                    self.network.get_egress(&self.catalog, &execution)?
+                };
+                self.verify_live_execution(&execution)?;
+                Ok(json!(applied))
+            }
             "ApplyHostBoundDelivery" => {
                 let execution = self.scoped_execution(request)?;
                 self.verify_live_execution(&execution)?;
