@@ -229,6 +229,13 @@ fn rules(gateway: Ipv4Addr, source: Ipv4Addr, policy: &Policy, dns_port: Option<
         "add rule ip {table} forward iifname \"{peer}\" oifname \"{UPLINK}\" ip saddr {source}"
     );
     writeln!(script, "{scope} ct direction reply accept").unwrap();
+    // A CIDR-only policy keeps the installed resolver for name lookups.
+    // Its answers cannot add destinations to a static allowlist.
+    if !policy.deny_all && policy.hosts.is_empty() {
+        for transport in ["udp", "tcp"] {
+            writeln!(script, "{scope} ip daddr {dns} {transport} dport 53 accept").unwrap();
+        }
+    }
     // Existing raw connections to the transit resolver cannot bypass the DNS relay.
     writeln!(script, "{scope} ip daddr {dns} drop").unwrap();
     for prefix in policy
@@ -356,8 +363,9 @@ impl DnsProxy {
         };
         let revision = self.policies.lock().ok().and_then(|policies| {
             let installed = policies.get(&source)?;
-            (installed.policy.open() || installed.policy.permits_name(&name))
-                .then_some(installed.policy.policy_revision)
+            (!installed.policy.deny_all
+                && (installed.policy.hosts.is_empty() || installed.policy.permits_name(&name)))
+            .then_some(installed.policy.policy_revision)
         });
         let Some(revision) = revision else {
             return dns::error_response(packet, dns::DNS_RCODE_NXDOMAIN);
@@ -401,7 +409,7 @@ impl DnsProxy {
             .get_mut(&source)
             .filter(|entry| entry.policy.policy_revision == revision)
             .ok_or_else(|| io::Error::other("egress policy changed during DNS query"))?;
-        if installed.policy.open() {
+        if installed.policy.hosts.is_empty() {
             return Ok(());
         }
         let now = Instant::now();
@@ -520,6 +528,20 @@ mod tests {
         assert!(nft.contains("ip daddr 192.0.2.2/32 accept"));
         assert!(!nft.contains("2001:"));
         assert!(!nft.contains("hook input"));
+        let gateway = "10.1.0.1".parse().unwrap();
+        let source = "10.1.0.4".parse().unwrap();
+        let static_only = Policy {
+            hosts: Vec::new(),
+            ..policy
+        };
+        let nft = rules(gateway, source, &static_only, None);
+        assert!(nft.contains("ip daddr 169.254.245.1 udp dport 53 accept"));
+        assert!(!nft.contains("learned"));
+        let blocked = Policy {
+            deny_all: true,
+            ..Default::default()
+        };
+        assert!(!rules(gateway, source, &blocked, None).contains("dport 53 accept"));
         assert!(Prefix::parse("192.0.2.3/24").is_none());
         assert!(Prefix::parse("0.0.0.0/0").is_some());
         assert!(Prefix::parse("::/0").is_some());
