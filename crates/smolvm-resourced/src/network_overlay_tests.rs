@@ -235,7 +235,7 @@ fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
     let a = "10.88.0.2".parse().unwrap();
     let b = "10.88.0.130".parse().unwrap();
     let mut router_a = PrivateRouter::new(gateway, 24).unwrap();
-    let router_b = PrivateRouter::new(gateway, 24).unwrap();
+    let mut router_b = PrivateRouter::new(gateway, 24).unwrap();
     let guest_a = guest(&router_a, "pfixturea", a, gateway, true);
     let guest_b = guest(&router_b, "pfixtureb", b, gateway, true);
     let mut a_link = Link::open(&a_config, &router_a).unwrap();
@@ -416,6 +416,36 @@ fn cross_worker_wireguard_packets_dns_labels_and_withdrawal() {
     let count = observer_socket.recv(&mut packet).unwrap();
     assert_eq!(&packet[..count], b"new owner replied");
     assert!(udp_server.recv_from(&mut packet).is_err());
+
+    let observer_route = private_route("worker-b", "observer", observer, "team");
+    let mut moved_route = private_route("worker-a", "b", b, "team");
+    moved_route.machine_dns_name = Some("new-b.machine.private".into());
+    let moved_name = "new-b.machine.private";
+    let observer_dns = DnsView::default();
+    let (_, answers) = authorized_routes(&[route_proof(&observer_route)], &[route_proof(&moved_route)]);
+    observer_dns.replace(Some(DnsEntries { deadline: deadline(), answers }));
+    router_b.ensure_dns(&db, "managed", observer_dns.clone()).unwrap();
+    assert_eq!(dns_query(&observer_socket, gateway, moved_name), (0, vec![IpAddr::V4(b)]));
+
+    // Replace the published address for the same logical machine.
+    let readdressed = "10.88.0.3".parse().unwrap();
+    let address_guest = guest(&router_a, "pnewaddress", readdressed, gateway, true);
+    let listener = inside(address_guest.as_fd(), || TcpListener::bind((readdressed, service.port())).unwrap());
+    moved_route.private_ipv4 = readdressed;
+    moved_route.attachment_revision += 1;
+    let (pairs_to_guest, answers) = authorized_routes(&[route_proof(&observer_route)], &[route_proof(&moved_route)]);
+    let (pairs_to_observer, _) = authorized_routes(&[route_proof(&moved_route)], &[route_proof(&observer_route)]);
+    a_link.apply(&a_config, vec![("worker-b".into(), observer)], pairs_to_observer, deadline()).unwrap();
+    b_link.apply(&b_config, vec![("worker-a".into(), readdressed)], pairs_to_guest, deadline()).unwrap();
+    observer_dns.replace(Some(DnsEntries { deadline: deadline(), answers }));
+    let (status, addresses) = dns_query(&observer_socket, gateway, moved_name);
+    assert_eq!((status, addresses.as_slice()), (0, &[IpAddr::V4(readdressed)][..]));
+    let endpoint = SocketAddr::new(addresses[0], service.port());
+    let mut client = inside(observer_guest.as_fd(), || TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).unwrap());
+    let (mut backend, _) = listener.accept().unwrap();
+    client.write_all(b"W").unwrap();
+    backend.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"W");
 }
 
 #[test]
