@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 #[path = "network_kernel.rs"]
 mod kernel;
-pub(crate) use kernel::{cleanup_pins, published_port_absent, KernelProof};
+pub(crate) use kernel::{cleanup_pins, probe_json, published_port_absent, KernelProof};
 
 #[path = "network_peer_link.rs"]
 mod peer_link;
@@ -45,6 +45,7 @@ pub struct PrivateRouter {
     gateway: Ipv4Addr,
     mask: u32,
     dns: Option<Arc<crate::network_dns::Resolver>>,
+    egress: crate::network_egress::Firewall,
     host_bound_routes: crate::host_bound::Routes,
     host_bound_relay: Option<Arc<crate::host_bound::Relay>>,
 }
@@ -121,6 +122,7 @@ impl PrivateRouter {
             gateway,
             mask,
             dns: None,
+            egress: Default::default(),
             host_bound_routes: Default::default(),
             host_bound_relay: None,
         };
@@ -200,6 +202,15 @@ impl PrivateRouter {
 
     pub(crate) fn idle(&self) -> bool {
         Arc::strong_count(&self.namespace) == 1
+    }
+
+    pub(crate) fn apply_egress(
+        &self,
+        source: Ipv4Addr,
+        policy: crate::network_egress::Policy,
+        recovering: bool,
+    ) -> io::Result<()> {
+        self.egress.install(self.namespace.as_ref(), self.gateway, source, policy, recovering)
     }
 
     pub(crate) fn ensure_dns(&mut self, catalog: &Path, network: &str, overlay: crate::network::overlay::DnsView) -> io::Result<()> {

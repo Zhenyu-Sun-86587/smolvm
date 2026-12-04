@@ -79,7 +79,7 @@ pub(crate) struct ReleaseNetwork {
 pub(crate) struct NetworkReservation {
     pub(crate) attachment_id: String,
     pub(crate) operation_id: String,
-    instance_id: String,
+    pub(crate) instance_id: String,
     pub(crate) network_id: String,
     pub(crate) route_domain_id: String,
     pub(crate) device_id: String,

@@ -172,6 +172,7 @@ impl PrivateRouter {
             gateway,
             mask: super::mask(prefix)?,
             dns: None,
+            egress: Default::default(),
             host_bound_routes: Default::default(),
             host_bound_relay: None,
         })
@@ -351,8 +352,8 @@ impl QuarantinedPort {
             router_loopback,
             route_rules(router_ns)?,
             route_rules(port_ns)?,
-            firewall(port_ns, true)?,
-            firewall(router_ns, include_overlay)?,
+            firewall(port_ns, false, true)?,
+            firewall(router_ns, true, include_overlay)?,
             sysctl,
         ]);
         let bytes = serde_json::to_vec(&value).map_err(io::Error::other)?;
@@ -419,18 +420,22 @@ fn routes(namespace: BorrowedFd<'_>) -> io::Result<Value> {
     Ok(raw)
 }
 
-fn firewall(namespace: BorrowedFd<'_>, include_overlay: bool) -> io::Result<Value> {
+fn firewall(namespace: BorrowedFd<'_>, router: bool, include_overlay: bool) -> io::Result<Value> {
     let mut raw = probe_json(namespace, "nft", &["-j", "list", "ruleset"])?;
     let rows = raw["nftables"]
         .as_array_mut()
         .ok_or_else(|| io::Error::other("invalid nftables inventory"))?;
-    // Membership sets are shared mutable authorization, independently
-    // reconstructed from the Worker catalog before an old port is adopted.
+    // Membership and source egress tables are mutable authorization.
+    // The Worker reconstructs them from its catalog before adopting a port.
     rows.retain(|row| {
         row.get("metainfo").is_none() && !row.as_object().is_some_and(|row| {
             row.iter().any(|(kind, entry)| {
                 let table = if kind == "table" { &entry["name"] } else { &entry["table"] };
-                table == "sm_membership" || (!include_overlay && table == "sm_overlay")
+                table == "sm_membership"
+                    || (!include_overlay && table == "sm_overlay")
+                    || (router && entry["family"] == "ip" && table.as_str().is_some_and(
+                        |name| name.starts_with(crate::network_egress::TABLE_PREFIX),
+                    ))
             })
         })
     });
@@ -458,7 +463,7 @@ fn read_setting(namespace: BorrowedFd<'_>, key: &str) -> io::Result<String> {
         .map_err(io::Error::other)
 }
 
-fn probe_json(namespace: BorrowedFd<'_>, program: &str, args: &[&str]) -> io::Result<Value> {
+pub(crate) fn probe_json(namespace: BorrowedFd<'_>, program: &str, args: &[&str]) -> io::Result<Value> {
     serde_json::from_slice(&probe(namespace, program, args)?).map_err(io::Error::other)
 }
 

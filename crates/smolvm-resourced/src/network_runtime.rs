@@ -6,6 +6,7 @@ use crate::network::topology::{
 };
 use crate::network::{overlay, NamespaceIdentity, PreparedTapPort};
 use crate::network_catalog::NetworkReservation;
+use crate::network_egress::{self, Policy};
 use crate::network_lease_catalog::{AttachmentDescriptor, TapLease};
 use crate::network_memberships::{self, Membership};
 use crate::network_peering::Peering;
@@ -265,6 +266,8 @@ impl NetworkRuntime {
             overlay::clear_inherited_link(router.namespace()).map_err(host_error)?;
             router.apply_membership_filter(&[], &[], false).map_err(host_error)?;
         }
+        let policy = network_egress::read(catalog, &lease.instance_id)?;
+        router.apply_egress(lease.attachment.private_ipv4, policy, true).map_err(host_error)?;
         catalog.adopt_published_tap(lease)?;
         port.adopt_recovered(router.clone(), !held_migration);
         self.routers
@@ -321,6 +324,52 @@ impl NetworkRuntime {
         }
         self.reconcile_memberships(catalog)?;
         self.reconcile_overlay(catalog)
+    }
+
+    fn egress_port(&self, catalog: &Catalog, execution: &Execution) -> Result<(&PrivateRouter, Ipv4Addr)> {
+        catalog.ready()?;
+        let leases = catalog.tap_leases_for_execution(execution)?;
+        let [lease] = leases.as_slice() else {
+            return Err(Fault::new("E_CAPABILITY_UNSUPPORTED", "egress policy requires one self-host uplink"));
+        };
+        if lease.state != "attached" || lease.gate != "open" || !self.ports.contains_key(&lease.attachment.attachment_id) {
+            return Err(unknown_attachment());
+        }
+        let router = self.routers.get(&lease.attachment.route_domain_id).ok_or_else(unknown_attachment)?;
+        if !network_egress::has_uplink(router.namespace()).map_err(host_error)? {
+            return Err(Fault::new("E_CAPABILITY_UNSUPPORTED", "the self-host IPv4 uplink is unavailable"));
+        }
+        Ok((router, lease.attachment.private_ipv4))
+    }
+
+    pub(crate) fn get_egress(&self, catalog: &Catalog, execution: &Execution) -> Result<Policy> {
+        let (router, source) = self.egress_port(catalog, execution)?;
+        let policy = network_egress::read(catalog, &execution.instance_id)?;
+        // Recover a recorded revision whose final firewall transaction failed.
+        router.apply_egress(source, policy.clone(), false).map_err(host_error)?;
+        Ok(policy)
+    }
+
+    pub(crate) fn apply_egress(&self, catalog: &Catalog, execution: &Execution, desired: Policy) -> Result<Policy> {
+        desired.validate()?;
+        let (router, source) = self.egress_port(catalog, execution)?;
+        let current = network_egress::read(catalog, &execution.instance_id)?;
+        if desired != current {
+            if desired.policy_revision <= current.policy_revision {
+                return Err(Fault::new("E_STALE_REVISION", "egress policy revision changed"));
+            }
+            // Install a restrictive fence before making the new revision durable.
+            let fence = Policy { deny_all: true, ..Policy::default() };
+            router.apply_egress(source, fence, false).map_err(host_error)?;
+            if let Err(error) = network_egress::record(catalog, &execution.instance_id, &desired) {
+                if let Err(restore) = router.apply_egress(source, current, false) {
+                    eprintln!("unable to restore previous egress policy after catalog failure: {restore}");
+                }
+                return Err(error);
+            }
+        }
+        router.apply_egress(source, desired.clone(), false).map_err(host_error)?;
+        Ok(desired)
     }
 
     pub(crate) fn apply_host_bound(
@@ -486,6 +535,8 @@ impl NetworkRuntime {
                 return Err(host_error(error));
             }
         };
+        let policy = network_egress::read(catalog, &reservation.instance_id)?;
+        router.apply_egress(reservation.private_ipv4, policy, true).map_err(host_error)?;
         let descriptor = descriptor(reservation, mac, &port);
         let lease =
             catalog.record_quarantined_tap(&operation, &hex::encode(lease_id), &descriptor)?;
@@ -777,6 +828,9 @@ impl NetworkRuntime {
             .get_mut(attachment_id)
             .ok_or_else(unknown_attachment)?;
         port.fence().map_err(host_error)?;
+        if let Some(router) = self.routers.get(&lease.attachment.route_domain_id) {
+            router.apply_egress(lease.attachment.private_ipv4, Policy::default(), false).map_err(host_error)?;
+        }
         catalog.retire_fenced_tap(lease)?;
         self.ports.remove(attachment_id);
         if let Err(error) = self.packet_wake.closed_port(catalog, &self.ports, lease) {
