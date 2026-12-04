@@ -193,6 +193,29 @@ pub(crate) fn queue_rollback(
     queue(catalog, &request, Input { name: name.into(), hostname: None, capture_id: restore_capture_id.into(), mode, network_id: None, network_policy: None }, Some(&parent.operation_id), false)
 }
 
+fn retained_hibernation_branch(
+    catalog: &Catalog,
+    original: &Operation,
+    capture_id: &str,
+    target_epoch: i64,
+    mode: RestoreMode,
+    predecessor: Option<&str>,
+) -> Result<bool> {
+    if mode != RestoreMode::CloneConflicts || target_epoch != 0 || predecessor.is_some()
+        || original.kind != "hibernate" || original.phase != "COMPLETED"
+    {
+        return Ok(false);
+    }
+    let (source_epoch, incarnation, active) =
+        crate::catalog::binding(&catalog.db, &original.route_id, &original.instance_id)?;
+    if incarnation.is_some() || active.is_some() || source_epoch < original.expected_execution_epoch {
+        return Ok(false);
+    }
+    Ok(crate::statepoint_catalog::retained_statepoint(
+        &catalog.db, &original.route_id, &original.instance_id, source_epoch,
+    )?.as_deref() == Some(capture_id))
+}
+
 fn queue(
     catalog: &mut Catalog,
     request: &Request,
@@ -254,13 +277,17 @@ fn queue(
         && expected.execution_epoch == 0
         && predecessor.is_none()
         && input.mode == RestoreMode::CloneConflicts;
-    if (imported && !archived_target)
-        || (!imported
-            && ((point.export.purpose == Purpose::Checkpoint && same_machine)
-                != predecessor.is_some()
-                || (point.export.purpose != Purpose::Checkpoint && !same_machine)
-                || (!same_machine && expected.execution_epoch != 0)))
-    {
+    let allowed = if imported {
+        archived_target
+    } else if point.export.purpose == Purpose::Hibernate && !same_machine {
+        point.phase == "hibernated" && retained_hibernation_branch(
+            catalog, &original, &input.capture_id, expected.execution_epoch, input.mode, predecessor,
+        )?
+    } else {
+        (point.export.purpose == Purpose::Checkpoint && same_machine) == predecessor.is_some()
+            && (same_machine || expected.execution_epoch == 0)
+    };
+    if !allowed {
         return Err(Fault::new(
             "E_FENCE_UNPROVEN",
             "capture cannot restore to this target slot",
@@ -538,4 +565,54 @@ pub(crate) fn fail(catalog: &Catalog, id: &str, fault: &Fault) -> Result<()> {
         params![fault.code, fault.message, id],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hibernated_branch_requires_the_retained_cut_and_a_fresh_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("catalog.sqlite"), "boot", "session").unwrap();
+        let bundle = format!("sha256:{}", "2".repeat(64));
+        let digest = format!("sha256:{}", "3".repeat(64));
+        catalog.register_bundle(&bundle, &digest).unwrap();
+        catalog.db.execute_batch(
+            "INSERT INTO operations SELECT 'sleep','hibernate',executable_sha256,'deep','source',
+                    bundle_digest,1,'old-vmm','COMPLETED','NONE',2 FROM runtime_bundles;
+             INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,
+                    host_boot_id,pid,pid_start_time,uid,phase,last_operation_id)
+             SELECT 'old-vmm','deep','source',1,bundle_digest,'boot',123,1,1001,
+                    'exited','sleep' FROM runtime_bundles;
+             INSERT INTO instance_bindings VALUES('deep','source',1,NULL,NULL);
+             INSERT INTO resources VALUES('point-object','descriptor','available','durable',1,'{}','digest','sleep',1);
+             INSERT INTO statepoints VALUES('point','point-object','point-object','sleep','old-vmm',
+                    '{\"purpose\":\"hibernate\"}','{}','hibernated','digest',NULL,NULL,1);",
+        ).unwrap();
+        let sleep = catalog.operation("sleep").unwrap();
+        let allowed = |capture, epoch, mode, predecessor| {
+            retained_hibernation_branch(&catalog, &sleep, capture, epoch, mode, predecessor).unwrap()
+        };
+        let clone = RestoreMode::CloneConflicts;
+        assert!(allowed("point", 0, clone, None));
+        assert!(!allowed("old-point", 0, clone, None));
+        assert!(!allowed("point", 1, clone, None));
+        assert!(!allowed("point", 0, RestoreMode::Exact, None));
+        assert!(!allowed("point", 0, clone, Some("rollback")));
+        catalog.db.execute("UPDATE instance_bindings SET active_operation_id='sleep'", []).unwrap();
+        assert!(!allowed("point", 0, clone, None));
+        catalog.db.execute("UPDATE instance_bindings SET active_operation_id=NULL,incarnation_id='old-vmm'", []).unwrap();
+        assert!(!allowed("point", 0, clone, None));
+        catalog.db.execute_batch(
+            "INSERT INTO operations SELECT 'woke','restore_target',executable_sha256,'deep','source',
+                    bundle_digest,1,NULL,'COMPLETED','NONE',2 FROM runtime_bundles;
+             INSERT INTO executions(incarnation_id,route_id,instance_id,execution_epoch,bundle_digest,
+                    host_boot_id,pid,pid_start_time,uid,phase,last_operation_id)
+             SELECT 'new-vmm','deep','source',2,bundle_digest,'boot',124,1,1001,
+                    'exited','woke' FROM runtime_bundles;
+             UPDATE instance_bindings SET execution_epoch=2,incarnation_id=NULL;",
+        ).unwrap();
+        assert!(!allowed("point", 0, clone, None));
+    }
 }
