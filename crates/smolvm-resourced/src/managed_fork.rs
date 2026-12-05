@@ -386,9 +386,9 @@ pub(crate) fn submit_with(
     let (session, token, anchor) = if inv.source_disposition == "STANDBY" {
         let (standby_session, standby_token, anchor) = standby_scope(c, incarnation)?;
         // Keep the Guest parked under its original token while assigning a
-        // fresh capture transaction to each Fork. Older VMMs accept only the
-        // original combined scope for Native capture.
-        if selected == "kernel_cow" || (fork && inv.separate_native_standby_scope == Some(true)) {
+        // fresh transaction to each capture. A previous capture can finish
+        // while the same Guest Standby remains active.
+        if selected == "kernel_cow" || inv.separate_native_standby_scope == Some(true) {
             let last = inv.last_session.max(standby_session);
             (crate::native_operations::next_session(c, incarnation, last)?, nonce()?, anchor)
         } else {
