@@ -796,7 +796,7 @@ fn source_plan(catalog: &Catalog, input: &Input) -> Result<(Execution, managed::
         None => return Err(unsupported("a held migration requires a live source")),
     };
     let op = catalog.operation(&execution.last_operation_id)?;
-    let plan = managed::plan(catalog, &op)?
+    let mut plan = managed::plan(catalog, &op)?
         .filter(|_| op.phase == "COMPLETED")
         .ok_or_else(|| unsupported("source has no complete managed disk provenance"))?;
     if plan.machine.name != ep.runtime_name {
@@ -804,6 +804,7 @@ fn source_plan(catalog: &Catalog, input: &Input) -> Result<(Execution, managed::
             "source managed launch differs from the migration ticket",
         ));
     }
+    plan.machine.use_attached_root_id(&plan.devices);
     Ok((execution, plan))
 }
 

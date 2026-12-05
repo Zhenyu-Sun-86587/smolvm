@@ -103,6 +103,28 @@ pub struct Plan {
     pub boot_environment: Option<crate::boot_environment::Attempt>,
 }
 
+impl Machine {
+    pub(crate) fn use_attached_root_id(&mut self, devices: &[Device]) {
+        // A fenced System restart can request a new root attachment ID while
+        // reattaching the original slot. Keep the request for launch replay;
+        // a capture or migration must use the identity the VMM actually opened.
+        let (Some(root), Some(attached)) = (self.disks.first_mut(), devices.first()) else {
+            return;
+        };
+        if self.boot_profile == "system-debian-v1"
+            && root.device_id == "root"
+            && root.role == "root"
+            && root.volume_id.is_none()
+            && attached.disk.device_id == root.device_id
+            && attached.disk.role == root.role
+            && attached.disk.read_only == root.read_only
+            && attached.reattach
+        {
+            root.attachment_id.clone_from(&attached.disk.attachment_id);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Restore {
     pub batch_id: String,

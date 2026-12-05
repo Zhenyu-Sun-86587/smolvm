@@ -1808,11 +1808,14 @@ fn dispatch_children(c: &mut Catalog, j: &Job) -> Result<()> {
             Err(error) => return Err(error),
         }
         let parent = c.operation_head(&j.id)?;
-        let (template, disks, namespace): (String, String, String) = c.db.query_row(
-            "SELECT template,disk_json,serve_instance FROM managed_fork_batches WHERE operation_id=?",
-            [&j.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let (template, disks, namespace, source_devices): (String, String, String, String) = c.db.query_row(
+            "SELECT b.template,b.disk_json,b.serve_instance,m.devices_json FROM managed_fork_batches b
+             JOIN managed_launches m ON m.incarnation_id=b.source_incarnation WHERE b.operation_id=?",
+            [&j.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let mut base: Machine = serde_json::from_str(&template).map_err(invalid)?;
+        let source_devices: Vec<crate::managed::Device> = serde_json::from_str(&source_devices).map_err(invalid)?;
+        base.use_attached_root_id(&source_devices);
         let disks: BTreeMap<String, (String, String)> = serde_json::from_str(&disks).map_err(invalid)?;
         base.memory_fork_profile = j.kernel_cow.then(|| PROFILE.to_owned());
         if !j.kernel_cow {

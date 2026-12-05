@@ -309,6 +309,7 @@ fn queue(
         BTreeMap::new()
     };
     let mut machine = source_plan.machine;
+    machine.use_attached_root_id(&source_plan.devices);
     if let Some(policy) = input.network_policy {
         if machine.network_policy.as_ref().is_some_and(|source| source.isolated) && !policy.isolated {
             return Err(invalid("restore cannot remove the captured isolation"));
