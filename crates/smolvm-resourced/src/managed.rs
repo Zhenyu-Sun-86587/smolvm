@@ -192,7 +192,9 @@ impl Machine {
             Some(false) => false,
             None => auto && crate::trusted_memory::domain(db, Some(serve))? == Some(serve),
         };
-        self.hugepage_2mb = options.hugepage_2mb && !self.trusted_memory_merge;
+        self.hugepage_2mb = options.hugepage_2mb
+            && !self.trusted_memory_merge
+            && (!self.kernel_cow() || crate::managed_kernel_cow::pmd_supported());
         Ok(())
     }
 
