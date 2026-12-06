@@ -3409,7 +3409,13 @@ impl AgentManager {
             }
             AgentState::Stopping => {
                 if self.wait_for_stop()? == AgentState::Running {
-                    return Ok(false);
+                    if self.try_connect_existing().is_some() {
+                        return Ok(false);
+                    }
+                    return Err(Error::agent(
+                        "ensure running",
+                        "VM stop failed and agent remains unreachable",
+                    ));
                 }
                 self.start()?;
                 Ok(true)

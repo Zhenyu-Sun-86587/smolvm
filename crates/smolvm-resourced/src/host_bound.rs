@@ -269,7 +269,7 @@ impl Relay {
                                         revents: 0,
                                     };
                                     // SAFETY: pfd is a valid pollfd referencing the live TcpListener.
-                                    unsafe { libc::poll(&mut pfd, 1, 100) };
+                                    unsafe { libc::poll(&mut pfd, 1, 25) };
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                                 Err(_) => break,

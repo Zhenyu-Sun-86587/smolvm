@@ -42,8 +42,8 @@ python3 ../ops/bench.py --target local --storage ext4 --profile kcow-fork --repe
 ```
 
 See `../ops/README.md` for available profiles (`warm-ssh`, `kcow-fork`,
-`live-migration`, `full-local`, `dual-host`), artifact layout, and structured
-report outputs.
+`live-migration`, `full`), targets (`--target local`, `--target dual-host`),
+artifact layout, and structured report outputs (run from `smolvm/` root).
 
 > Note: The former standalone `scripts/deep/bench-managed-runtime.py` harness
 > (including its libkrun `KRUN_BLOCK_READ_LANES` lane sweep and durable

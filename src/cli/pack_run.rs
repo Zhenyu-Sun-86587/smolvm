@@ -1220,28 +1220,30 @@ fn wait_for_agent(
         if !rung {
             rung = ready_doorbell.is_some_and(|listener| listener.accept().is_ok());
         }
-        if (rung || Instant::now() >= next_probe) && vsock_path.exists() {
+        if rung || Instant::now() >= next_probe {
             next_probe = Instant::now() + poll_interval;
-            // Connect opens the Unix socket to the muxer, but the guest agent
-            // may not be listening on vsock port 6000 yet. We must ping to
-            // verify end-to-end connectivity before declaring the agent ready.
-            match AgentClient::connect(vsock_path) {
-                Ok(mut client) => match client.ping() {
-                    Ok(_) => {
-                        if debug {
-                            eprintln!(
-                                "debug: agent ready after {:.1}s",
-                                start.elapsed().as_secs_f64()
-                            );
+            if vsock_path.exists() {
+                // Connect opens the Unix socket to the muxer, but the guest agent
+                // may not be listening on vsock port 6000 yet. We must ping to
+                // verify end-to-end connectivity before declaring the agent ready.
+                match AgentClient::connect(vsock_path) {
+                    Ok(mut client) => match client.ping() {
+                        Ok(_) => {
+                            if debug {
+                                eprintln!(
+                                    "debug: agent ready after {:.1}s",
+                                    start.elapsed().as_secs_f64()
+                                );
+                            }
+                            return Ok(client);
                         }
-                        return Ok(client);
-                    }
+                        Err(_) => {
+                            // Muxer accepted but guest agent not ready yet
+                        }
+                    },
                     Err(_) => {
-                        // Muxer accepted but guest agent not ready yet
+                        // Socket exists but not connectable yet
                     }
-                },
-                Err(_) => {
-                    // Socket exists but not connectable yet
                 }
             }
         }

@@ -326,7 +326,7 @@ pub fn stop_all(timeout_override: Option<Duration>) -> io::Result<()> {
         STOPPING.store(true, Ordering::SeqCst);
     }
     let workloads = std::mem::take(&mut state.workloads);
-    stop_with_pidfd(
+    let result = stop_with_pidfd(
         workloads
             .into_iter()
             .map(|workload| Workload {
@@ -349,52 +349,84 @@ pub fn stop_all(timeout_override: Option<Duration>) -> io::Result<()> {
                     )
                 };
                 if rc == 0 {
-                    return;
+                    return Ok(());
                 }
                 let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    return Ok(());
+                }
                 if err.raw_os_error() != Some(libc::ENOSYS) {
-                    return;
+                    return Err(err);
                 }
             }
             #[cfg(not(target_os = "linux"))]
             let _ = pidfd;
             // SAFETY: kill takes no pointers; reached only when pidfd_open or
-            // pidfd_send_signal is unsupported by the host kernel.
-            unsafe { libc::kill(pid as libc::pid_t, signal) };
+            // pidfd_send_signal returns ENOSYS on the host kernel.
+            let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
         },
     );
+    if let Err((remaining, error)) = result {
+        state.workloads = remaining;
+        return Err(error);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
-    stop_with_pidfd(workloads, |pid, _pidfd, signal| send(pid, signal));
+    let _ = stop_with_pidfd(workloads, |pid, _pidfd, signal| {
+        send(pid, signal);
+        Ok(())
+    });
 }
 
-fn open_verified_target(target: &StopTarget) -> Option<(u32, Option<OwnedFd>)> {
-    let pid = target.alive()?;
+fn open_verified_target(target: &StopTarget) -> std::io::Result<Option<(u32, Option<OwnedFd>)>> {
+    let Some(pid) = target.alive() else {
+        return Ok(None);
+    };
     match open_pidfd(pid) {
         PidfdOpen::Opened(fd) => {
             // Re-verify identity after opening pidfd; if the original process
             // exited or the PID was reused, drop the handle and do NOT signal.
             if target.alive() == Some(pid) {
-                Some((pid, Some(fd)))
+                Ok(Some((pid, Some(fd))))
             } else {
-                None
+                Ok(None)
             }
         }
-        PidfdOpen::Gone => None,
+        PidfdOpen::Gone => Ok(None),
         PidfdOpen::Unsupported => {
             if target.alive() == Some(pid) {
-                Some((pid, None))
+                Ok(Some((pid, None)))
             } else {
-                None
+                Ok(None)
+            }
+        }
+        PidfdOpen::Failed(err) => {
+            if target.alive() == Some(pid) {
+                Err(err)
+            } else {
+                Ok(None)
             }
         }
     }
 }
 
-fn stop_with_pidfd(workloads: Vec<Workload>, send: impl Fn(u32, Option<&OwnedFd>, i32)) {
+fn stop_with_pidfd(
+    workloads: Vec<Workload>,
+    send: impl Fn(u32, Option<&OwnedFd>, i32) -> std::io::Result<()>,
+) -> std::result::Result<(), (Vec<Workload>, io::Error)> {
     struct WaitingWorkload {
         workload: Workload,
         pid: u32,
@@ -404,12 +436,34 @@ fn stop_with_pidfd(workloads: Vec<Workload>, send: impl Fn(u32, Option<&OwnedFd>
 
     let started = Instant::now();
     let mut waiting = Vec::new();
+    let mut failed_workloads = Vec::new();
+    let mut first_error: Option<io::Error> = None;
     for workload in workloads {
-        let Some((pid, pidfd)) = open_verified_target(&workload.target) else {
-            continue;
+        let target = match open_verified_target(&workload.target) {
+            Ok(Some(target)) => target,
+            Ok(None) => continue,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(io::Error::other(format!(
+                        "failed to open verified pidfd for workload: {err}"
+                    )));
+                }
+                failed_workloads.push(workload);
+                continue;
+            }
         };
+        let (pid, pidfd) = target;
         if workload.timeout.is_zero() {
-            send(pid, pidfd.as_ref(), libc::SIGKILL);
+            if let Err(err) = send(pid, pidfd.as_ref(), libc::SIGKILL) {
+                if workload.target.alive().is_some() {
+                    if first_error.is_none() {
+                        first_error = Some(io::Error::other(format!(
+                            "failed to SIGKILL workload pid {pid}: {err}"
+                        )));
+                    }
+                    failed_workloads.push(workload);
+                }
+            }
             continue;
         }
         info!(
@@ -418,7 +472,17 @@ fn stop_with_pidfd(workloads: Vec<Workload>, send: impl Fn(u32, Option<&OwnedFd>
             timeout_secs = workload.timeout.as_secs(),
             "stopping the workload"
         );
-        send(pid, pidfd.as_ref(), workload.signal);
+        if let Err(err) = send(pid, pidfd.as_ref(), workload.signal) {
+            if workload.target.alive().is_some() {
+                if first_error.is_none() {
+                    first_error = Some(io::Error::other(format!(
+                        "failed to signal workload pid {pid}: {err}"
+                    )));
+                }
+                failed_workloads.push(workload);
+                continue;
+            }
+        }
         let poll_pidfd = pidfd.is_some();
         waiting.push(WaitingWorkload {
             workload,
@@ -428,23 +492,42 @@ fn stop_with_pidfd(workloads: Vec<Workload>, send: impl Fn(u32, Option<&OwnedFd>
         });
     }
     while !waiting.is_empty() {
-        waiting.retain(|entry| match entry.workload.target.alive() {
-            None => false,
-            Some(pid) if started.elapsed() >= entry.workload.timeout => {
-                warn!(
-                    pid,
-                    timeout_secs = entry.workload.timeout.as_secs(),
-                    "workload did not exit after its stop signal; killing it"
-                );
-                if pid == entry.pid {
-                    send(pid, entry.pidfd.as_ref(), libc::SIGKILL);
-                } else if let Some((fresh_pid, fresh_fd)) = open_verified_target(&entry.workload.target) {
-                    send(fresh_pid, fresh_fd.as_ref(), libc::SIGKILL);
+        let mut next_waiting = Vec::with_capacity(waiting.len());
+        for entry in waiting {
+            match entry.workload.target.alive() {
+                None => {}
+                Some(pid) if started.elapsed() >= entry.workload.timeout => {
+                    warn!(
+                        pid,
+                        timeout_secs = entry.workload.timeout.as_secs(),
+                        "workload did not exit after its stop signal; killing it"
+                    );
+                    let kill_result = if pid == entry.pid {
+                        send(pid, entry.pidfd.as_ref(), libc::SIGKILL)
+                    } else {
+                        match open_verified_target(&entry.workload.target) {
+                            Ok(Some((fresh_pid, fresh_fd))) => {
+                                send(fresh_pid, fresh_fd.as_ref(), libc::SIGKILL)
+                            }
+                            Ok(None) => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    };
+                    if let Err(err) = kill_result {
+                        if entry.workload.target.alive().is_some() {
+                            if first_error.is_none() {
+                                first_error = Some(io::Error::other(format!(
+                                    "failed to escalate SIGKILL for workload pid {pid}: {err}"
+                                )));
+                            }
+                            failed_workloads.push(entry.workload);
+                        }
+                    }
                 }
-                false
+                Some(_) => next_waiting.push(entry),
             }
-            Some(_) => true,
-        });
+        }
+        waiting = next_waiting;
         if waiting.is_empty() {
             break;
         }
@@ -491,12 +574,17 @@ fn stop_with_pidfd(workloads: Vec<Workload>, send: impl Fn(u32, Option<&OwnedFd>
     if elapsed > STOP_POLL {
         info!(elapsed_ms = elapsed.as_millis(), "workloads stopped");
     }
+    if let Some(error) = first_error {
+        return Err((failed_workloads, error));
+    }
+    Ok(())
 }
 
 enum PidfdOpen {
     Opened(OwnedFd),
     Gone,
     Unsupported,
+    Failed(std::io::Error),
 }
 
 fn open_pidfd(pid: u32) -> PidfdOpen {
@@ -508,13 +596,18 @@ fn open_pidfd(pid: u32) -> PidfdOpen {
             // SAFETY: fd is a freshly opened descriptor owned exclusively here.
             return PidfdOpen::Opened(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
         }
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            return PidfdOpen::Gone;
-        }
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ESRCH) => PidfdOpen::Gone,
+            Some(libc::ENOSYS) => PidfdOpen::Unsupported,
+            _ => PidfdOpen::Failed(err),
+        };
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = pid;
-    PidfdOpen::Unsupported
+    {
+        let _ = pid;
+        PidfdOpen::Unsupported
+    }
 }
 
 #[cfg(test)]

@@ -491,6 +491,7 @@ pub(crate) fn wait_for_clone_worker_ready(
                     }
                     let n = n as usize;
                     let mut off = 0usize;
+                    let active_wd = state.1;
                     while off + hdr_len <= n {
                         // SAFETY: off + hdr_len <= n and read_unaligned handles alignment.
                         let ev = unsafe {
@@ -498,7 +499,10 @@ pub(crate) fn wait_for_clone_worker_ready(
                                 drain.as_ptr().add(off).cast::<libc::inotify_event>(),
                             )
                         };
-                        if (ev.mask & invalidation) != 0 {
+                        let is_overflow = (ev.mask & libc::IN_Q_OVERFLOW) != 0;
+                        let is_current_invalidation =
+                            ev.wd == active_wd && (ev.mask & invalidation) != 0;
+                        if is_overflow || is_current_invalidation {
                             needs_reattach = true;
                         }
                         let step = hdr_len.saturating_add(ev.len as usize);
