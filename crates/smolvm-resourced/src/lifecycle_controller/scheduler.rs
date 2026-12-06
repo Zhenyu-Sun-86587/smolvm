@@ -586,6 +586,8 @@ fn finish_failed_demands(db: &Connection, d: &Decision, restore_failed: bool) ->
 fn share_ready_access(tx: &Transaction<'_>, instance: &str, wake: &str) -> Result<()> {
     // These pending records already carry entry authorization. Current
     // credential and endpoint authority are still checked before any stream.
+    // Packet demands are promoted by the packet observer after rechecking
+    // the current TAP leases and rule revision, then recording its receipt.
     tx.execute(
         "UPDATE lifecycle_protections AS p SET kind='hold',state='active',
              incarnation_id=b.incarnation_id,epoch=b.execution_epoch,revision=p.revision+1
@@ -593,7 +595,9 @@ fn share_ready_access(tx: &Transaction<'_>, instance: &str, wake: &str) -> Resul
          WHERE b.route_id='deep' AND b.instance_id=?1 AND e.phase='registered'
            AND e.execution_epoch=b.execution_epoch AND p.instance_id=b.instance_id
            AND p.wake_operation=?2 AND p.kind='wake' AND p.state='pending'
-           AND p.authorization_revision>0 AND p.endpoint_revision>0",
+           AND p.authorization_revision>0 AND p.endpoint_revision>0
+           AND NOT EXISTS (SELECT 1 FROM private_packet_wake_demands d
+                           WHERE d.instance_id=p.instance_id AND d.protection_id=p.id)",
         params![instance,wake],
     )?;
     Ok(())
