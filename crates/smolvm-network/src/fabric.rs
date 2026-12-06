@@ -287,7 +287,14 @@ fn run_accept_loop(
                     .spawn(move || run_peer_reader(stream, reader_queues, gateway_mac, guest_mac));
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(SHUTDOWN_POLL);
+                use std::os::fd::AsRawFd;
+                let mut pfd = libc::pollfd {
+                    fd: lease.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd is a valid pollfd referencing the live UnixListener.
+                unsafe { libc::poll(&mut pfd, 1, SHUTDOWN_POLL.as_millis() as libc::c_int) };
             }
             Err(_) => return,
         }

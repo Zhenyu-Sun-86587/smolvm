@@ -551,14 +551,41 @@ fn run_command(
                 .write_all(data.as_bytes())?;
         }
         let deadline = Instant::now() + HOST_COMMAND_TIMEOUT;
+        // SAFETY: pidfd_open takes a child pid and 0 flags, returning a new fd or -1.
+        let pidfd = {
+            use std::os::fd::FromRawFd;
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0 as libc::c_uint) };
+            (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) })
+        };
         while child.try_wait()?.is_none() {
-            if Instant::now() >= deadline {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("{program} did not complete"),
                 ));
+            };
+            if let Some(ref fd) = pidfd {
+                let mut pfd = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let wait_ms = remaining
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: pfd is a valid single pollfd entry for the duration of poll.
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
             }
-            thread::sleep(Duration::from_millis(10));
+            let wait_ms = remaining
+                .min(Duration::from_millis(10))
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: null pollfd with 0 count sleeps for at most wait_ms.
+            unsafe { libc::poll(std::ptr::null_mut(), 0, wait_ms) };
         }
         Ok(())
     })();

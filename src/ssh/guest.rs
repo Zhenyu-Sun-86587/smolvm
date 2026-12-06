@@ -11,18 +11,23 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
-struct ActiveThread(Arc<AtomicUsize>);
+struct ActiveThread {
+    count: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
 impl ActiveThread {
-    fn new(count: Arc<AtomicUsize>) -> Self {
+    fn new(count: Arc<AtomicUsize>, drained: Arc<Notify>) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+        Self { count, drained }
     }
 }
 impl Drop for ActiveThread {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained.notify_waiters();
+        }
     }
 }
 
@@ -58,6 +63,7 @@ pub(super) fn start(
     expected_host: Arc<russh::keys::PublicKey>,
     operation: Operation,
     active: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
 ) -> (tokio::task::JoinHandle<()>, mpsc::Sender<Action>) {
     let (controls, mut requests) = mpsc::channel::<Action>(16);
     let task = tokio::spawn(async move {
@@ -103,7 +109,7 @@ pub(super) fn start(
         let session_id = format!("{:032x}", rand::random::<u128>());
         let control_machine = machine.clone();
         let control_id = session_id.clone();
-        let count = ActiveThread::new(active.clone());
+        let count = ActiveThread::new(active.clone(), drained.clone());
         let spawned = std::thread::Builder::new()
             .name("ssh-guest".into())
             .spawn(move || {
@@ -171,7 +177,7 @@ pub(super) fn start(
             while let Some(action) = requests.recv().await {
                 let machine = control_machine.clone();
                 let id = control_id.clone();
-                let count = ActiveThread::new(active.clone());
+                let count = ActiveThread::new(active.clone(), drained.clone());
                 let result = tokio::task::spawn_blocking(move || {
                     let _count = count;
                     let manager = AgentManager::for_vm(&machine)?;

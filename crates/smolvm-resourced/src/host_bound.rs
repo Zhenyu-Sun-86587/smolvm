@@ -262,7 +262,14 @@ impl Relay {
                                 }
                                 Ok(_) => {}
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                    thread::sleep(Duration::from_millis(25))
+                                    use std::os::fd::AsRawFd;
+                                    let mut pfd = libc::pollfd {
+                                        fd: socket.as_raw_fd(),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    };
+                                    // SAFETY: pfd is a valid pollfd referencing the live TcpListener.
+                                    unsafe { libc::poll(&mut pfd, 1, 100) };
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                                 Err(_) => break,

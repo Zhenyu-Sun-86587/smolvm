@@ -8,7 +8,7 @@ use std::{
         Arc,
     },
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::guest;
 
@@ -21,6 +21,7 @@ pub(super) struct Metrics {
     pub(super) channels: AtomicUsize,
     pub(super) max_queued: AtomicUsize,
     pub(super) guest_threads: Arc<AtomicUsize>,
+    pub(super) drained: Arc<Notify>,
 }
 pub(super) struct Input {
     sender: mpsc::UnboundedSender<Option<Vec<u8>>>,
@@ -39,7 +40,9 @@ impl Drop for Input {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.metrics.channels.fetch_sub(1, Ordering::SeqCst);
+        if self.metrics.channels.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.metrics.drained.notify_waiters();
+        }
     }
 }
 pub(super) struct Handler {
@@ -193,6 +196,7 @@ impl server::Handler for Handler {
                 reply,
             },
             self.metrics.guest_threads.clone(),
+            self.metrics.drained.clone(),
         );
         input.task = Some(task);
         Ok(())
@@ -234,6 +238,7 @@ impl server::Handler for Handler {
                         .collect(),
                 },
                 self.metrics.guest_threads.clone(),
+                self.metrics.drained.clone(),
             );
             input.task = Some(task);
             input.controls = Some(controls);
@@ -297,6 +302,7 @@ impl server::Handler for Handler {
             self.expected_host.clone(),
             guest::Operation::Sftp,
             self.metrics.guest_threads.clone(),
+            self.metrics.drained.clone(),
         );
         input.task = Some(task);
         Ok(())

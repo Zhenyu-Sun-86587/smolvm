@@ -171,10 +171,16 @@ where
     };
     cancellation.cancel();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while metrics.channels.load(Ordering::SeqCst) != 0
-            || metrics.guest_threads.load(Ordering::SeqCst) != 0
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        loop {
+            let notified = metrics.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if metrics.channels.load(Ordering::SeqCst) == 0
+                && metrics.guest_threads.load(Ordering::SeqCst) == 0
+            {
+                break;
+            }
+            notified.await;
         }
     })
     .await

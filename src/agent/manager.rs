@@ -5715,8 +5715,24 @@ impl AgentManager {
                     }
                 }
             }
-            // 1ms polling during first second for sub-interval boot timing resolution;
-            // 5ms thereafter to avoid burning CPU while waiting on slow starts.
+            #[cfg(unix)]
+            if let Some(listener) = &ready_doorbell {
+                use std::os::fd::AsRawFd;
+                let wait_ms = next_socket_probe
+                    .saturating_sub(elapsed)
+                    .min(Duration::from_millis(15))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd is a valid pollfd referencing the live doorbell listener.
+                unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                continue;
+            }
+            // Bounded wait when no doorbell listener is bound.
             let poll_ms = if elapsed < Duration::from_secs(1) {
                 1
             } else {
