@@ -849,6 +849,33 @@ impl Peer {
         }
         poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn closed(&self) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use tokio::io::{unix::AsyncFd, Interest};
+
+        if self.is_closed() {
+            return;
+        }
+        // SAFETY: F_DUPFD_CLOEXEC duplicates a live fd owned by self.0.
+        let dup_fd = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return;
+        }
+        // SAFETY: dup_fd is a fresh fd owned exclusively by OwnedFd.
+        let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        let Ok(async_fd) = AsyncFd::with_interest(owned, Interest::WRITABLE) else {
+            return;
+        };
+        while !self.is_closed() {
+            let Ok(mut guard) = async_fd.ready(Interest::WRITABLE).await else {
+                return;
+            };
+            guard.clear_ready();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub(crate) async fn closed(&self) {
         while !self.is_closed() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -983,5 +1010,28 @@ mod tests {
             peer.is_closed(),
             "a disconnected client must release the supervisor"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_closed_wakes_on_full_disconnect_not_half_close() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let peer = Peer(Arc::new(unsafe {
+            std::fs::File::from_raw_fd(a.into_raw_fd())
+        }));
+        b.write_all(b"pending").unwrap();
+        b.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer.closed())
+                .await
+                .is_err(),
+            "unread data and stdin half-close must not trigger Peer::closed"
+        );
+        drop(b);
+        tokio::time::timeout(Duration::from_millis(200), peer.closed())
+            .await
+            .expect("full peer disconnect must wake Peer::closed immediately");
     }
 }

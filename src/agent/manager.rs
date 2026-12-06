@@ -2908,14 +2908,10 @@ impl AgentManager {
         // can be a moment before the VM process itself is gone (the guest
         // reboots on a panic, and the VMM exits with it). Give it that moment
         // rather than reporting a live process and losing the reason.
-        let mut exit_code = None;
-        for _ in 0..30 {
-            exit_code = process::try_wait(pid);
-            if exit_code.is_some() || !process::is_alive(pid) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let exit_code = match process::poll_for_exit(pid, std::time::Duration::from_secs(3)) {
+            Some(code) if code != process::UNKNOWN_EXIT_CODE => Some(code),
+            _ => process::try_wait(pid),
+        };
         if exit_code.is_none() && process::is_alive(pid) {
             return None;
         }

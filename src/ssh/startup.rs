@@ -300,7 +300,41 @@ async fn wait_start<R: AsyncRead + Unpin>(
 // Observe without reaping: the child pins its process-group ID until all
 // attached helpers have been signaled. A reaped PID could be reused by an
 // unrelated process group before cancellation reaches it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+async fn exited_unreaped(pid: u32) -> Result<()> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use tokio::io::{unix::AsyncFd, Interest};
+
+    // SAFETY: pidfd_open takes a pid and flags word and returns a new fd or -1.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, libc::PIDFD_NONBLOCK) };
+    if raw >= 0 {
+        // SAFETY: raw is a newly created valid fd owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+        let async_fd = AsyncFd::with_interest(owned, Interest::READABLE)
+            .context("register SSH startup pidfd")?;
+        let _guard = async_fd
+            .readable()
+            .await
+            .context("await SSH startup child exit")?;
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 && unsafe { info.si_pid() } != 0 {
+        return Ok(());
+    }
+    Err(err).context("open pidfd for SSH startup child")
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 async fn exited_unreaped(pid: u32) -> Result<()> {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };

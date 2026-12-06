@@ -4024,65 +4024,11 @@ fn read_cmdline(pid: Pid) -> Option<String> {
 ///
 /// Returns `Ok(exit_code)` on success, `Err` if timeout without force.
 pub fn stop_process(pid: Pid, timeout: Duration, force: bool) -> Result<i32> {
-    // Check if already dead
-    if !is_alive(pid) {
-        // Try to reap zombie
-        if let Some(code) = try_wait(pid) {
-            return Ok(code);
-        }
-        return Ok(0);
-    }
-
-    // Send SIGTERM
-    if !terminate(pid) {
-        // Process already dead - signal couldn't be sent.
-        // Try to get exit code; if unavailable (e.g., already reaped), use unknown.
-        return Ok(try_wait(pid).unwrap_or(UNKNOWN_EXIT_CODE));
-    }
-
-    // Wait for graceful exit
-    let start = Instant::now();
-    let poll_interval = Duration::from_millis(100);
-
-    while start.elapsed() < timeout {
-        if let Some(code) = try_wait(pid) {
-            return Ok(code);
-        }
-
-        if !is_alive(pid) {
-            // Process died during wait - get exit code or return unknown.
-            return Ok(try_wait(pid).unwrap_or(UNKNOWN_EXIT_CODE));
-        }
-
-        std::thread::sleep(poll_interval);
-    }
-
-    // Timeout reached
-    if force {
-        tracing::debug!(pid = pid, "SIGTERM timeout, sending SIGKILL");
-        kill(pid);
-
-        // Wait for SIGKILL to take effect
-        std::thread::sleep(SIGKILL_WAIT);
-
-        // Reap the process
-        Ok(wait(pid))
-    } else {
-        Err(Error::agent(
-            "stop process",
-            format!("timeout waiting for process {} to stop", pid),
-        ))
-    }
+    stop_process_fast(pid, timeout, force)
 }
 
-/// Optimized process stop with aggressive polling for fast response.
-///
-/// This version uses a two-phase polling strategy:
-/// 1. Aggressive polling (10ms intervals) for the first 100ms
-/// 2. Backs off to 100ms intervals for the remainder
-///
-/// This minimizes latency for processes that exit quickly while
-/// still being efficient for slower shutdowns.
+/// Optimized process stop using OS exit events (`pidfd_open` on Linux, `kqueue`
+/// on macOS) with bounded fallback polling only when OS exit events are unavailable.
 pub fn stop_process_fast(pid: Pid, timeout: Duration, force: bool) -> Result<i32> {
     // Check if already dead
     if !is_alive(pid) {
@@ -4106,8 +4052,9 @@ pub fn stop_process_fast(pid: Pid, timeout: Duration, force: bool) -> Result<i32
         tracing::debug!(pid = pid, "SIGTERM timeout, sending SIGKILL");
         kill(pid);
 
-        // Brief wait then poll for exit
-        std::thread::sleep(SIGKILL_WAIT);
+        if let Some(code) = poll_for_exit(pid, SIGKILL_WAIT) {
+            return Ok(code);
+        }
         Ok(try_wait(pid).unwrap_or_else(|| wait(pid)))
     } else {
         Err(Error::agent(
