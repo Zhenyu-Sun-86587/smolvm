@@ -418,16 +418,20 @@ async fn wait_for_existing_activation(
 ) -> Result<ForkLeaseRecord, ApiError> {
     let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(5);
     let mut pool_events = state.subscribe_pool_state();
+    let mut refreshed_after_subscribe = false;
     loop {
         match lease.state {
             ForkLeaseState::Active => return Ok(lease),
             ForkLeaseState::Activating if tokio::time::Instant::now() < deadline => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(100).min(remaining),
-                    pool_events.changed(),
-                )
-                .await;
+                if refreshed_after_subscribe {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100).min(remaining),
+                        pool_events.changed(),
+                    )
+                    .await;
+                }
+                refreshed_after_subscribe = true;
                 let db = state.db().clone();
                 let pool = lease.pool_name.clone();
                 let id = lease.id.clone();

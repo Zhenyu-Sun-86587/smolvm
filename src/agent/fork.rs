@@ -1284,7 +1284,7 @@ fn stop_snapshot_guardian(snapshot_dir: &Path) -> Result<()> {
                 format!("failed to terminate verified guardian PID {pid}"),
             ));
         }
-        let _ = crate::process::poll_for_exit(pid, std::time::Duration::from_secs(1));
+        let _ = crate::process::wait_for_exit_unreaped(pid, std::time::Duration::from_secs(1));
         if crate::process::is_our_process_strict(pid, Some(start_time)) {
             return Err(Error::agent(
                 "stop RAM guardian",

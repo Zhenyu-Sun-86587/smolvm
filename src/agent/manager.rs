@@ -3408,7 +3408,9 @@ impl AgentManager {
                 Ok(true)
             }
             AgentState::Stopping => {
-                self.wait_for_stop()?;
+                if self.wait_for_stop()? == AgentState::Running {
+                    return Ok(false);
+                }
                 self.start()?;
                 Ok(true)
             }
@@ -5463,6 +5465,7 @@ impl AgentManager {
                 {
                     let mut inner = self.inner.lock();
                     inner.state = AgentState::Running;
+                    self.state_cv.notify_all();
                 }
                 return Err(e);
             }
@@ -5738,17 +5741,17 @@ impl AgentManager {
         Err(Error::agent("wait for ready", reason))
     }
 
-    /// Wait for the agent to stop.
-    fn wait_for_stop(&self) -> Result<()> {
+    /// Wait for the in-progress stop transition to finish and return the resulting state.
+    fn wait_for_stop(&self) -> Result<AgentState> {
         let deadline = Instant::now() + WAIT_FOR_STOP_TIMEOUT;
         let mut inner = self.inner.lock();
-        while inner.state != AgentState::Stopped {
+        while inner.state == AgentState::Stopping {
             if self.state_cv.wait_until(&mut inner, deadline).timed_out() {
                 break;
             }
         }
-        if inner.state == AgentState::Stopped {
-            return Ok(());
+        if inner.state != AgentState::Stopping {
+            return Ok(inner.state);
         }
 
         Err(Error::agent(

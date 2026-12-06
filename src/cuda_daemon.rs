@@ -325,7 +325,7 @@ pub(crate) fn wait_for_clone_worker_ready(
     let deadline = Instant::now() + timeout;
 
     #[cfg(target_os = "linux")]
-    let inotify_fd: Option<OwnedFd> = (|| {
+    let mut inotify_state: Option<(OwnedFd, libc::c_int)> = (|| {
         let parent = path.parent()?;
         let _ = std::fs::create_dir_all(parent);
         let c_dir = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()).ok()?;
@@ -336,16 +336,20 @@ pub(crate) fn wait_for_clone_worker_ready(
         }
         // SAFETY: fd is valid; owned takes responsibility for closing it.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+        let mask = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_CREATE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
         // SAFETY: owned fd and NUL-terminated path pointer are valid for the call.
         let wd = unsafe { libc::inotify_add_watch(owned.as_raw_fd(), c_dir.as_ptr(), mask) };
-        (wd >= 0).then_some(owned)
+        Some((owned, wd))
     })();
 
     #[cfg(target_os = "linux")]
     let pidfd: Option<OwnedFd> = {
         // SAFETY: pidfd_open takes a pid and flags word and returns a new fd or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, vm_pid as libc::pid_t, libc::PIDFD_NONBLOCK) };
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, vm_pid as libc::pid_t, 0 as libc::c_uint) };
         if fd >= 0 && crate::process::is_our_process_strict(vm_pid, Some(vm_start_time)) {
             // SAFETY: fd is a newly created descriptor owned exclusively here.
             Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
@@ -355,6 +359,27 @@ pub(crate) fn wait_for_clone_worker_ready(
                 unsafe { libc::close(fd as libc::c_int) };
             }
             None
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let reattach_inotify = |state: &mut (OwnedFd, libc::c_int)| {
+        if state.1 >= 0 {
+            // SAFETY: valid inotify fd and previously returned watch descriptor.
+            unsafe { libc::inotify_rm_watch(state.0.as_raw_fd(), state.1) };
+            state.1 = -1;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            if let Ok(c_dir) = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()) {
+                let mask = libc::IN_CLOSE_WRITE
+                    | libc::IN_MOVED_TO
+                    | libc::IN_CREATE
+                    | libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF;
+                // SAFETY: owned fd and NUL-terminated path pointer are valid for the call.
+                state.1 = unsafe { libc::inotify_add_watch(state.0.as_raw_fd(), c_dir.as_ptr(), mask) };
+            }
         }
     };
 
@@ -393,10 +418,14 @@ pub(crate) fn wait_for_clone_worker_ready(
             ));
         };
         #[cfg(target_os = "linux")]
-        if let Some(ref inotify) = inotify_fd {
+        if let Some(ref mut state) = inotify_state {
+            if state.1 < 0 {
+                reattach_inotify(state);
+            }
+            let watch_active = state.1 >= 0;
             let mut pfds = [
                 libc::pollfd {
-                    fd: inotify.as_raw_fd(),
+                    fd: state.0.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -407,24 +436,84 @@ pub(crate) fn wait_for_clone_worker_ready(
                 },
             ];
             let nfds = if pidfd.is_some() { 2 } else { 1 };
-            let wait_ms = if pidfd.is_some() {
-                remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+            let wait_ms = if pidfd.is_some() && watch_active {
+                remaining
+                    .min(Duration::from_millis(500))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int
             } else {
-                remaining.min(Duration::from_millis(25)).as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+                remaining
+                    .min(Duration::from_millis(25))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int
             };
             // SAFETY: pfds points to initialized pollfd entries for the duration of poll.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, wait_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    inotify_state = None;
+                }
+                continue;
+            }
+            if rc > 0 && (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                inotify_state = None;
+                continue;
+            }
             if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+                let mut needs_reattach = false;
                 let mut drain = [0u8; 4096];
-                // SAFETY: non-blocking inotify fd drained into stack buffer.
-                while unsafe {
-                    libc::read(
-                        inotify.as_raw_fd(),
-                        drain.as_mut_ptr().cast::<libc::c_void>(),
-                        drain.len(),
-                    )
-                } > 0
-                {}
+                let hdr_len = std::mem::size_of::<libc::inotify_event>();
+                let invalidation = libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF
+                    | libc::IN_IGNORED
+                    | libc::IN_UNMOUNT
+                    | libc::IN_Q_OVERFLOW;
+                for _ in 0..16 {
+                    // SAFETY: non-blocking inotify fd drained into stack buffer.
+                    let n = unsafe {
+                        libc::read(
+                            state.0.as_raw_fd(),
+                            drain.as_mut_ptr().cast::<libc::c_void>(),
+                            drain.len(),
+                        )
+                    };
+                    if n <= 0 {
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() != io::ErrorKind::WouldBlock
+                                && err.kind() != io::ErrorKind::Interrupted
+                            {
+                                inotify_state = None;
+                            }
+                        }
+                        break;
+                    }
+                    let n = n as usize;
+                    let mut off = 0usize;
+                    while off + hdr_len <= n {
+                        // SAFETY: off + hdr_len <= n and read_unaligned handles alignment.
+                        let ev = unsafe {
+                            std::ptr::read_unaligned(
+                                drain.as_ptr().add(off).cast::<libc::inotify_event>(),
+                            )
+                        };
+                        if (ev.mask & invalidation) != 0 {
+                            needs_reattach = true;
+                        }
+                        let step = hdr_len.saturating_add(ev.len as usize);
+                        if step == 0 || off.saturating_add(step) > n {
+                            needs_reattach = true;
+                            break;
+                        }
+                        off += step;
+                    }
+                }
+                if needs_reattach {
+                    if let Some(ref mut live) = inotify_state {
+                        reattach_inotify(live);
+                    }
+                }
             }
             continue;
         }

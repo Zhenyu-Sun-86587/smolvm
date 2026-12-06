@@ -4553,6 +4553,31 @@ fn wait_for_exit_event(_pid: Pid, _timeout: Duration) -> ExitEvent {
     ExitEvent::Unavailable
 }
 
+/// Block until `pid` exits (or becomes a zombie) without reaping it, so an
+/// external reaper or parent handle keeps ownership of the exit status.
+pub(crate) fn wait_for_exit_unreaped(pid: Pid, timeout: Duration) -> bool {
+    match wait_for_exit_event(pid, timeout) {
+        ExitEvent::Exited => true,
+        ExitEvent::TimedOut => !is_alive(pid),
+        ExitEvent::Unavailable => {
+            let deadline = Instant::now() + timeout;
+            while is_alive(pid) && Instant::now() < deadline {
+                #[cfg(unix)]
+                {
+                    let wait_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(FAST_POLL_INTERVAL)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as libc::c_int;
+                    // SAFETY: null pollfd with 0 count sleeps for at most wait_ms.
+                    unsafe { libc::poll(std::ptr::null_mut(), 0, wait_ms) };
+                }
+            }
+            !is_alive(pid)
+        }
+    }
+}
+
 /// Wait for process exit, returning `Some(exit_code)` if it exits within the
 /// timeout. Uses the kernel's exit event where there is one, so the exit is
 /// seen when it happens. Elsewhere it polls, aggressively at first and then

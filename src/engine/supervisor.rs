@@ -849,6 +849,12 @@ impl Peer {
         }
         poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
+    async fn wait_closed_poll(&self) {
+        while !self.is_closed() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) async fn closed(&self) {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -857,29 +863,40 @@ impl Peer {
         if self.is_closed() {
             return;
         }
-        // SAFETY: F_DUPFD_CLOEXEC duplicates a live fd owned by self.0.
-        let dup_fd = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
+        let dup_fd = loop {
+            // SAFETY: F_DUPFD_CLOEXEC duplicates a live fd owned by self.0.
+            let fd = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd >= 0 {
+                break Some(fd);
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break None;
+            }
+        };
+        let Some(dup_fd) = dup_fd else {
+            self.wait_closed_poll().await;
             return;
-        }
+        };
         // SAFETY: dup_fd is a fresh fd owned exclusively by OwnedFd.
         let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
         let Ok(async_fd) = AsyncFd::with_interest(owned, Interest::WRITABLE) else {
+            self.wait_closed_poll().await;
             return;
         };
         while !self.is_closed() {
-            let Ok(mut guard) = async_fd.ready(Interest::WRITABLE).await else {
-                return;
-            };
-            guard.clear_ready();
+            match async_fd.ready(Interest::WRITABLE).await {
+                Ok(mut guard) => guard.clear_ready(),
+                Err(_) => {
+                    self.wait_closed_poll().await;
+                    return;
+                }
+            }
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     pub(crate) async fn closed(&self) {
-        while !self.is_closed() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        self.wait_closed_poll().await;
     }
 }
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Connections>> for Peer {

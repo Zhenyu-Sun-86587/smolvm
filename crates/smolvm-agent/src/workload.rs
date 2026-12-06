@@ -326,7 +326,7 @@ pub fn stop_all(timeout_override: Option<Duration>) -> io::Result<()> {
         STOPPING.store(true, Ordering::SeqCst);
     }
     let workloads = std::mem::take(&mut state.workloads);
-    stop(
+    stop_with_pidfd(
         workloads
             .into_iter()
             .map(|workload| Workload {
@@ -334,42 +334,98 @@ pub fn stop_all(timeout_override: Option<Duration>) -> io::Result<()> {
                 ..workload
             })
             .collect(),
-        |pid, signal| {
-            // SAFETY: kill takes no pointers; the pid was just validated as
-            // the workload's.
+        |pid, pidfd, signal| {
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = pidfd {
+                // SAFETY: pidfd_send_signal targets the verified kernel process handle
+                // directly, preventing PID-reuse delivery races.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        signal as libc::c_int,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0 as libc::c_uint,
+                    )
+                };
+                if rc == 0 {
+                    return;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOSYS) {
+                    return;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = pidfd;
+            // SAFETY: kill takes no pointers; reached only when pidfd_open or
+            // pidfd_send_signal is unsupported by the host kernel.
             unsafe { libc::kill(pid as libc::pid_t, signal) };
         },
     );
     Ok(())
 }
 
+#[cfg(test)]
 fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
+    stop_with_pidfd(workloads, |pid, _pidfd, signal| send(pid, signal));
+}
+
+fn open_verified_target(target: &StopTarget) -> Option<(u32, Option<OwnedFd>)> {
+    let pid = target.alive()?;
+    match open_pidfd(pid) {
+        PidfdOpen::Opened(fd) => {
+            // Re-verify identity after opening pidfd; if the original process
+            // exited or the PID was reused, drop the handle and do NOT signal.
+            if target.alive() == Some(pid) {
+                Some((pid, Some(fd)))
+            } else {
+                None
+            }
+        }
+        PidfdOpen::Gone => None,
+        PidfdOpen::Unsupported => {
+            if target.alive() == Some(pid) {
+                Some((pid, None))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn stop_with_pidfd(workloads: Vec<Workload>, send: impl Fn(u32, Option<&OwnedFd>, i32)) {
     struct WaitingWorkload {
         workload: Workload,
+        pid: u32,
         pidfd: Option<OwnedFd>,
+        poll_pidfd: bool,
     }
 
     let started = Instant::now();
     let mut waiting = Vec::new();
     for workload in workloads {
-        let Some(pid) = workload.target.alive() else {
+        let Some((pid, pidfd)) = open_verified_target(&workload.target) else {
             continue;
         };
         if workload.timeout.is_zero() {
-            send(pid, libc::SIGKILL);
+            send(pid, pidfd.as_ref(), libc::SIGKILL);
             continue;
         }
-        // Open pidfd before signalling so we can await exit via kernel poll,
-        // and re-verify target identity to prevent any PID-reuse window.
-        let pidfd = open_pidfd(pid).filter(|_| workload.target.alive() == Some(pid));
         info!(
             pid,
             signal = workload.signal,
             timeout_secs = workload.timeout.as_secs(),
             "stopping the workload"
         );
-        send(pid, workload.signal);
-        waiting.push(WaitingWorkload { workload, pidfd });
+        send(pid, pidfd.as_ref(), workload.signal);
+        let poll_pidfd = pidfd.is_some();
+        waiting.push(WaitingWorkload {
+            workload,
+            pid,
+            pidfd,
+            poll_pidfd,
+        });
     }
     while !waiting.is_empty() {
         waiting.retain(|entry| match entry.workload.target.alive() {
@@ -380,7 +436,11 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
                     timeout_secs = entry.workload.timeout.as_secs(),
                     "workload did not exit after its stop signal; killing it"
                 );
-                send(pid, libc::SIGKILL);
+                if pid == entry.pid {
+                    send(pid, entry.pidfd.as_ref(), libc::SIGKILL);
+                } else if let Some((fresh_pid, fresh_fd)) = open_verified_target(&entry.workload.target) {
+                    send(fresh_pid, fresh_fd.as_ref(), libc::SIGKILL);
+                }
                 false
             }
             Some(_) => true,
@@ -399,7 +459,7 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
         }
         let mut pollfds: Vec<libc::pollfd> = waiting
             .iter()
-            .filter_map(|entry| entry.pidfd.as_ref())
+            .filter_map(|entry| entry.poll_pidfd.then_some(entry.pidfd.as_ref()).flatten())
             .map(|fd| libc::pollfd {
                 fd: fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -415,8 +475,9 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
             if rc > 0 {
                 for (entry, pfd) in waiting.iter_mut().zip(pollfds.iter()) {
                     if pfd.revents != 0 {
-                        // Drop signaled pidfd so a lingering zombie or replaced container PID cannot spin.
-                        entry.pidfd = None;
+                        // Stop polling this pidfd so a lingering zombie cannot spin, while
+                        // keeping the verified handle for escalation if needed.
+                        entry.poll_pidfd = false;
                     }
                 }
             }
@@ -432,19 +493,28 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
     }
 }
 
-fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+enum PidfdOpen {
+    Opened(OwnedFd),
+    Gone,
+    Unsupported,
+}
+
+fn open_pidfd(pid: u32) -> PidfdOpen {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: pidfd_open takes a pid and flags word and returns a fresh fd or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, libc::PIDFD_NONBLOCK) };
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
         if fd >= 0 {
             // SAFETY: fd is a freshly opened descriptor owned exclusively here.
-            return Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
+            return PidfdOpen::Opened(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return PidfdOpen::Gone;
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = pid;
-    None
+    PidfdOpen::Unsupported
 }
 
 #[cfg(test)]
