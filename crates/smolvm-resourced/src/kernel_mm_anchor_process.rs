@@ -253,18 +253,12 @@ fn receive_packet(boot: &Socket) -> io::Result<ipc::Packet> {
 enum Bootstrap {
     Empty,
     Pinned([File; 2]),
-    Bound(Vec<Region>, OwnedFd),
 }
 
 fn receive_bootstrap(boot: &Socket) -> io::Result<(Init, Bootstrap)> {
     let packet = receive_packet(boot)?;
-    let mut init: Init = serde_json::from_slice(&packet.body)?;
-    let bootstrap = if let Some(regions) = init.regions.take() {
-        if init.assets_pinned {
-            return Err(invalid("legacy donor handoff cannot carry runtime assets"));
-        }
-        Bootstrap::Bound(regions, donor_fd(packet.descriptors)?)
-    } else if init.assets_pinned {
+    let init: Init = serde_json::from_slice(&packet.body)?;
+    let bootstrap = if init.assets_pinned {
         let [firmware, library] = <[OwnedFd; 2]>::try_from(packet.descriptors)
             .map_err(|_| invalid("anchor requires two pinned library descriptors"))?;
         Bootstrap::Pinned([firmware.into(), library.into()])
@@ -311,18 +305,12 @@ pub(super) fn run() -> io::Result<()> {
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     let (import, export, range) = match &bootstrap {
         Bootstrap::Pinned(assets) => libraries(assets, init.hugepage_2mb)?,
-        _ => libraries(&verified_assets(&init.bundle_digest, Some(&init.executable_digest))?.1, init.hugepage_2mb)?,
+        Bootstrap::Empty => libraries(&verified_assets(&init.bundle_digest, Some(&init.executable_digest))?.1, init.hugepage_2mb)?,
     };
-    let (regions, donor, prepared) = match bootstrap {
-        Bootstrap::Bound(regions, donor) => (regions, donor, false),
-        Bootstrap::Empty | Bootstrap::Pinned(_) => {
-            // The helper has no donor and cannot import any RAM yet.
-            boot.set_read_timeout(Some(Duration::from_secs(120)))?;
-            ipc::send(&boot, b"P")?;
-            let (regions, donor) = receive_binding(&boot)?;
-            (regions, donor, true)
-        }
-    };
+    // The helper has no donor and cannot import any RAM yet.
+    boot.set_read_timeout(Some(Duration::from_secs(120)))?;
+    ipc::send(&boot, b"P")?;
+    let (regions, donor) = receive_binding(&boot)?;
     let bytes = packed_size(&regions).map_err(invalid)?;
     listener.bind(&address)?;
     drop(dir);
@@ -371,10 +359,8 @@ pub(super) fn run() -> io::Result<()> {
     lockdown()?;
     // The notice is only a wakeup. The Worker authenticates the restricted
     // command socket and reads its Q receipt before publishing the anchor.
-    if prepared {
-        // SAFETY: the original bootstrap fd remains open and write is allowed.
-        unsafe { libc::write(boot_fd, b"I".as_ptr().cast(), 1) };
-    }
+    // SAFETY: the original bootstrap fd remains open and write is allowed.
+    unsafe { libc::write(boot_fd, b"I".as_ptr().cast(), 1) };
     // SAFETY: ownership was transferred above. Debug OwnedFd drop needs fcntl.
     unsafe { libc::close(boot_fd) };
     loop {
@@ -460,7 +446,6 @@ mod tests {
             executable_digest: "executable-test".into(),
             assets_pinned: false,
             hugepage_2mb: false,
-            regions: None,
         };
         let body = serde_json::to_vec(&init).unwrap();
         let fd = OwnedFd::from(File::open("/dev/null").unwrap());

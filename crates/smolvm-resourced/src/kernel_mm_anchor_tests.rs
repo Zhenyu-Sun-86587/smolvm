@@ -122,7 +122,6 @@ fn donor_transfer_requires_a_durable_journal_and_cannot_be_retried() {
             bundle_digest: source_row.bundle_digest.clone(), executable_digest: digest(b"executable"),
             assets_pinned: false,
             hugepage_2mb: false,
-            regions: None,
         },
         source: source_row, socket, child, start: pid_start(pid).unwrap(),
         exe: (0, 0), journaled: false, acknowledged: false,
