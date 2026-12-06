@@ -358,6 +358,7 @@ async fn activate_claimed_lease(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+            state.notify_pool_state_changed();
             state.notify_pool_reconcile();
             return Err(message);
         }
@@ -385,6 +386,7 @@ async fn activate_claimed_lease(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+        state.notify_pool_state_changed();
         state.notify_pool_reconcile();
         return Err(format!(
             "pool worker was consumed and will be replaced after activation failed: {message}"
@@ -399,6 +401,7 @@ async fn activate_claimed_lease(
     .map_err(|e| format!("lease activation commit task failed: {e}"))?
     .map_err(|e| e.to_string())?
     .ok_or_else(|| "claimed lease disappeared".to_string())?;
+    state.notify_pool_state_changed();
     if active.state != ForkLeaseState::Active {
         return Err(format!(
             "lease changed to '{}' before activation completed",
@@ -414,11 +417,17 @@ async fn wait_for_existing_activation(
     timeout: Duration,
 ) -> Result<ForkLeaseRecord, ApiError> {
     let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(5);
+    let mut pool_events = state.subscribe_pool_state();
     loop {
         match lease.state {
             ForkLeaseState::Active => return Ok(lease),
             ForkLeaseState::Activating if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100).min(remaining),
+                    pool_events.changed(),
+                )
+                .await;
                 let db = state.db().clone();
                 let pool = lease.pool_name.clone();
                 let id = lease.id.clone();
@@ -891,7 +900,11 @@ async fn acquire_lease_inner(
     let wait_until = tokio::time::Instant::now() + wait;
     let mut poll = Duration::from_millis(50);
     let mut admission_limit;
+    let mut pool_events = state.subscribe_pool_state();
     let claim = loop {
+        // Snapshot the notification cursor before reading SQLite so any slot
+        // marked ready concurrently wakes us without waiting for the timeout.
+        let _ = pool_events.borrow_and_update();
         let now = crate::util::current_timestamp();
         let db = state.db().clone();
         let pool_for_claim = pool_name.clone();
@@ -924,7 +937,7 @@ async fn acquire_lease_inner(
             break claim;
         }
         state.notify_pool_reconcile();
-        tokio::time::sleep(poll.min(remaining)).await;
+        let _ = tokio::time::timeout(poll.min(remaining), pool_events.changed()).await;
         poll = (poll * 2).min(LEASE_WAIT_MAX_POLL);
     };
     let lease = match claim {

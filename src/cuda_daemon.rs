@@ -323,6 +323,41 @@ pub(crate) fn wait_for_clone_worker_ready(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid clone VM pid"))?;
     let path = clone_worker_status_path(vm_pid_u32);
     let deadline = Instant::now() + timeout;
+
+    #[cfg(target_os = "linux")]
+    let inotify_fd: Option<OwnedFd> = (|| {
+        let parent = path.parent()?;
+        let _ = std::fs::create_dir_all(parent);
+        let c_dir = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()).ok()?;
+        // SAFETY: inotify_init1 takes flags and returns a new fd or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: fd is valid; owned takes responsibility for closing it.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+        // SAFETY: owned fd and NUL-terminated path pointer are valid for the call.
+        let wd = unsafe { libc::inotify_add_watch(owned.as_raw_fd(), c_dir.as_ptr(), mask) };
+        (wd >= 0).then_some(owned)
+    })();
+
+    #[cfg(target_os = "linux")]
+    let pidfd: Option<OwnedFd> = {
+        // SAFETY: pidfd_open takes a pid and flags word and returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, vm_pid as libc::pid_t, libc::PIDFD_NONBLOCK) };
+        if fd >= 0 && crate::process::is_our_process_strict(vm_pid, Some(vm_start_time)) {
+            // SAFETY: fd is a newly created descriptor owned exclusively here.
+            Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+        } else {
+            if fd >= 0 {
+                // SAFETY: fd was returned by pidfd_open and is not owned elsewhere.
+                unsafe { libc::close(fd as libc::c_int) };
+            }
+            None
+        }
+    };
+
     loop {
         match std::fs::read_to_string(&path) {
             Ok(value) => {
@@ -348,7 +383,7 @@ pub(crate) fn wait_for_clone_worker_ready(
                 "clone VM exited before its CUDA worker became ready",
             ));
         }
-        if Instant::now() >= deadline {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -356,8 +391,51 @@ pub(crate) fn wait_for_clone_worker_ready(
                     timeout.as_secs()
                 ),
             ));
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(ref inotify) = inotify_fd {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: inotify.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: pidfd.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if pidfd.is_some() { 2 } else { 1 };
+            let wait_ms = if pidfd.is_some() {
+                remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+            } else {
+                remaining.min(Duration::from_millis(25)).as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+            };
+            // SAFETY: pfds points to initialized pollfd entries for the duration of poll.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, wait_ms) };
+            if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+                let mut drain = [0u8; 4096];
+                // SAFETY: non-blocking inotify fd drained into stack buffer.
+                while unsafe {
+                    libc::read(
+                        inotify.as_raw_fd(),
+                        drain.as_mut_ptr().cast::<libc::c_void>(),
+                        drain.len(),
+                    )
+                } > 0
+                {}
+            }
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        #[cfg(target_os = "linux")]
+        {
+            let wait_ms = remaining.min(Duration::from_millis(10)).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: null pollfd with 0 count sleeps for at most wait_ms.
+            unsafe { libc::poll(std::ptr::null_mut(), 0, wait_ms) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
     }
 }
 

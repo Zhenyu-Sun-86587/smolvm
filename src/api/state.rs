@@ -160,6 +160,9 @@ pub struct ApiState {
     /// state remains authoritative; this only removes the polling delay after a
     /// pool mutation while the periodic pass remains the recovery fallback.
     pool_reconcile: Arc<tokio::sync::Notify>,
+    /// Monotonic generation channel waking pool slot claimers and lease
+    /// activation waiters as soon as a worker or lease commits a state change.
+    pool_state: tokio::sync::watch::Sender<u64>,
     /// Runtime registry for framework-aware fused rollout executors.
     rollout: crate::api::rollout::RolloutRegistry,
 }
@@ -369,6 +372,7 @@ impl ApiState {
             admission: crate::api::admission::AdmissionRegistry::default(),
             cuda_devices: parking_lot::Mutex::new(None),
             pool_reconcile: Arc::new(tokio::sync::Notify::new()),
+            pool_state: tokio::sync::watch::channel(0u64).0,
             rollout: crate::api::rollout::RolloutRegistry::default(),
         })
     }
@@ -394,6 +398,7 @@ impl ApiState {
             admission: crate::api::admission::AdmissionRegistry::default(),
             cuda_devices: parking_lot::Mutex::new(None),
             pool_reconcile: Arc::new(tokio::sync::Notify::new()),
+            pool_state: tokio::sync::watch::channel(0u64).0,
             rollout: crate::api::rollout::RolloutRegistry::default(),
         }
     }
@@ -514,6 +519,16 @@ impl ApiState {
     /// Shared notification consumed by the automatic pool controller.
     pub(crate) fn pool_reconcile_notify(&self) -> Arc<tokio::sync::Notify> {
         self.pool_reconcile.clone()
+    }
+
+    /// Wake pool slot claimers and activation waiters after durable pool/lease progress.
+    pub fn notify_pool_state_changed(&self) {
+        self.pool_state.send_modify(|gen| *gen = gen.wrapping_add(1));
+    }
+
+    /// Subscribe to pool slot readiness and lease activation state transitions.
+    pub(crate) fn subscribe_pool_state(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.pool_state.subscribe()
     }
 
     /// Framework-aware fused rollout executors registered on this node.

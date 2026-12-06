@@ -2822,10 +2822,7 @@ fn shutdown_machine_process(
         }
         if is_alive(pid) {
             let _ = crate::systemd_scope::kill_scope(name);
-            let deadline = std::time::Instant::now() + KILLED_VM_EXIT_TIMEOUT;
-            while is_alive(pid) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+            let _ = crate::process::poll_for_exit(pid, KILLED_VM_EXIT_TIMEOUT);
             if is_alive(pid) {
                 tracing::warn!(pid, name, "process still alive after shutdown + scope kill");
                 return false;

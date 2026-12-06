@@ -245,6 +245,9 @@ impl ForkPoolController {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
+                if recoverable {
+                    self.state.notify_pool_state_changed();
+                }
             }
         }
         Ok(())
@@ -737,6 +740,7 @@ impl ForkPoolController {
                 .await
                 {
                     Ok(Ok(true)) => {
+                        state.notify_pool_state_changed();
                         record_provision("ready", "none");
                         tracing::info!(pool = %pool.name, machine = %machine, "fork pool worker ready");
                         return None;
