@@ -7,7 +7,7 @@ use crate::data::validate_vm_name;
 use crate::error::{Error, Result};
 use crate::process::{self, ChildProcess, Pid};
 use crate::storage::{DiskFormat, OverlayDisk, StorageDisk};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use smolvm_protocol::AGENT_READY_MARKER;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1959,6 +1959,8 @@ pub struct AgentManager {
     vm_lock: PathBuf,
     /// Internal state.
     inner: Arc<Mutex<AgentInner>>,
+    /// Signals waiters when `inner.state` transitions to `Stopped`.
+    state_cv: Arc<Condvar>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2199,6 +2201,7 @@ impl AgentManager {
                 #[cfg(unix)]
                 vm_lock_handle: None,
             })),
+            state_cv: Arc::new(Condvar::new()),
         })
     }
 
@@ -2661,6 +2664,7 @@ impl AgentManager {
             {
                 inner.vm_lock_handle = None;
             }
+            self.state_cv.notify_all();
         }
     }
 
@@ -2681,6 +2685,7 @@ impl AgentManager {
         {
             inner.vm_lock_handle = None;
         }
+        self.state_cv.notify_all();
     }
 
     /// Return consistent (state, pid) for API status responses.
@@ -3558,6 +3563,7 @@ impl AgentManager {
             if let Err(e) = crate::platform::linux::check_kvm_available() {
                 let mut inner = self.inner.lock();
                 inner.state = AgentState::Stopped;
+                self.state_cv.notify_all();
                 return Err(e);
             }
         }
@@ -3568,6 +3574,7 @@ impl AgentManager {
         if !self.storage_disk.exists() || !self.overlay_disk.exists() {
             let mut inner = self.inner.lock();
             inner.state = AgentState::Stopped;
+            self.state_cv.notify_all();
             return Err(Error::agent(
                 "verify disks",
                 format!(
@@ -3581,6 +3588,7 @@ impl AgentManager {
         if !self.rootfs_path().exists() {
             let mut inner = self.inner.lock();
             inner.state = AgentState::Stopped;
+            self.state_cv.notify_all();
             return Err(Error::agent(
                 "verify rootfs",
                 format!("agent rootfs not found: {}", self.rootfs_path().display()),
@@ -5215,19 +5223,8 @@ impl AgentManager {
         };
 
         let confirmed_dead = if let Some(pid) = killed_pid {
-            // Brief wait for the kernel to reap (SIGKILL is near-instant).
-            // try_wait reaps zombie children; is_alive catches non-children
-            // that have been reparented to init/launchd.
-            let deadline = std::time::Instant::now() + timeout;
-            loop {
-                if process::try_wait(pid).is_some() || !process::is_alive(pid) {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            // Wait via OS exit events (`pidfd_open`/`kqueue`) for the kernel to reap.
+            let _ = process::poll_for_exit(pid, timeout);
             !process::is_alive(pid)
         } else {
             // If an unverified live pid-file remains, do not remove resources
@@ -5495,6 +5492,7 @@ impl AgentManager {
             {
                 inner.vm_lock_handle = None;
             }
+            self.state_cv.notify_all();
         }
 
         self.cleanup_marker_files();
@@ -5742,14 +5740,15 @@ impl AgentManager {
 
     /// Wait for the agent to stop.
     fn wait_for_stop(&self) -> Result<()> {
-        let timeout = WAIT_FOR_STOP_TIMEOUT;
-        let start = Instant::now();
-
-        while start.elapsed() < timeout {
-            if self.state() == AgentState::Stopped {
-                return Ok(());
+        let deadline = Instant::now() + WAIT_FOR_STOP_TIMEOUT;
+        let mut inner = self.inner.lock();
+        while inner.state != AgentState::Stopped {
+            if self.state_cv.wait_until(&mut inner, deadline).timed_out() {
+                break;
             }
-            std::thread::sleep(FAST_POLL_INTERVAL);
+        }
+        if inner.state == AgentState::Stopped {
+            return Ok(());
         }
 
         Err(Error::agent(

@@ -344,6 +344,11 @@ pub fn stop_all(timeout_override: Option<Duration>) -> io::Result<()> {
 }
 
 fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
+    struct WaitingWorkload {
+        workload: Workload,
+        pidfd: Option<OwnedFd>,
+    }
+
     let started = Instant::now();
     let mut waiting = Vec::new();
     for workload in workloads {
@@ -354,6 +359,9 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
             send(pid, libc::SIGKILL);
             continue;
         }
+        // Open pidfd before signalling so we can await exit via kernel poll,
+        // and re-verify target identity to prevent any PID-reuse window.
+        let pidfd = open_pidfd(pid).filter(|_| workload.target.alive() == Some(pid));
         info!(
             pid,
             signal = workload.signal,
@@ -361,15 +369,15 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
             "stopping the workload"
         );
         send(pid, workload.signal);
-        waiting.push(workload);
+        waiting.push(WaitingWorkload { workload, pidfd });
     }
     while !waiting.is_empty() {
-        waiting.retain(|workload| match workload.target.alive() {
+        waiting.retain(|entry| match entry.workload.target.alive() {
             None => false,
-            Some(pid) if started.elapsed() >= workload.timeout => {
+            Some(pid) if started.elapsed() >= entry.workload.timeout => {
                 warn!(
                     pid,
-                    timeout_secs = workload.timeout.as_secs(),
+                    timeout_secs = entry.workload.timeout.as_secs(),
                     "workload did not exit after its stop signal; killing it"
                 );
                 send(pid, libc::SIGKILL);
@@ -377,14 +385,66 @@ fn stop(workloads: Vec<Workload>, send: impl Fn(u32, i32)) {
             }
             Some(_) => true,
         });
-        if !waiting.is_empty() {
-            std::thread::sleep(STOP_POLL);
+        if waiting.is_empty() {
+            break;
+        }
+        let elapsed = started.elapsed();
+        let remaining = waiting
+            .iter()
+            .map(|entry| entry.workload.timeout.saturating_sub(elapsed))
+            .min()
+            .unwrap_or_default();
+        if remaining.is_zero() {
+            continue;
+        }
+        let mut pollfds: Vec<libc::pollfd> = waiting
+            .iter()
+            .filter_map(|entry| entry.pidfd.as_ref())
+            .map(|fd| libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        if pollfds.len() == waiting.len() {
+            let timeout_ms = remaining
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: pollfds points to a live slice of initialized pollfd entries.
+            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_ms) };
+            if rc > 0 {
+                for (entry, pfd) in waiting.iter_mut().zip(pollfds.iter()) {
+                    if pfd.revents != 0 {
+                        // Drop signaled pidfd so a lingering zombie or replaced container PID cannot spin.
+                        entry.pidfd = None;
+                    }
+                }
+            }
+        } else {
+            let timeout_ms = remaining.min(STOP_POLL).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: null pollfd with 0 count sleeps for at most timeout_ms.
+            unsafe { libc::poll(std::ptr::null_mut(), 0, timeout_ms) };
         }
     }
     let elapsed = started.elapsed();
     if elapsed > STOP_POLL {
         info!(elapsed_ms = elapsed.as_millis(), "workloads stopped");
     }
+}
+
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pidfd_open takes a pid and flags word and returns a fresh fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, libc::PIDFD_NONBLOCK) };
+        if fd >= 0 {
+            // SAFETY: fd is a freshly opened descriptor owned exclusively here.
+            return Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    None
 }
 
 #[cfg(test)]
