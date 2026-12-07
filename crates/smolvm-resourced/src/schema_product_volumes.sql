@@ -47,5 +47,6 @@ CREATE TABLE IF NOT EXISTS product_volume_operations (
     command_json TEXT NOT NULL CHECK (json_valid(command_json)),
     prior_head TEXT,
     prior_capacity INTEGER,
-    result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json))
+    result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+    hotplug_plan_json TEXT CHECK (hotplug_plan_json IS NULL OR json_valid(hotplug_plan_json))
 );

@@ -9,7 +9,7 @@ use std::path::Path;
 #[path = "catalog_tests.rs"]
 mod tests;
 
-const CATALOG_SCHEMA_VERSION: i64 = 47;
+const CATALOG_SCHEMA_VERSION: i64 = 48;
 
 const OP_COLUMNS: &str = "operation_id,kind,request_digest,route_id,instance_id,bundle_digest,
     expected_execution_epoch,expected_incarnation_id,phase,decision,revision";
@@ -553,6 +553,18 @@ impl Catalog {
             )?;
             if !has_hotplug_slots {
                 tx.execute("ALTER TABLE managed_fork_batches ADD COLUMN hotplug_slots_json TEXT", [])?;
+            }
+        }
+        if version < 48 {
+            let has_hotplug_plan: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('product_volume_operations') WHERE name='hotplug_plan_json')",
+                [], |row| row.get(0),
+            )?;
+            if !has_hotplug_plan {
+                tx.execute(
+                    "ALTER TABLE product_volume_operations ADD COLUMN hotplug_plan_json TEXT CHECK (hotplug_plan_json IS NULL OR json_valid(hotplug_plan_json))",
+                    [],
+                )?;
             }
         }
         tx.pragma_update(None, "user_version", CATALOG_SCHEMA_VERSION)?;
