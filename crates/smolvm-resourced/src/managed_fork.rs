@@ -187,8 +187,28 @@ pub(crate) fn source_is_pivoting(
 }
 
 pub(crate) fn restore(c: &Catalog, child: &str) -> Result<Option<Restore>> {
-    Ok(c.db.query_row("SELECT b.operation_id,b.capture_id,b.anchor,b.helper_digest,b.pivot_json IS NOT NULL FROM managed_fork_children ch JOIN managed_fork_batches b ON b.operation_id=ch.batch_id WHERE ch.operation_id=? AND b.source_released=1",[child],
-        |r|Ok(Restore{batch_id:r.get(0)?,capture_id:r.get(1)?,anchor:r.get(2)?,helper_digest:r.get(3)?,source_pivot:r.get(4)?,durable:None})).optional()?)
+    let row: Option<(String, String, String, String, bool, Option<String>)> = c.db.query_row(
+        "SELECT b.operation_id,b.capture_id,b.anchor,b.helper_digest,b.pivot_json IS NOT NULL,b.hotplug_slots_json FROM managed_fork_children ch JOIN managed_fork_batches b ON b.operation_id=ch.batch_id WHERE ch.operation_id=? AND b.source_released=1",
+        [child],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    ).optional()?;
+    row.map(|(batch_id, capture_id, anchor, helper_digest, source_pivot, slots_json)| {
+        let hotplug_slots = match slots_json {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| Fault::new("E_CATALOG", e.to_string()))?,
+            None => Vec::new(),
+        };
+        Ok(Restore {
+            batch_id,
+            capture_id,
+            anchor,
+            helper_digest,
+            source_pivot,
+            durable: None,
+            hotplug_slots,
+        })
+    })
+    .transpose()
 }
 pub(crate) fn receipt(c: &Catalog, id: &str) -> Result<Option<Value>> {
     let Some((stage,capture,original,released,error,admission,requested,selected,relay_hold))=c.db.query_row(
@@ -780,24 +800,26 @@ impl Job {
             session: self.session,
             hold_token: self.token.clone(),
         };
-        let (checkpoint, helper_digest, roots, disks) = if self.kernel_cow {
+        let (checkpoint, helper_digest, roots, disks, hotplug_slots) = if self.kernel_cow {
             let capture = statepoint_capture::acquire_kernel(ep, &export)?;
             self.check_anchor(&capture.anchor)?;
             let roots = statepoint_capture::disk_roots(c, objects, &op, &source, &export, &capture.devices)?;
             let disks = Self::capture_disks(&capture.devices);
+            let hotplug_slots = statepoint_capture::empty_hotplug_slots(&capture.devices);
             let import_started = Instant::now();
             crate::kernel_mm_anchor::register(
                 c, &self.id, &self.resource, &source, capture.source_pidfd, &capture.regions, prepared,
             )?;
             self.capture_timing("anchor_ready", import_started);
-            (capture.checkpoint, capture.helper_digest, roots, disks)
+            (capture.checkpoint, capture.helper_digest, roots, disks, hotplug_slots)
         } else {
             let mut capture = statepoint_capture::acquire(ep, &export)?;
             self.check_anchor(&capture.anchor)?;
             let roots = statepoint_capture::disk_roots(c, objects, &op, &source, &export, &capture.devices)?;
             let disks = Self::capture_disks(&capture.devices);
+            let hotplug_slots = statepoint_capture::empty_hotplug_slots(&capture.devices);
             escrow.import_native(c, &self.resource, &op, &source, &mut capture)?;
-            (capture.checkpoint, capture.helper_digest, roots, disks)
+            (capture.checkpoint, capture.helper_digest, roots, disks, hotplug_slots)
         };
         let tx = c.db.unchecked_transaction()?;
         crate::activation_catalog::pin_source_tap(c, &self.resource, &source, self.network)?;
@@ -808,8 +830,13 @@ impl Job {
             )?;
         }
         let next = if self.kernel_cow { "kernel_confirming" } else { "source_return" };
-        tx.execute("UPDATE managed_fork_batches SET stage=?,checkpoint=?,disk_json=?,helper_digest=?,error=NULL WHERE operation_id=? AND stage='exporting'",
-            params![next,checkpoint,serde_json::to_string(&disks).map_err(invalid)?,helper_digest,self.id])?;
+        let hotplug_slots_json = if hotplug_slots.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&hotplug_slots).map_err(invalid)?)
+        };
+        tx.execute("UPDATE managed_fork_batches SET stage=?,checkpoint=?,disk_json=?,helper_digest=?,hotplug_slots_json=?,error=NULL WHERE operation_id=? AND stage='exporting'",
+            params![next,checkpoint,serde_json::to_string(&disks).map_err(invalid)?,helper_digest,hotplug_slots_json,self.id])?;
         tx.commit()?;
         self.capture_timing("exported", started);
         Ok(())

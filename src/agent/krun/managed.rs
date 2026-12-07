@@ -30,9 +30,18 @@ struct Block {
     layers: *const Layer,
     layer_count: usize,
 }
+#[repr(C)]
+struct HotplugBlockSlot {
+    size: u32,
+    version: u32,
+    device_id: *const c_char,
+    read_only: bool,
+    position: usize,
+}
 type BucketRange = unsafe extern "C" fn(u32, *const c_char, i32, u64) -> i32;
 type SetStorageFloor = unsafe extern "C" fn(u32, u64, u64) -> i32;
 type Attach = unsafe extern "C" fn(u32, *const Block, usize) -> i32;
+type AddHotplugSlots = unsafe extern "C" fn(u32, *const HotplugBlockSlot, usize) -> i32;
 type Mount = unsafe extern "C" fn(u32, *const c_char, *const c_char, *const c_char) -> i32;
 type Text = unsafe extern "C" fn(u32, *const c_char) -> i32;
 type Toggle = unsafe extern "C" fn(u32, bool) -> i32;
@@ -197,6 +206,57 @@ impl KrunFunctions {
                 self.check_managed("managed storage floor", configure_floor(ctx, floor.bytes, floor.percent))?;
             }
             self.check_managed("block set", attach(ctx, blocks.as_ptr(), blocks.len()))?;
+            if let Ok(add_slots) = self._handle.get::<AddHotplugSlots>(b"krun_add_hotplug_block_slots_v1\0") {
+                let mut hotplug_slots = Vec::new();
+                if let Some(restore) = &plan.restore {
+                    for slot in &restore.hotplug_slots {
+                        hotplug_slots.push(HotplugBlockSlot {
+                            size: std::mem::size_of::<HotplugBlockSlot>() as u32,
+                            version: 1,
+                            device_id: string(&slot.device_id)?,
+                            read_only: slot.read_only,
+                            position: slot.position,
+                        });
+                    }
+                } else if system {
+                    // Pre-allocate 4 RW + 2 RO dormant virtio-blk hotplug slots on System VMs,
+                    // capped so total block devices stay safely within x86_64 IOAPIC IRQ budget.
+                    const MAX_TOTAL_BLOCKS: usize = 10;
+                    let existing: std::collections::HashSet<&str> = disks
+                        .sets
+                        .iter()
+                        .map(|set| set.device.disk.device_id.as_str())
+                        .collect();
+                    let defaults: [(&str, bool); 6] = [
+                        ("hotplug-rw-0", false),
+                        ("hotplug-rw-1", false),
+                        ("hotplug-rw-2", false),
+                        ("hotplug-rw-3", false),
+                        ("hotplug-ro-0", true),
+                        ("hotplug-ro-1", true),
+                    ];
+                    let mut total = blocks.len();
+                    for (slot_id, read_only) in defaults {
+                        if existing.contains(slot_id) || total >= MAX_TOTAL_BLOCKS {
+                            continue;
+                        }
+                        hotplug_slots.push(HotplugBlockSlot {
+                            size: std::mem::size_of::<HotplugBlockSlot>() as u32,
+                            version: 1,
+                            device_id: string(slot_id)?,
+                            read_only,
+                            position: usize::MAX,
+                        });
+                        total += 1;
+                    }
+                }
+                if !hotplug_slots.is_empty() {
+                    self.check_managed(
+                        "hotplug block slots",
+                        add_slots(ctx, hotplug_slots.as_ptr(), hotplug_slots.len()),
+                    )?;
+                }
+            }
             self.check_managed(
                 "VM resources",
                 (self.set_vm_config)(ctx, plan.machine.cpus, plan.machine.memory_mib),

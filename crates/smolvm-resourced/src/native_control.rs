@@ -317,6 +317,41 @@ impl Endpoint {
         Ok(result)
     }
 
+    pub(crate) fn hotplug_attach(
+        &self,
+        offer_json: &str,
+        descriptors: &[OwnedFd],
+    ) -> Result<String> {
+        let (socket, pidfd) = self.connect()?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(unavailable)?;
+        let line = format!("BLOCK_HOTPLUG_ATTACH {offer_json}\n");
+        ipc::send(&socket, line.as_bytes()).map_err(unavailable)?;
+        ipc::send_packet(&socket, b"F", descriptors).map_err(unavailable)?;
+        let stream = std::os::unix::net::UnixStream::from(OwnedFd::from(socket));
+        let mut response = String::new();
+        let mut reader = BufReader::new(stream).take(65537);
+        reader.read_line(&mut response).map_err(unavailable)?;
+        if !response.ends_with('\n') || response.len() > 65536 {
+            return Err(unavailable("incomplete or oversized reply"));
+        }
+        if pid_exited(&pidfd).map_err(unavailable)? {
+            return Err(stale());
+        }
+        let answer = response.trim_end();
+        if let Some(detail) = answer.strip_prefix("ERR ") {
+            return Err(Fault::new(
+                "E_NATIVE_REFUSED",
+                detail.chars().take(384).collect::<String>(),
+            ));
+        }
+        answer
+            .strip_prefix("OK ")
+            .map(str::to_owned)
+            .ok_or_else(|| unavailable("invalid native response"))
+    }
+
     pub(crate) fn precopy_start(&self, session: u32, hold_token: &str) -> Result<VmmPrecopyStart> {
         let raw = self.command_with_timeout(
             &format!("PRECOPY_START {session} {hold_token}"),

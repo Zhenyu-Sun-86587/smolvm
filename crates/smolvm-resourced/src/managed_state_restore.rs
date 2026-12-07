@@ -516,6 +516,7 @@ pub(crate) fn plan(catalog: &Catalog, operation: &Operation) -> Result<Option<Re
             mode,
             lease_id: key(&operation.operation_id, "statepoint-lease", 0),
         }),
+        hotplug_slots: crate::statepoint_capture::empty_hotplug_slots(&record.point.devices),
     }))
 }
 

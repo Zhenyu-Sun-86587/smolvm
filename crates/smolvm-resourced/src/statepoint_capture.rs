@@ -104,8 +104,11 @@ pub(crate) struct Device {
 struct Block {
     capacity_bytes: u64,
     read_only: bool,
-    managed_attachment: Attachment,
-    managed_backing_identities: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hotplug_slot: bool,
+    managed_attachment: Option<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_backing_identities: Option<Vec<(u64, u64)>>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -124,13 +127,15 @@ pub(crate) struct Attachment {
 
 impl Device {
     pub(crate) fn block(&self) -> Option<&Attachment> {
-        self.block.as_ref().map(|block| &block.managed_attachment)
+        self.block
+            .as_ref()
+            .and_then(|block| block.managed_attachment.as_ref())
     }
     pub(crate) fn is_network(&self) -> bool {
         self.virtio_type == 1
     }
     pub(crate) fn managed_source(&self) -> Option<(&str, (&str, &str))> {
-        let a = &self.block.as_ref()?.managed_attachment;
+        let a = self.block()?;
         Some((
             &a.device_id,
             (
@@ -139,6 +144,26 @@ impl Device {
             ),
         ))
     }
+}
+
+pub(crate) fn empty_hotplug_slots(devices: &[Device]) -> Vec<crate::managed::HotplugSlot> {
+    let mut slots = Vec::new();
+    let mut block_index = 0usize;
+    for device in devices {
+        if device.virtio_type == 2 {
+            if let Some(block) = &device.block {
+                if block.hotplug_slot && block.managed_attachment.is_none() {
+                    slots.push(crate::managed::HotplugSlot {
+                        device_id: device.device_id.clone(),
+                        read_only: block.read_only,
+                        position: block_index,
+                    });
+                }
+            }
+            block_index += 1;
+        }
+    }
+    slots
 }
 pub(crate) struct Capture {
     pub checkpoint: Vec<u8>,
@@ -437,7 +462,21 @@ pub(crate) fn disk_cut(
             ));
         }
         let Some(block) = &device.block else { continue };
-        let attachment = &block.managed_attachment;
+        if block.hotplug_slot && block.managed_attachment.is_none() {
+            continue;
+        }
+        let Some(attachment) = &block.managed_attachment else {
+            return Err(Fault::new(
+                "E_FENCE_UNPROVEN",
+                "captured block lacks managed attachment",
+            ));
+        };
+        let Some(backing_identities) = &block.managed_backing_identities else {
+            return Err(Fault::new(
+                "E_FENCE_UNPROVEN",
+                "captured block lacks measured backing identities",
+            ));
+        };
         if attachment.device_id != device.device_id
             || attachment.capacity_bytes != block.capacity_bytes
             || attachment.execution_epoch != source.execution_epoch
@@ -475,14 +514,14 @@ pub(crate) fn disk_cut(
                 .iter()
                 .map(|layer| &layer.spec.resource_id)
                 .eq(&attachment.layers)
-            || closure.len() != block.managed_backing_identities.len()
+            || closure.len() != backing_identities.len()
         {
             return Err(Fault::new(
                 "E_FENCE_UNPROVEN",
                 "captured block graph differs from its sealed generation",
             ));
         }
-        for (layer, &(dev, ino)) in closure.iter().zip(&block.managed_backing_identities) {
+        for (layer, &(dev, ino)) in closure.iter().zip(backing_identities) {
             let file = crate::blocks::open_object(objects, layer, false)?;
             crate::grants::require_live_identity(&file, dev, ino)?;
             if retain {

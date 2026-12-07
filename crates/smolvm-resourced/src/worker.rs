@@ -1268,7 +1268,17 @@ impl Worker {
             "ReleaseStatePoint" => self.statepoints.release_root(&mut self.catalog, request),
             "QueryProductVolume" => crate::product_volumes::query(&self.catalog, request),
             "ApplyProductVolume" => {
-                crate::product_volumes::mutate(&mut self.catalog, &self.objects, request)
+                let runtime = crate::product_volumes::HotplugRuntime {
+                    boot: &self.boot,
+                    bucket: &mut self.bucket,
+                    admin_uid: self.admin_uid,
+                };
+                crate::product_volumes::mutate_with_runtime(
+                    &mut self.catalog,
+                    &self.objects,
+                    Some(runtime),
+                    request,
+                )
             }
             "BeginStatePointExport" => {
                 let execution = self.scoped_execution(request)?;

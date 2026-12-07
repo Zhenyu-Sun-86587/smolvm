@@ -125,6 +125,14 @@ impl Machine {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HotplugSlot {
+    pub device_id: String,
+    pub read_only: bool,
+    pub position: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Restore {
     pub batch_id: String,
@@ -134,6 +142,8 @@ pub struct Restore {
     pub source_pivot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable: Option<crate::managed_state_restore::Durable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotplug_slots: Vec<HotplugSlot>,
 }
 pub(crate) fn key(op: &str, label: &str, slot: usize) -> String {
     let digest = Sha256::digest(format!("{op}\0{label}\0{slot}").as_bytes());

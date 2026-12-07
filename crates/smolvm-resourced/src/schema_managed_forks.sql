@@ -20,7 +20,8 @@ CREATE TABLE managed_fork_batches (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     restore_capture_id TEXT,
     volume_restore_policy TEXT,
-    target_operation_id TEXT
+    target_operation_id TEXT,
+    hotplug_slots_json TEXT
 );
 CREATE TABLE managed_fork_children (
     batch_id TEXT NOT NULL REFERENCES managed_fork_batches(operation_id),

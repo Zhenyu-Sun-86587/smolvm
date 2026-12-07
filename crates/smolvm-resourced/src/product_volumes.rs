@@ -2,16 +2,50 @@
 
 use crate::blocks::{self, BlockObject, BlockSpec};
 use crate::catalog::{Catalog, Execution, Operation, VolumeHead};
-use crate::ipc::{valid_id, wire_payload, Fault, Request, Result};
-use crate::managed::{Device, Disk};
+use crate::ipc::{valid_id, wire_payload, Fault, FdEntry, Request, Result};
+use crate::managed::{Device, Disk, Machine};
+use crate::native_control::{Endpoint, Inventory};
 use imago::{file::File as ImageFile, qcow2::Qcow2, raw::Raw, DynStorage, FormatAccess};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+
+pub(crate) struct HotplugRuntime<'a> {
+    pub boot: &'a str,
+    pub bucket: &'a mut crate::bucket_online::Actor,
+    pub admin_uid: u32,
+}
+
+enum TargetExecution {
+    Stopped,
+    Running {
+        execution: Execution,
+        endpoint: Endpoint,
+        inventory: Inventory,
+    },
+}
+
+struct LiveHotplugCommit {
+    execution: Execution,
+    device_key: String,
+    mode: String,
+    /// Ordered list of all block device_ids from the live VMM inventory so
+    /// `managed_launches` stays aligned with exact MMIO block enumeration order.
+    mmio_order: Vec<String>,
+    /// Populated on live attach only.
+    attach: Option<LiveAttachState>,
+}
+
+struct LiveAttachState {
+    disk: Disk,
+    device: Device,
+    writer: Option<(String, String, String)>, // (writer_op_id, head_resource_id, backing_identity)
+}
 
 wire_payload! {
     pub(crate) struct Lookup { volume_id: String, owner_id: String }
@@ -434,17 +468,151 @@ fn exclusive(catalog: &Catalog, id: &str, route: &str, deleting: bool) -> Result
     Ok(())
 }
 
-fn stopped(catalog: &Catalog, route: &str, instance: &str, epoch: i64) -> Result<()> {
+fn resolve_target(
+    catalog: &Catalog,
+    route: &str,
+    instance: &str,
+    epoch: i64,
+    boot: Option<&str>,
+) -> Result<TargetExecution> {
     if !valid_id(instance) || epoch < 0 {
         return Err(Fault::invalid("invalid attachment execution scope"));
     }
-    if crate::catalog::binding(&catalog.db, route, instance)? != (epoch, None, None) {
+    let (bound_epoch, incarnation, active_op) =
+        crate::catalog::binding(&catalog.db, route, instance)?;
+    if bound_epoch != epoch || active_op.is_some() {
+        return Err(busy(
+            "attachment changes require an idle execution at the exact epoch",
+        ));
+    }
+    let Some(incarnation_id) = incarnation else {
+        if crate::statepoint_catalog::retained_statepoint(&catalog.db, route, instance, epoch)?
+            .is_some()
+        {
+            return Err(busy("hibernated volume topology is immutable"));
+        }
+        return Ok(TargetExecution::Stopped);
+    };
+    let Some(boot) = boot else {
         return Err(busy("attachment changes require the exact stopped execution"));
+    };
+    let execution = catalog.execution(&incarnation_id)?;
+    if execution.phase != "registered"
+        || execution.host_boot_id != boot
+        || execution.route_id != route
+        || execution.execution_epoch != epoch
+    {
+        return Err(busy(
+            "live volume hotplug requires a registered running execution",
+        ));
     }
-    if crate::statepoint_catalog::retained_statepoint(&catalog.db, route, instance, epoch)?.is_some() {
-        return Err(busy("hibernated volume topology is immutable"));
+    let endpoint = Endpoint::load(&catalog.db, &incarnation_id, boot)?;
+    let inventory = endpoint.inventory()?;
+    if inventory.source_disposition != "RUNNING" {
+        return Err(busy(
+            "live volume hotplug requires a running unheld execution",
+        ));
     }
-    Ok(())
+    Ok(TargetExecution::Running {
+        execution,
+        endpoint,
+        inventory,
+    })
+}
+
+fn mmio_block_order(inventory: &Inventory) -> Vec<String> {
+    inventory
+        .devices
+        .iter()
+        .filter(|dev| dev["virtio_type"].as_u64() == Some(2))
+        .filter_map(|dev| dev["device_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn select_running_hotplug_slot(
+    inventory: &Inventory,
+    requested: &str,
+    read_only: bool,
+) -> Result<String> {
+    for dev in &inventory.devices {
+        if dev["virtio_type"].as_u64() != Some(2) {
+            continue;
+        }
+        let Some(dev_id) = dev["device_id"].as_str() else {
+            continue;
+        };
+        let block = &dev["block"];
+        let is_hotplug = block["hotplug_slot"].as_bool().unwrap_or(false);
+        let is_empty = block["managed_attachment"].is_null();
+        let slot_ro = block["read_only"].as_bool().unwrap_or(false);
+        if requested == "auto" {
+            if is_hotplug && is_empty && slot_ro == read_only {
+                return Ok(dev_id.to_owned());
+            }
+        } else if dev_id == requested {
+            if !is_hotplug {
+                return Err(Fault::new(
+                    "E_VOLUME_REQUIRES_STOPPED",
+                    "requested device slot does not support live hotplug",
+                ));
+            }
+            if !is_empty {
+                return Err(busy("requested hotplug slot is already occupied"));
+            }
+            if slot_ro != read_only {
+                return Err(Fault::invalid(
+                    "requested hotplug slot access mode does not match volume mode",
+                ));
+            }
+            return Ok(dev_id.to_owned());
+        }
+    }
+    if requested == "auto" {
+        Err(Fault::new(
+            "E_RESOURCE_LIMIT",
+            "no free hotplug block slot available on the running machine",
+        ))
+    } else {
+        Err(Fault::new(
+            "E_VOLUME_REQUIRES_STOPPED",
+            "requested hotplug block slot is not present on the running machine",
+        ))
+    }
+}
+
+fn select_stopped_device_key(
+    catalog: &Catalog,
+    instance_id: &str,
+    requested: &str,
+    read_only: bool,
+) -> Result<String> {
+    if requested != "auto" {
+        return Ok(requested.to_owned());
+    }
+    let prefix = if read_only { "hotplug-ro-" } else { "hotplug-rw-" };
+    let limit = if read_only { 2 } else { 4 };
+    for idx in 0..limit {
+        let candidate = format!("{prefix}{idx}");
+        if !catalog.exists(
+            "SELECT EXISTS(SELECT 1 FROM product_volume_attachments WHERE instance_id=? AND device_key=? AND state='reserved')",
+            params![instance_id, candidate],
+        )? {
+            return Ok(candidate);
+        }
+    }
+    for idx in 0..16 {
+        let candidate = format!("data-{idx:02}");
+        if !catalog.exists(
+            "SELECT EXISTS(SELECT 1 FROM product_volume_attachments WHERE instance_id=? AND device_key=? AND state='reserved')",
+            params![instance_id, candidate],
+        )? {
+            return Ok(candidate);
+        }
+    }
+    Err(Fault::new(
+        "E_RESOURCE_LIMIT",
+        "no free data device slot available on this machine",
+    ))
 }
 
 fn check_capacity(capacity: u64) -> Result<()> {
@@ -640,7 +808,17 @@ fn reject_storage<T>(
     Err(Fault::new(STORAGE_NOT_APPLIED, message))
 }
 
+#[cfg(test)]
 pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -> Result<Value> {
+    mutate_with_runtime(catalog, objects, None, request)
+}
+
+pub(crate) fn mutate_with_runtime(
+    catalog: &mut Catalog,
+    objects: &File,
+    mut runtime: Option<HotplugRuntime<'_>>,
+    request: &Request,
+) -> Result<Value> {
     let input: Mutation = request.payload()?;
     let (route, bundle, expected) = request.scope()?;
     let (op, _) = request.operation()?;
@@ -662,6 +840,10 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
         volume_id: input.volume_id.clone(),
         owner_id: input.owner_id.clone(),
     };
+    let boot = runtime.as_ref().map(|rt| rt.boot);
+    let mut target = TargetExecution::Stopped;
+    let mut resolved_device_key: Option<String> = None;
+    let mut detach_info: Option<(String, String)> = None;
     let (old, prior_capacity) = if let Some((command, old, capacity, result)) = prior {
         let operation = catalog.matching_operation(request)?;
         if command != wanted {
@@ -684,6 +866,29 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
         }
         crate::migration_product_volumes::guard_mutation(catalog, &input.volume_id)?;
         catalog.active_operation(request)?;
+        match &input.command {
+            Action::Attach { instance_id, execution_epoch, device_key, mode, .. } => {
+                target = resolve_target(catalog, route, instance_id, *execution_epoch, boot)?;
+                resolved_device_key = Some(match &target {
+                    TargetExecution::Running { inventory, .. } => {
+                        select_running_hotplug_slot(inventory, device_key, mode == "ro")?
+                    }
+                    TargetExecution::Stopped => {
+                        select_stopped_device_key(catalog, instance_id, device_key, mode == "ro")?
+                    }
+                });
+            }
+            Action::Detach { attachment_id, instance_id, execution_epoch } => {
+                target = resolve_target(catalog, route, instance_id, *execution_epoch, boot)?;
+                let row: (String, String) = catalog.db.query_row(
+                    "SELECT device_key, mode FROM product_volume_attachments WHERE attachment_id=? AND instance_id=? AND volume_id=? AND state='reserved'",
+                    params![attachment_id, instance_id, input.volume_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                detach_info = Some(row);
+            }
+            _ => (),
+        }
         (old, capacity)
     } else {
         crate::migration_product_volumes::guard_mutation(catalog, &input.volume_id)?;
@@ -715,7 +920,11 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
                 "the volume has a durable operation awaiting reconciliation",
             ));
         }
-        preflight(catalog, route, bundle, &input, current.as_ref())?;
+        let (resolved_target, chosen_key, chosen_detach) =
+            preflight(catalog, route, bundle, boot, &input, current.as_ref())?;
+        target = resolved_target;
+        resolved_device_key = chosen_key;
+        detach_info = chosen_detach;
         let old = current.as_ref().map(|object| object.spec.resource_id.clone());
         let capacity = current.as_ref().map(|object| object.spec.capacity_bytes);
         if catalog.operation(op).is_ok() {
@@ -768,6 +977,77 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
         _ => (),
     }
 
+    let live_commit = match (&input.command, target) {
+        (
+            Action::Attach {
+                attachment_id,
+                mode,
+                snapshot_id,
+                ..
+            },
+            TargetExecution::Running {
+                execution,
+                endpoint,
+                inventory,
+            },
+        ) => {
+            let device_key = resolved_device_key.clone().expect("resolved hotplug slot");
+            match execute_live_hotplug_attach(
+                catalog,
+                objects,
+                runtime.as_mut().expect("running target requires runtime"),
+                op,
+                route,
+                bundle,
+                &input.owner_id,
+                &input.volume_id,
+                attachment_id,
+                &device_key,
+                mode,
+                snapshot_id.as_deref(),
+                input.command.reads_original(),
+                old.as_deref(),
+                execution,
+                &endpoint,
+                &inventory,
+            ) {
+                Ok(commit) => Some(commit),
+                Err(error) => {
+                    if !input.command.reads_original() {
+                        abort_hotplug_operation(catalog, request, op, &error.message)?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        (
+            Action::Detach { attachment_id, .. },
+            TargetExecution::Running {
+                execution,
+                endpoint,
+                inventory,
+            },
+        ) => {
+            let (device_key, mode) = detach_info.expect("validated detach attachment");
+            let cmd = format!(
+                "BLOCK_HOTPLUG_DETACH {}",
+                json!({ "attachment_id": attachment_id, "device_id": device_key })
+            );
+            if let Err(error) = endpoint.command_with_timeout(&cmd, std::time::Duration::from_secs(10)) {
+                abort_hotplug_operation(catalog, request, op, &error.message)?;
+                return Err(error);
+            }
+            Some(LiveHotplugCommit {
+                execution,
+                device_key,
+                mode,
+                mmio_order: mmio_block_order(&inventory),
+                attach: None,
+            })
+        }
+        _ => None,
+    };
+
     let tx = catalog.db.unchecked_transaction()?;
     apply_metadata(
         &tx,
@@ -777,7 +1057,12 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
         op,
         old.as_deref(),
         prior_capacity,
+        resolved_device_key.as_deref(),
+        live_commit.as_ref(),
     )?;
+    if let Some(live) = &live_commit {
+        apply_live_hotplug_catalog(&tx, &input.volume_id, live)?;
+    }
     // The heads and lease changes are already durable. Store a stable receipt
     // with their metadata before releasing the serialized catalog operation.
     tx.execute(
@@ -797,13 +1082,296 @@ pub(crate) fn mutate(catalog: &mut Catalog, objects: &File, request: &Request) -
     Ok(receipt)
 }
 
+fn abort_hotplug_operation(
+    catalog: &mut Catalog,
+    request: &Request,
+    op: &str,
+    message: &str,
+) -> Result<()> {
+    catalog.db.execute(
+        "UPDATE product_volume_operations SET result_json=? WHERE operation_id=? AND result_json IS NULL",
+        params![json!({"storage_not_applied": message}).to_string(), op],
+    )?;
+    let operation = catalog.active_operation(request)?;
+    catalog.finish(request, true, operation.revision)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_live_hotplug_attach(
+    catalog: &Catalog,
+    objects: &File,
+    runtime: &mut HotplugRuntime<'_>,
+    op: &str,
+    route: &str,
+    bundle: &str,
+    owner_id: &str,
+    volume_id: &str,
+    attachment_id: &str,
+    device_key: &str,
+    mode: &str,
+    snapshot_id: Option<&str>,
+    reads_original: bool,
+    prior_head: Option<&str>,
+    execution: Execution,
+    endpoint: &Endpoint,
+    inventory: &Inventory,
+) -> Result<LiveHotplugCommit> {
+    let read_only = mode == "ro";
+    let (top_id, head_id, grant_id, writer) = if read_only {
+        let top = if reads_original {
+            prior_head
+                .ok_or_else(|| Fault::new("E_CATALOG", "original read has no sealed generation"))?
+                .to_owned()
+        } else {
+            let snap = snapshot_id
+                .ok_or_else(|| Fault::invalid("immutable attachment requires a snapshot"))?;
+            snapshot(catalog, route, bundle, owner_id, snap)?.1
+        };
+        (top, None, None, None)
+    } else {
+        let (grant_id, writer_op_id): (String, String) = catalog
+            .db
+            .query_row(
+                "SELECT grant_id, operation_id FROM writer_grants WHERE incarnation_id=? AND state='attached'",
+                [&execution.incarnation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| busy("running machine has no active writer grant for live hotplug"))?;
+        let object = head(catalog, volume_id)?
+            .ok_or_else(|| busy("volume has no allocated writable head"))?;
+        let head_res = object.spec.resource_id;
+        let backing_identity = catalog.volume_identity(&VolumeHead {
+            volume_id: volume_id.to_owned(),
+            head_resource_id: head_res.clone(),
+        })?;
+        catalog.require_unsealed_head(&head_res)?;
+        (
+            head_res.clone(),
+            Some(head_res.clone()),
+            Some(grant_id),
+            Some((writer_op_id, head_res, backing_identity)),
+        )
+    };
+    let closure = catalog.block_closure(&top_id)?;
+    let top_spec = &closure[0].spec;
+    if top_spec.mutable() == read_only
+        || (!read_only && top_spec.volume_id.as_deref() != Some(volume_id))
+    {
+        return Err(busy("allocated volume does not match requested hotplug access"));
+    }
+    let generation_id = if read_only {
+        top_id.clone()
+    } else {
+        top_spec.backing_id.as_ref().unwrap_or(&top_id).clone()
+    };
+    let mut fd_table = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut layers = Vec::with_capacity(closure.len());
+    for (index, object) in closure.iter().enumerate() {
+        let writable = index == 0 && !read_only;
+        let file = blocks::open_object(objects, object, writable)?;
+        fd_table.push(FdEntry {
+            index: descriptors.len(),
+            resource_id: object.spec.resource_id.clone(),
+            role: if writable {
+                "block_writer".into()
+            } else {
+                "block_ancestor".into()
+            },
+        });
+        descriptors.push(OwnedFd::from(file));
+        layers.push(json!({
+            "resource_id": object.spec.resource_id,
+            "backing_id": object.spec.backing_id,
+            "format": object.format,
+            "capacity_bytes": object.spec.capacity_bytes,
+        }));
+    }
+    let ranges = runtime.bucket.ranges(
+        catalog,
+        &execution.instance_id,
+        &execution.bundle_digest,
+        op,
+        fd_table
+            .iter()
+            .filter(|e| e.role == "block_ancestor")
+            .map(|e| e.resource_id.as_str()),
+        runtime.admin_uid,
+    )?;
+    let mut bucket_ranges = BTreeMap::new();
+    for (resource_id, (bytes, stream)) in ranges {
+        if descriptors.len() >= crate::ipc::MAX_FDS {
+            return Err(Fault::new(
+                "E_RESOURCE_LIMIT",
+                "hotplug volume exceeds Worker descriptor limit",
+            ));
+        }
+        fd_table.push(FdEntry {
+            index: descriptors.len(),
+            resource_id: resource_id.clone(),
+            role: "bucket_range".into(),
+        });
+        descriptors.push(stream);
+        bucket_ranges.insert(resource_id, bytes);
+    }
+    let offer = json!({
+        "attachment_id": attachment_id,
+        "device_id": device_key,
+        "volume_id": volume_id,
+        "generation_id": generation_id,
+        "writable_head_id": head_id,
+        "grant_id": grant_id,
+        "execution_epoch": execution.execution_epoch,
+        "capacity_bytes": top_spec.capacity_bytes,
+        "layers": layers,
+        "fd_table": fd_table,
+        "bucket_ranges": bucket_ranges,
+    });
+    endpoint.hotplug_attach(&offer.to_string(), &descriptors)?;
+    let disk = Disk {
+        attachment_id: attachment_id.to_owned(),
+        device_id: device_key.to_owned(),
+        role: "data".into(),
+        generation_id: generation_id.clone(),
+        volume_id: Some(volume_id.to_owned()),
+        read_only,
+    };
+    let mut resolved_disk = disk.clone();
+    resolved_disk.volume_id = None;
+    let device = Device {
+        disk: resolved_disk,
+        volume_id: volume_id.to_owned(),
+        head_id,
+        capacity_bytes: top_spec.capacity_bytes,
+        reattach: !read_only,
+    };
+    Ok(LiveHotplugCommit {
+        execution,
+        device_key: device_key.to_owned(),
+        mode: mode.to_owned(),
+        mmio_order: mmio_block_order(inventory),
+        attach: Some(LiveAttachState {
+            disk,
+            device,
+            writer,
+        }),
+    })
+}
+
+fn apply_live_hotplug_catalog(
+    tx: &Transaction<'_>,
+    volume_id: &str,
+    live: &LiveHotplugCommit,
+) -> Result<()> {
+    let (spec_json, devices_json): (String, String) = tx.query_row(
+        "SELECT spec_json, devices_json FROM managed_launches WHERE operation_id=?",
+        [&live.execution.last_operation_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut machine: Machine =
+        serde_json::from_str(&spec_json).map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+    let mut devices: Vec<Device> =
+        serde_json::from_str(&devices_json).map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+    let slot_rank = |dev_id: &str| -> usize {
+        live.mmio_order
+            .iter()
+            .position(|id| id == dev_id)
+            .unwrap_or(usize::MAX)
+    };
+    if let Some(attach) = &live.attach {
+        if let Some((writer_op_id, head_res, backing_identity)) = &attach.writer {
+            tx.execute(
+                "INSERT INTO writer_reservations VALUES(?,?,?,?,?,?)",
+                params![
+                    volume_id,
+                    head_res,
+                    backing_identity,
+                    writer_op_id,
+                    live.execution.incarnation_id,
+                    live.execution.execution_epoch
+                ],
+            )?;
+            let raw_heads: String = tx.query_row(
+                "SELECT heads_json FROM writer_sets WHERE operation_id=?",
+                [writer_op_id],
+                |row| row.get(0),
+            )?;
+            let mut heads: Vec<VolumeHead> = serde_json::from_str(&raw_heads)
+                .map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+            heads.push(VolumeHead {
+                volume_id: volume_id.to_owned(),
+                head_resource_id: head_res.clone(),
+            });
+            heads.sort_unstable();
+            heads.dedup();
+            let updated_heads =
+                serde_json::to_string(&heads).map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+            tx.execute(
+                "UPDATE writer_sets SET heads_json=?, revision=revision+1 WHERE operation_id=?",
+                params![updated_heads, writer_op_id],
+            )?;
+        }
+        machine.disks.push(attach.disk.clone());
+        devices.push(attach.device.clone());
+        machine.disks.sort_by_key(|d| slot_rank(&d.device_id));
+        devices.sort_by_key(|d| slot_rank(&d.disk.device_id));
+    } else {
+        if live.mode == "rw" {
+            let writer_op_id: Option<String> = tx
+                .query_row(
+                    "SELECT operation_id FROM writer_reservations WHERE volume_id=? AND incarnation_id=?",
+                    params![volume_id, live.execution.incarnation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "DELETE FROM writer_reservations WHERE volume_id=? AND incarnation_id=?",
+                params![volume_id, live.execution.incarnation_id],
+            )?;
+            if let Some(writer_op_id) = writer_op_id {
+                let raw_heads: String = tx.query_row(
+                    "SELECT heads_json FROM writer_sets WHERE operation_id=?",
+                    [&writer_op_id],
+                    |row| row.get(0),
+                )?;
+                let mut heads: Vec<VolumeHead> = serde_json::from_str(&raw_heads)
+                    .map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+                heads.retain(|head| head.volume_id != volume_id);
+                let updated_heads = serde_json::to_string(&heads)
+                    .map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+                tx.execute(
+                    "UPDATE writer_sets SET heads_json=?, revision=revision+1 WHERE operation_id=?",
+                    params![updated_heads, writer_op_id],
+                )?;
+            }
+        }
+        machine.disks.retain(|d| d.device_id != live.device_key);
+        devices.retain(|d| d.disk.device_id != live.device_key);
+    }
+    let updated_spec =
+        serde_json::to_string(&machine).map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+    let updated_devices =
+        serde_json::to_string(&devices).map_err(|e| Fault::new("E_CATALOG", e.to_string()))?;
+    tx.execute(
+        "UPDATE managed_launches SET spec_json=?, devices_json=? WHERE operation_id=?",
+        params![updated_spec, updated_devices, live.execution.last_operation_id],
+    )?;
+    Ok(())
+}
+
 fn preflight(
     catalog: &Catalog,
     route: &str,
     bundle: &str,
+    boot: Option<&str>,
     input: &Mutation,
     current: Option<&BlockObject>,
-) -> Result<()> {
+) -> Result<(TargetExecution, Option<String>, Option<(String, String)>)> {
+    let mut target = TargetExecution::Stopped;
+    let mut resolved_key = None;
+    let mut detach_info = None;
     match &input.command {
         Action::Create {
             capacity_bytes,
@@ -848,9 +1416,9 @@ fn preflight(
         Action::Attach {
             attachment_id, instance_id, execution_epoch, device_key, mode, snapshot_id, fork_policy, capture_policy,
         } => {
-            stopped(catalog, route, instance_id, *execution_epoch)?;
+            target = resolve_target(catalog, route, instance_id, *execution_epoch, boot)?;
             if !valid_id(attachment_id)
-                || !valid_id(device_key)
+                || (device_key != "auto" && !valid_id(device_key))
                 || !matches!(capture_policy.as_str(), "include" | "external")
                 || !matches!(
                     (mode.as_str(), snapshot_id, fork_policy.as_str()),
@@ -860,6 +1428,33 @@ fn preflight(
             {
                 return Err(Fault::invalid("unsupported volume attachment configuration"));
             }
+            let chosen_key = match &target {
+                TargetExecution::Running {
+                    execution,
+                    inventory,
+                    ..
+                } => {
+                    let key = select_running_hotplug_slot(inventory, device_key, mode == "ro")?;
+                    if !catalog.exists(
+                        "SELECT EXISTS(SELECT 1 FROM managed_launches WHERE operation_id=? AND disks_attached=1)",
+                        [&execution.last_operation_id],
+                    )? {
+                        return Err(busy("running machine launch has not finished attaching disks"));
+                    }
+                    if mode == "rw"
+                        && !catalog.exists(
+                            "SELECT EXISTS(SELECT 1 FROM writer_grants WHERE incarnation_id=? AND state='attached')",
+                            [&execution.incarnation_id],
+                        )?
+                    {
+                        return Err(busy("running machine has no active writer grant"));
+                    }
+                    key
+                }
+                TargetExecution::Stopped => {
+                    select_stopped_device_key(catalog, instance_id, device_key, mode == "ro")?
+                }
+            };
             if let Some(id) = snapshot_id {
                 let (volume, _, _) = snapshot(catalog, route, bundle, &input.owner_id, id)?;
                 if volume != input.volume_id {
@@ -881,7 +1476,7 @@ fn preflight(
                  LEFT JOIN product_volume_original_reads r USING(attachment_id)
                  WHERE a.attachment_id=?1 OR (a.state='reserved' AND ((a.instance_id=?2 AND a.device_key=?3)
                  OR (a.volume_id=?4 AND (a.mode='rw' OR r.attachment_id IS NOT NULL) AND ?5))))",
-                params![attachment_id, instance_id, device_key, input.volume_id, mode == "rw" || reads_original],
+                params![attachment_id, instance_id, chosen_key, input.volume_id, mode == "rw" || reads_original],
             )? {
                 return Err(busy("device slot or original volume already reserved"));
             }
@@ -893,17 +1488,46 @@ fn preflight(
             {
                 return Err(busy("machine volume belongs to a different instance"));
             }
+            resolved_key = Some(chosen_key);
         }
         Action::Detach { attachment_id, instance_id, execution_epoch } => {
-            stopped(catalog, route, instance_id, *execution_epoch)?;
-            if !catalog.exists(
-                "SELECT EXISTS(SELECT 1 FROM product_volume_attachments a JOIN product_volumes v USING(volume_id)
+            target = resolve_target(catalog, route, instance_id, *execution_epoch, boot)?;
+            let row: Option<(String, String)> = catalog.db.query_row(
+                "SELECT a.device_key, a.mode FROM product_volume_attachments a JOIN product_volumes v USING(volume_id)
                 WHERE a.attachment_id=? AND a.instance_id=? AND a.volume_id=? AND a.state='reserved'
-                    AND (v.state='available' OR a.mode='ro'))",
+                    AND (v.state='available' OR a.mode='ro')",
                 params![attachment_id, instance_id, input.volume_id],
-            )? {
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            let Some((device_key, mode)) = row else {
                 return Err(missing());
+            };
+            if let TargetExecution::Running { inventory, .. } = &target {
+                let found = inventory.devices.iter().find(|dev| {
+                    dev["virtio_type"].as_u64() == Some(2)
+                        && dev["device_id"].as_str() == Some(device_key.as_str())
+                });
+                let Some(dev) = found else {
+                    return Err(Fault::new(
+                        "E_VOLUME_REQUIRES_STOPPED",
+                        "attached volume slot was not found in the running VMM inventory",
+                    ));
+                };
+                if !dev["block"]["hotplug_slot"].as_bool().unwrap_or(false) {
+                    return Err(Fault::new(
+                        "E_VOLUME_REQUIRES_STOPPED",
+                        "volume slot does not support live hot-detach; stop the machine first",
+                    ));
+                }
+                if dev["block"]["managed_attachment"]["attachment_id"].as_str()
+                    != Some(attachment_id.as_str())
+                {
+                    return Err(busy(
+                        "running VMM slot attachment differs from the requested detach",
+                    ));
+                }
             }
+            detach_info = Some((device_key, mode));
         }
         Action::DropSnapshot { snapshot_id } => {
             let (volume, _, _) = snapshot(catalog, route, bundle, &input.owner_id, snapshot_id)?;
@@ -912,9 +1536,10 @@ fn preflight(
             }
         }
     }
-    Ok(())
+    Ok((target, resolved_key, detach_info))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_metadata(
     tx: &Transaction<'_>,
     input: &Mutation,
@@ -923,6 +1548,8 @@ fn apply_metadata(
     op: &str,
     prior: Option<&str>,
     capacity: Option<u64>,
+    resolved_device_key: Option<&str>,
+    live_commit: Option<&LiveHotplugCommit>,
 ) -> Result<()> {
     let id = &input.volume_id;
     match &input.command {
@@ -977,6 +1604,12 @@ fn apply_metadata(
             execution_epoch,
             ..
         } => {
+            let effective_device_key = resolved_device_key.unwrap_or(device_key);
+            let declared_epoch = if let Some(live) = live_commit {
+                live.execution.execution_epoch.saturating_sub(1)
+            } else {
+                *execution_epoch
+            };
             let reads_original = input.command.reads_original();
             let generation: Option<String> = if reads_original {
                 Some(prior.ok_or_else(|| Fault::new("E_CATALOG", "original read has no sealed generation"))?.into())
@@ -991,12 +1624,12 @@ fn apply_metadata(
                     attachment_id,
                     id,
                     instance_id,
-                    device_key,
+                    effective_device_key,
                     mode,
                     generation,
                     fork_policy,
                     capture_policy,
-                    execution_epoch
+                    declared_epoch
                 ],
             )?;
             if mode == "rw" {
