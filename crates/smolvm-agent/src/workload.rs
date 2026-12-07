@@ -423,6 +423,45 @@ fn open_verified_target(target: &StopTarget) -> std::io::Result<Option<(u32, Opt
     }
 }
 
+const KILL_EXIT_WAIT: Duration = Duration::from_millis(500);
+
+fn wait_for_kill_exit(target: &StopTarget, pidfd: Option<&OwnedFd>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut poll_fd = pidfd.is_some();
+    loop {
+        if target.alive().is_none() {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return target.alive().is_none();
+        };
+        if poll_fd {
+            if let Some(fd) = pidfd {
+                let mut pfd = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let wait_ms = remaining
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: pfd references a live OwnedFd for the duration of poll.
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc > 0 && pfd.revents != 0 {
+                    poll_fd = false;
+                }
+                continue;
+            }
+        }
+        let wait_ms = remaining
+            .min(Duration::from_millis(10))
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: null pollfd with 0 count sleeps for at most wait_ms.
+        unsafe { libc::poll(std::ptr::null_mut(), 0, wait_ms) };
+    }
+}
+
 fn stop_with_pidfd(
     workloads: Vec<Workload>,
     send: impl Fn(u32, Option<&OwnedFd>, i32) -> std::io::Result<()>,
@@ -454,12 +493,14 @@ fn stop_with_pidfd(
         };
         let (pid, pidfd) = target;
         if workload.timeout.is_zero() {
-            if let Err(err) = send(pid, pidfd.as_ref(), libc::SIGKILL) {
+            let kill_err = send(pid, pidfd.as_ref(), libc::SIGKILL).err();
+            if kill_err.is_some() || !wait_for_kill_exit(&workload.target, pidfd.as_ref(), KILL_EXIT_WAIT) {
                 if workload.target.alive().is_some() {
                     if first_error.is_none() {
-                        first_error = Some(io::Error::other(format!(
-                            "failed to SIGKILL workload pid {pid}: {err}"
-                        )));
+                        first_error = Some(io::Error::other(match kill_err {
+                            Some(err) => format!("failed to SIGKILL workload pid {pid}: {err}"),
+                            None => format!("workload pid {pid} remained alive after SIGKILL"),
+                        }));
                     }
                     failed_workloads.push(workload);
                 }
@@ -502,23 +543,26 @@ fn stop_with_pidfd(
                         timeout_secs = entry.workload.timeout.as_secs(),
                         "workload did not exit after its stop signal; killing it"
                     );
-                    let kill_result = if pid == entry.pid {
-                        send(pid, entry.pidfd.as_ref(), libc::SIGKILL)
+                    let (kill_result, kill_fd) = if pid == entry.pid {
+                        (send(pid, entry.pidfd.as_ref(), libc::SIGKILL), entry.pidfd)
                     } else {
                         match open_verified_target(&entry.workload.target) {
                             Ok(Some((fresh_pid, fresh_fd))) => {
-                                send(fresh_pid, fresh_fd.as_ref(), libc::SIGKILL)
+                                (send(fresh_pid, fresh_fd.as_ref(), libc::SIGKILL), fresh_fd)
                             }
-                            Ok(None) => Ok(()),
-                            Err(err) => Err(err),
+                            Ok(None) => (Ok(()), None),
+                            Err(err) => (Err(err), None),
                         }
                     };
-                    if let Err(err) = kill_result {
+                    if kill_result.is_err()
+                        || !wait_for_kill_exit(&entry.workload.target, kill_fd.as_ref(), KILL_EXIT_WAIT)
+                    {
                         if entry.workload.target.alive().is_some() {
                             if first_error.is_none() {
-                                first_error = Some(io::Error::other(format!(
-                                    "failed to escalate SIGKILL for workload pid {pid}: {err}"
-                                )));
+                                first_error = Some(io::Error::other(match kill_result {
+                                    Err(err) => format!("failed to escalate SIGKILL for workload pid {pid}: {err}"),
+                                    Ok(()) => format!("workload pid {pid} remained alive after escalated SIGKILL"),
+                                }));
                             }
                             failed_workloads.push(entry.workload);
                         }
@@ -703,5 +747,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(200));
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(probe.alive(), None);
+    }
+
+    #[test]
+    fn a_workload_that_survives_sigkill_returns_error_and_is_retained() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let target = workload(&child, Duration::ZERO);
+        let result = stop_with_pidfd(vec![target], |_pid, _pidfd, _signal| Ok(()));
+        let (remaining, err) = result.expect_err("surviving workload must fail stop");
+        assert_eq!(remaining.len(), 1);
+        assert!(err.to_string().contains("remained alive"), "{err}");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
