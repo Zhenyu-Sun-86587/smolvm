@@ -1,5 +1,6 @@
 //! Byte paths and staged transfers for the execution-scoped System Agent.
 
+mod handoff;
 mod tree;
 
 use std::collections::BTreeMap;
@@ -74,6 +75,7 @@ pub(crate) struct Upload {
     overwrite: Overwrite,
     archive: bool,
     desktop_owner: Option<DesktopOwner>,
+    handoff_owner: Option<String>,
     _slot: ConnectionPermit,
 }
 
@@ -135,11 +137,14 @@ pub(crate) fn handle(
     let response = match request {
         Request::Capabilities => {
             let home = guest_home();
+            let ws_home = handoff::workspace_home().unwrap_or_else(|| home.clone());
             reply(serde_json::json!({
                 "home": home.to_string_lossy(), "home_bytes": bytes(&home),
+                "workspace_home": ws_home.to_string_lossy(),
                 "max_upload_bytes": MAX_BYTES, "max_download_bytes": MAX_BYTES,
                 "max_archive_entries": MAX_ARCHIVE_ENTRIES,
                 "desktop_owner": desktop_drop_supported(),
+                "handoff_sync": true,
             }))
         }
         Request::List { path, limit, after } => {
@@ -214,6 +219,43 @@ pub(crate) fn handle(
             }),
             None => invalid("no v2 write is staged on this connection").response(),
         },
+        Request::HandoffScan {
+            path,
+            include_git,
+            all,
+            excludes,
+        } => {
+            let _permit = match slot() {
+                Ok(permit) => permit,
+                Err(error) => return send_response(stream, &error),
+            };
+            let result = (|| {
+                let path = path_from_bytes(&path, false)?;
+                let mut wire = Download::new(stream);
+                handoff::stream_scan_gzip(path, include_git, all, &excludes, &mut wire, client)?;
+                wire.finish()
+            })();
+            result.unwrap_or_else(Fault::response)
+        }
+        Request::HandoffApplyBegin {
+            path,
+            size,
+            sha256,
+            owner,
+        } => start_upload(upload, begin_handoff(&path, size, sha256, owner)),
+        Request::HandoffFetch { path, blobs } => {
+            let _permit = match slot() {
+                Ok(permit) => permit,
+                Err(error) => return send_response(stream, &error),
+            };
+            let result = (|| {
+                let path = path_from_bytes(&path, false)?;
+                let mut wire = Download::new(stream);
+                handoff::stream_fetch(path, &blobs, &mut wire, client)?;
+                wire.finish()
+            })();
+            result.unwrap_or_else(Fault::response)
+        }
         operation => {
             let _permit = match slot() {
                 Ok(permit) => permit,
@@ -595,6 +637,59 @@ fn begin(
         overwrite,
         archive,
         desktop_owner,
+        handoff_owner: None,
+        _slot,
+    })
+}
+
+fn deepest_existing_dir(path: &Path) -> Result<&Path> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(meta) = p.symlink_metadata() {
+            if meta.is_dir() {
+                return Ok(p);
+            }
+        }
+        cur = p.parent();
+    }
+    Ok(Path::new("/"))
+}
+
+fn begin_handoff(path: &BytePath, size: u64, hash: String, owner: String) -> Result<Upload> {
+    if size > MAX_BYTES {
+        return Err(Fault::new(
+            "FILE_TOO_LARGE",
+            "handoff stream exceeds the 4 GiB transfer limit",
+        ));
+    }
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+    {
+        return Err(invalid("a lowercase SHA-256 digest is required"));
+    }
+    let destination = path_from_bytes(path, false)?.to_path_buf();
+    let _slot = slot().map_err(|_| limit("too many active System file requests"))?;
+    let stage = tree::stage_in(deepest_existing_dir(&destination)?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(stage.path().join("handoff.stream"))?;
+    Ok(Upload {
+        file,
+        stage,
+        destination,
+        expected_size: size,
+        expected_hash: hash,
+        hash: Sha256::new(),
+        bytes: 0,
+        overwrite: Overwrite::Replace,
+        archive: false,
+        desktop_owner: None,
+        handoff_owner: Some(owner),
         _slot,
     })
 }
@@ -668,6 +763,16 @@ impl Upload {
                 "FILE_DIGEST_MISMATCH",
                 "staged content did not match its intended size or SHA-256",
             ));
+        }
+        if let Some(owner) = self.handoff_owner {
+            return handoff::apply_stream(
+                &self.destination,
+                self.file,
+                self.bytes,
+                self.expected_hash,
+                &owner,
+                client,
+            );
         }
         let path = if self.archive {
             self.file.rewind()?;

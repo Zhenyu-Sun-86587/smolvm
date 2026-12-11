@@ -2598,6 +2598,7 @@ fn handle_connection(
                             smolvm_protocol::SYSTEM_FILE_WRITE_CAPABILITY.to_owned(),
                             smolvm_protocol::SYSTEM_FILE_TRANSFER_CAPABILITY.to_owned(),
                             smolvm_protocol::system_files_v2::CAPABILITY.to_owned(),
+                            smolvm_protocol::system_files_v2::HANDOFF_SYNC_CAPABILITY.to_owned(),
                             smolvm_protocol::SYSTEM_EXEC_STREAM_CAPABILITY.to_owned(),
                             smolvm_protocol::ONLINE_CPU_GROWTH_CAPABILITY.to_owned(),
                             smolvm_protocol::OFFLINE_CPU_SHRINK_CAPABILITY.to_owned(),

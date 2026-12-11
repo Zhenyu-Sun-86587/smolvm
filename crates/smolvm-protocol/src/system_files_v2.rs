@@ -8,10 +8,14 @@ use crate::base64_bytes;
 pub const CAPABILITY: &str = "system-file-transfer-v2";
 /// Supported on a System image provisioned with the desktop account.
 pub const DESKTOP_DROP_CAPABILITY: &str = "system-file-desktop-drop-v1";
+/// Supported on a System Agent implementing incremental workspace handoff/handback.
+pub const HANDOFF_SYNC_CAPABILITY: &str = "system-workspace-handoff-v1";
 /// Byte limit for one streamed upload or download.
 pub const MAX_BYTES: u64 = 4 << 30;
 /// Maximum number of entries in a recursive operation.
 pub const MAX_ARCHIVE_ENTRIES: usize = 16_384;
+/// Maximum number of entries in an incremental workspace handoff scan/apply.
+pub const MAX_HANDOFF_ENTRIES: usize = 200_000;
 /// Maximum number of entries per directory page.
 pub const MAX_PAGE: u16 = 200;
 
@@ -127,6 +131,53 @@ pub enum Request {
         /// Policy for an occupied destination.
         overwrite: Overwrite,
     },
+    /// Scan a workspace directory and stream a gzip-compressed TreeSnapshot JSON.
+    HandoffScan {
+        /// Absolute workspace directory path.
+        path: BytePath,
+        /// Whether to include the `.git` directory.
+        #[serde(default)]
+        include_git: bool,
+        /// When true, disable default and gitignore exclusions.
+        #[serde(default)]
+        all: bool,
+        /// Additional glob exclusion patterns.
+        #[serde(default)]
+        excludes: Vec<String>,
+    },
+    /// Stage an incremental PHSF01 delta stream to apply to a workspace directory.
+    HandoffApplyBegin {
+        /// Absolute workspace directory path.
+        path: BytePath,
+        /// Encoded delta stream size in bytes.
+        size: u64,
+        /// Lowercase hexadecimal SHA-256 digest of the delta stream.
+        sha256: String,
+        /// Target workspace owner username (for example, `pock`).
+        #[serde(default)]
+        owner: String,
+    },
+    /// Stream requested files or FastCDC byte ranges from a workspace directory as a PHSF01 gzip stream.
+    HandoffFetch {
+        /// Absolute workspace directory path.
+        path: BytePath,
+        /// Requested file ranges or full files keyed by expected SHA-256.
+        #[serde(default)]
+        blobs: Vec<FetchBlob>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One file or FastCDC chunk requested during handback.
+pub struct FetchBlob {
+    /// Relative POSIX path inside the workspace root.
+    pub path: String,
+    /// Byte offset inside the file.
+    pub offset: u64,
+    /// Byte length to read.
+    pub size: u64,
+    /// Expected lowercase hex SHA-256 digest.
+    pub sha256: String,
 }
 
 /// Standard padded base64 on the wire.
